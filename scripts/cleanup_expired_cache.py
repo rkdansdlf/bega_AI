@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import os
@@ -91,7 +92,7 @@ def build_where_clause(
     return where_clause, params
 
 
-def cleanup_expired_cache(
+async def cleanup_expired_cache(
     retention_days: int,
     dry_run: bool = False,
     years: Optional[List[int]] = None,
@@ -125,14 +126,15 @@ def cleanup_expired_cache(
         "allow_global": allow_global,
     }
 
-    with pool.connection() as conn:
+    async with pool.connection() as conn:
         select_sql = f"""
             SELECT cache_key, team_id, year, status, updated_at
             FROM coach_analysis_cache
             WHERE {where_clause}
             ORDER BY updated_at
         """
-        expired_rows = conn.execute(select_sql, tuple(where_params)).fetchall()
+        select_cur = await conn.execute(select_sql, tuple(where_params))
+        expired_rows = await select_cur.fetchall()
         expired_count = len(expired_rows)
 
         if expired_count == 0:
@@ -172,8 +174,9 @@ def cleanup_expired_cache(
             DELETE FROM coach_analysis_cache
             WHERE {where_clause}
         """
-        deleted = conn.execute(delete_sql, tuple(where_params)).rowcount
-        conn.commit()
+        delete_cur = await conn.execute(delete_sql, tuple(where_params))
+        deleted = delete_cur.rowcount
+        await conn.commit()
         logger.info("삭제 완료: %d개 항목", deleted)
         return {
             "deleted": deleted,
@@ -242,12 +245,14 @@ def main() -> int:
 
     start = datetime.now()
     try:
-        result = cleanup_expired_cache(
-            retention_days=args.days,
-            dry_run=args.dry_run,
-            years=years,
-            teams=teams,
-            allow_global=args.allow_global,
+        result = asyncio.run(
+            cleanup_expired_cache(
+                retention_days=args.days,
+                dry_run=args.dry_run,
+                years=years,
+                teams=teams,
+                allow_global=args.allow_global,
+            )
         )
         status = "PASS"
         fatal_error = None
