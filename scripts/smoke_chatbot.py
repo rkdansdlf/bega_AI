@@ -199,7 +199,7 @@ def check_health(client: httpx.Client, base_url: str) -> Dict[str, Any]:
         ok = (
             response.status_code == 200
             and isinstance(payload, dict)
-            and payload.get("status") == "ok"
+            and str(payload.get("status", "")).lower() in {"ok", "up"}
         )
         return {
             "endpoint": "/health",
@@ -384,10 +384,10 @@ def _check_stream_endpoint(
                         error = "missing_meta_event"
         except Exception as exc:  # noqa: BLE001
             last_exception = str(exc)
-            if attempt > rate_limit_retries:
-                error = str(exc)
-            else:
+            error = last_exception
+            if attempt <= rate_limit_retries:
                 time.sleep(rate_limit_base_delay)
+                continue
 
         if error is None:
             return {
