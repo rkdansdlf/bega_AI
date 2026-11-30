@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from scripts import batch_coach_matchup_cache as batch_module
 from scripts.batch_coach_matchup_cache import (
     _classify_meta_result,
@@ -1301,3 +1303,78 @@ def test_parse_args_accepts_dry_run(monkeypatch) -> None:
     options = batch_module.parse_args()
 
     assert options.dry_run is True
+
+
+def test_get_connection_pool_returns_explicitly_opened_sync_pool(monkeypatch) -> None:
+    created = []
+
+    class _SyncCtx:
+        def __enter__(self):
+            return "conn"
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    class _FakeSyncPool:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.close_calls = 0
+            created.append(self)
+
+        def connection(self):
+            return _SyncCtx()
+
+        def close(self):
+            self.close_calls += 1
+
+    class _Settings:
+        database_url = "postgresql://example.invalid/db"
+
+    monkeypatch.setattr(batch_module, "ConnectionPool", _FakeSyncPool)
+    monkeypatch.setattr(batch_module, "get_settings", lambda: _Settings())
+    monkeypatch.setattr(batch_module, "_sync_connection_pool", None)
+
+    pool = batch_module._get_connection_pool()
+
+    assert pool is batch_module._get_connection_pool()
+    assert len(created) == 1
+    assert created[0].kwargs["open"] is True
+    assert created[0].kwargs["kwargs"]["autocommit"] is True
+    with pool.connection() as conn:
+        assert conn == "conn"
+
+    batch_module._close_sync_connection_pool()
+
+    assert pool.close_calls == 1
+    assert batch_module._sync_connection_pool is None
+
+
+def test_sync_pool_connection_supports_with_not_async_with() -> None:
+    from psycopg_pool import ConnectionPool
+
+    pool = ConnectionPool(conninfo="host=invalid.invalid", open=False)
+    ctx = pool.connection()
+    assert hasattr(ctx, "__enter__")
+    assert not hasattr(ctx, "__aenter__")
+
+
+def test_async_main_closes_sync_pool_on_success_and_error(monkeypatch) -> None:
+    close_calls = []
+    monkeypatch.setattr(
+        batch_module, "_close_sync_connection_pool", lambda: close_calls.append(1)
+    )
+
+    async def _ok(args):
+        return 0
+
+    async def _boom(args):
+        raise RuntimeError("batch failure")
+
+    monkeypatch.setattr(batch_module, "_async_main_impl", _ok)
+    assert asyncio.run(batch_module.async_main(object())) == 0
+    assert close_calls == [1]
+
+    monkeypatch.setattr(batch_module, "_async_main_impl", _boom)
+    with pytest.raises(RuntimeError, match="batch failure"):
+        asyncio.run(batch_module.async_main(object()))
+    assert close_calls == [1, 1]
