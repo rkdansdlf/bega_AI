@@ -8,6 +8,7 @@ or infer baseball data from external sources.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import csv
 from dataclasses import dataclass
 from datetime import datetime
@@ -322,10 +323,12 @@ def build_update_plan(
     return plans, issues
 
 
-def _fetch_existing_games(game_ids: Sequence[str]) -> Dict[str, GameStarterSnapshot]:
+async def _fetch_existing_games(
+    game_ids: Sequence[str],
+) -> Dict[str, GameStarterSnapshot]:
     if not game_ids:
         return {}
-    from app.deps import get_connection_pool
+    from app.deps import close_connection_pool, get_connection_pool
     from psycopg.rows import dict_row
 
     sql = """
@@ -341,20 +344,24 @@ def _fetch_existing_games(game_ids: Sequence[str]) -> Dict[str, GameStarterSnaps
         WHERE game_id = ANY(%s)
     """
     pool = get_connection_pool()
-    with pool.connection() as conn:
-        rows = (
-            conn.cursor(row_factory=dict_row).execute(sql, (list(game_ids),)).fetchall()
-        )
+    try:
+        await pool.open(wait=True, timeout=10.0)
+        async with pool.connection() as conn:
+            async with conn.cursor(row_factory=dict_row) as cursor:
+                await cursor.execute(sql, (list(game_ids),))
+                rows = await cursor.fetchall()
+    finally:
+        await close_connection_pool()
     return {
         _normalize_text(row.get("game_id")): _normalize_snapshot(row) for row in rows
     }
 
 
-def _apply_updates(plans: Sequence[StarterUpdatePlan]) -> int:
+async def _apply_updates(plans: Sequence[StarterUpdatePlan]) -> int:
     changed_plans = [plan for plan in plans if plan.changed]
     if not changed_plans:
         return 0
-    from app.deps import get_connection_pool
+    from app.deps import close_connection_pool, get_connection_pool
 
     sql = """
         UPDATE game
@@ -366,15 +373,19 @@ def _apply_updates(plans: Sequence[StarterUpdatePlan]) -> int:
     """
     pool = get_connection_pool()
     applied = 0
-    with pool.connection() as conn:
-        with conn.cursor() as cursor:
-            for plan in changed_plans:
-                cursor.execute(
-                    sql,
-                    (plan.new_home_pitcher, plan.new_away_pitcher, plan.game_id),
-                )
-                applied += int(cursor.rowcount or 0)
-        conn.commit()
+    try:
+        await pool.open(wait=True, timeout=10.0)
+        async with pool.connection() as conn:
+            async with conn.cursor() as cursor:
+                for plan in changed_plans:
+                    await cursor.execute(
+                        sql,
+                        (plan.new_home_pitcher, plan.new_away_pitcher, plan.game_id),
+                    )
+                    applied += int(cursor.rowcount or 0)
+            await conn.commit()
+    finally:
+        await close_connection_pool()
     return applied
 
 
@@ -545,7 +556,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     rows, read_issues = _read_csv_rows(csv_path)
     inputs, parse_issues = parse_manual_starter_inputs(rows)
-    existing = _fetch_existing_games([item.game_id for item in inputs])
+    existing = asyncio.run(_fetch_existing_games([item.game_id for item in inputs]))
     plans, plan_issues = build_update_plan(
         inputs,
         existing,
@@ -556,7 +567,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     error_count = sum(1 for issue in issues if issue.severity == "error")
     applied_updates = 0
     if args.apply and error_count == 0:
-        applied_updates = _apply_updates(plans)
+        applied_updates = asyncio.run(_apply_updates(plans))
 
     output = _write_reports(
         output_dir=output_dir,

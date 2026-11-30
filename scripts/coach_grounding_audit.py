@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
@@ -66,7 +67,7 @@ from psycopg.rows import dict_row
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.deps import get_connection_pool
+from app.deps import close_connection_pool, get_connection_pool
 from app.core.coach_grounding import (
     CoachFactSheet,
     detect_unconfirmed_data_claims as detect_unconfirmed_data_claims_from_fact_sheet,
@@ -388,7 +389,7 @@ def _sorted_records(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     )
 
 
-def _build_game_evidence_from_row(
+async def _build_game_evidence_from_row(
     row: Dict[str, Any],
     resolver: TeamCodeResolver,
     conn: Any,
@@ -448,12 +449,12 @@ def _build_game_evidence_from_row(
         start_time=_stringify_time(row.get("start_time")),
         weather=_normalize_optional_text(row.get("weather")),
     )
-    evidence.series_state = _fetch_series_state(conn, evidence)
+    evidence.series_state = await _fetch_series_state(conn, evidence)
     evidence.used_evidence = list(assess_game_evidence(evidence).used_evidence)
     return evidence
 
 
-def diagnose_games(
+async def diagnose_games(
     *,
     season_year: Optional[int],
     date_from: Optional[str],
@@ -535,57 +536,64 @@ def diagnose_games(
     pool = get_connection_pool()
     resolver = TeamCodeResolver()
     diagnosis: List[Dict[str, Any]] = []
-    with pool.connection() as conn:
-        cursor = conn.cursor(row_factory=dict_row)
-        rows = cursor.execute(sql, tuple(params)).fetchall()
-        for row in rows or []:
-            evidence = _build_game_evidence_from_row(row, resolver, conn)
-            assessment = assess_game_evidence(evidence)
-            series_state = evidence.series_state
-            diagnosis.append(
-                {
-                    "game_id": evidence.game_id,
-                    "season_id": evidence.season_id,
-                    "season_year": evidence.season_year,
-                    "game_date": evidence.game_date,
-                    "game_status": evidence.game_status,
-                    "game_status_bucket": evidence.game_status_bucket,
-                    "home_team_id": evidence.home_team_code,
-                    "away_team_id": evidence.away_team_code,
-                    "home_team_name": evidence.home_team_name,
-                    "away_team_name": evidence.away_team_name,
-                    "league_type_code": evidence.league_type_code,
-                    "stage_label": evidence.stage_label,
-                    "home_pitcher_present": assessment.home_pitcher_present,
-                    "away_pitcher_present": assessment.away_pitcher_present,
-                    "lineup_announced": assessment.lineup_announced,
-                    "summary_present": assessment.summary_present,
-                    "metadata_present": assessment.metadata_present,
-                    "series_context_available": assessment.series_context_available,
-                    "series_game_no": series_state.game_no if series_state else None,
-                    "series_score": (
-                        {
-                            "home_team_wins": series_state.home_team_wins,
-                            "away_team_wins": series_state.away_team_wins,
-                            "previous_games": series_state.previous_games,
-                            "confirmed_previous_games": series_state.confirmed_previous_games,
-                        }
-                        if series_state
-                        else None
-                    ),
-                    "series_state_partial": bool(
-                        series_state.series_state_partial if series_state else False
-                    ),
-                    "series_state_hint_mismatch": bool(
-                        series_state.series_state_hint_mismatch
-                        if series_state
-                        else False
-                    ),
-                    "expected_data_quality": assessment.expected_data_quality,
-                    "root_causes": list(assessment.root_causes),
-                    "used_evidence": list(assessment.used_evidence),
-                }
-            )
+    try:
+        await pool.open(wait=True, timeout=10.0)
+        async with pool.connection() as conn:
+            async with conn.cursor(row_factory=dict_row) as cursor:
+                await cursor.execute(sql, tuple(params))
+                rows = await cursor.fetchall()
+            for row in rows or []:
+                evidence = await _build_game_evidence_from_row(row, resolver, conn)
+                assessment = assess_game_evidence(evidence)
+                series_state = evidence.series_state
+                diagnosis.append(
+                    {
+                        "game_id": evidence.game_id,
+                        "season_id": evidence.season_id,
+                        "season_year": evidence.season_year,
+                        "game_date": evidence.game_date,
+                        "game_status": evidence.game_status,
+                        "game_status_bucket": evidence.game_status_bucket,
+                        "home_team_id": evidence.home_team_code,
+                        "away_team_id": evidence.away_team_code,
+                        "home_team_name": evidence.home_team_name,
+                        "away_team_name": evidence.away_team_name,
+                        "league_type_code": evidence.league_type_code,
+                        "stage_label": evidence.stage_label,
+                        "home_pitcher_present": assessment.home_pitcher_present,
+                        "away_pitcher_present": assessment.away_pitcher_present,
+                        "lineup_announced": assessment.lineup_announced,
+                        "summary_present": assessment.summary_present,
+                        "metadata_present": assessment.metadata_present,
+                        "series_context_available": assessment.series_context_available,
+                        "series_game_no": (
+                            series_state.game_no if series_state else None
+                        ),
+                        "series_score": (
+                            {
+                                "home_team_wins": series_state.home_team_wins,
+                                "away_team_wins": series_state.away_team_wins,
+                                "previous_games": series_state.previous_games,
+                                "confirmed_previous_games": series_state.confirmed_previous_games,
+                            }
+                            if series_state
+                            else None
+                        ),
+                        "series_state_partial": bool(
+                            series_state.series_state_partial if series_state else False
+                        ),
+                        "series_state_hint_mismatch": bool(
+                            series_state.series_state_hint_mismatch
+                            if series_state
+                            else False
+                        ),
+                        "expected_data_quality": assessment.expected_data_quality,
+                        "root_causes": list(assessment.root_causes),
+                        "used_evidence": list(assessment.used_evidence),
+                    }
+                )
+    finally:
+        await close_connection_pool()
     return diagnosis
 
 
@@ -1436,7 +1444,7 @@ def write_report_files(report: Dict[str, Any], output_dir: Path) -> Dict[str, st
     }
 
 
-def load_validation_input(
+async def load_validation_input(
     *,
     season_year: Optional[int],
     date_from: Optional[str],
@@ -1459,7 +1467,7 @@ def load_validation_input(
     if not game_ids:
         raise ValueError("validate_requires_game_ids_or_diagnosis_json")
 
-    return diagnose_games(
+    return await diagnose_games(
         season_year=season_year,
         date_from=date_from,
         date_to=date_to,
@@ -1486,7 +1494,7 @@ def _build_options_dict(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+async def _async_main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     options = _build_options_dict(args)
     output_dir = resolve_output_dir(args.output_dir)
@@ -1496,7 +1504,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.command == "diagnose":
-            diagnosis = diagnose_games(
+            diagnosis = await diagnose_games(
                 season_year=args.season_year,
                 date_from=args.date_from,
                 date_to=args.date_to,
@@ -1504,7 +1512,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_games=args.max_games,
             )
         elif args.command == "validate":
-            diagnosis = load_validation_input(
+            diagnosis = await load_validation_input(
                 season_year=args.season_year,
                 date_from=args.date_from,
                 date_to=args.date_to,
@@ -1532,7 +1540,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.max_games > 0:
                     diagnosis = _sorted_records(diagnosis)[: args.max_games]
             else:
-                diagnosis = diagnose_games(
+                diagnosis = await diagnose_games(
                     season_year=args.season_year,
                     date_from=args.date_from,
                     date_to=args.date_to,
@@ -1605,6 +1613,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             file=sys.stderr,
         )
         return 1 if args.strict else 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    return asyncio.run(_async_main(argv))
 
 
 if __name__ == "__main__":
