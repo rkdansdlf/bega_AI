@@ -77,3 +77,49 @@ def test_main_writes_summary_output_before_console_print(tmp_path, monkeypatch) 
     assert output_path.exists()
     assert summary_output.exists()
     assert json.loads(summary_output.read_text(encoding="utf-8"))["failed"] == 0
+
+
+class _RaisingStreamClient:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def stream(self, *args, **kwargs):
+        self.calls += 1
+        raise ConnectionError("connection reset")
+
+
+def test_stream_check_reports_exception_as_failure_not_success() -> None:
+    client = _RaisingStreamClient()
+
+    result = smoke._check_stream_endpoint(
+        client,
+        endpoint_url="http://127.0.0.1:8001/ai/chat/stream",
+        endpoint_name="/ai/chat/stream",
+        payload={"question": "q"},
+        rate_limit_retries=2,
+        rate_limit_base_delay=0.0,
+    )
+
+    assert client.calls == 3
+    assert result["ok"] is False
+    assert result["error"] == "connection reset"
+
+
+def test_health_check_accepts_status_up(monkeypatch) -> None:
+    class _Response:
+        status_code = 200
+
+        def json(self):
+            return {"status": "UP"}
+
+        @property
+        def text(self):
+            return '{"status": "UP"}'
+
+    class _Client:
+        def get(self, url):
+            return _Response()
+
+    result = smoke.check_health(_Client(), "http://127.0.0.1:8001")
+
+    assert result["ok"] is True
