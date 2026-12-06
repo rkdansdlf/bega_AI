@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import psycopg
 from psycopg.rows import dict_row
-from psycopg.errors import QueryCanceled, UndefinedTable
+from psycopg.errors import QueryCanceled, UndefinedColumn, UndefinedTable
 from psycopg import OperationalError as PsycopgOperationalError
 from psycopg import InterfaceError as PsycopgInterfaceError
 from ..config import DEFAULT_EMBED_DIM, Settings, get_settings
@@ -34,7 +34,13 @@ from .retrieval_contract import (
     entity_constraints,
     normalize_result,
 )
-from .retrieval_policy import protected_filter_keys, resolve_filter_column
+from .retrieval_policy import (
+    active_chunk_visibility_clauses,
+    filter_retrievable_chunks,
+    index_status_visible_sql,
+    protected_filter_keys,
+    resolve_filter_column,
+)
 from ..observability.metrics import AI_RETRIEVAL_FALLBACK_LEVEL_TOTAL
 
 logger = logging.getLogger(__name__)
@@ -48,6 +54,24 @@ _PGVECTOR_SEARCH_PATH = "public, extensions, security"
 # rag_chunks 테이블 존재 여부 캐시 (프로세스 수명 동안 유효)
 # 테이블은 배포 후 변경되지 않으므로 프로세스 재시작 시 자동 무효화됨
 _rag_chunks_table_exists: Optional[bool] = None
+
+# rag_chunks.index_status 컬럼 존재 여부 캐시.
+# True는 프로세스 수명 동안 캐싱하고, False는 010 적용 후 재시작 없이 활성화되도록
+# 음성 TTL(300s) 뒤 재확인한다. 조회 오류 시에는 fail-closed(True)를 유지한다.
+_rag_chunks_index_status_exists: Optional[bool] = None
+_rag_chunks_index_status_checked_at: float = 0.0
+_INDEX_STATUS_NEGATIVE_RECHECK_S = 300.0
+_rag_chunks_index_status_check_failed_until: float = 0.0
+_INDEX_STATUS_CHECK_FAILURE_BACKOFF_S = 10.0
+
+INDEX_STATUS_COLUMN_EXISTS_SQL = """EXISTS(
+    SELECT 1
+    FROM pg_catalog.pg_attribute
+    WHERE attrelid = to_regclass('rag_chunks')
+      AND attname = 'index_status'
+      AND attnum > 0
+      AND NOT attisdropped
+)"""
 
 # 감지된 벡터 인덱스 타입 캐시 (프로세스 수명 동안 유효, "hnsw" 또는 "ivfflat")
 # AI_VECTOR_INDEX=auto 모드에서 최초 쿼리 시 pg_indexes를 조회한 후 캐싱한다.
@@ -294,6 +318,105 @@ async def _rag_chunks_exists(
         return False
 
 
+async def rag_chunks_has_index_status(
+    conn: Any, *, search_path: Optional[str] = None
+) -> bool:
+    """Detect whether ``rag_chunks.index_status`` exists on the active search_path.
+
+    Fail-closed on transient catalog errors (returns ``True`` without caching);
+    if the column truly does not exist, ``execute_with_index_status_fallback``
+    catches ``UndefinedColumn``, invalidates the cache, and retries once without
+    the ``index_status`` predicate while keeping all other lifecycle filters.
+    """
+    global _rag_chunks_index_status_exists, _rag_chunks_index_status_checked_at
+    global _rag_chunks_index_status_check_failed_until
+
+    if _rag_chunks_index_status_exists is True:
+        return True
+    now = time.monotonic()
+    if (
+        _rag_chunks_index_status_exists is False
+        and now - _rag_chunks_index_status_checked_at < _INDEX_STATUS_NEGATIVE_RECHECK_S
+    ):
+        return False
+    if now < _rag_chunks_index_status_check_failed_until:
+        return True
+    try:
+        async with conn.cursor() as cursor:
+            if search_path is not None:
+                await cursor.execute(f"SET search_path TO {search_path}")
+            await cursor.execute(f"SELECT {INDEX_STATUS_COLUMN_EXISTS_SQL};")
+            row = await cursor.fetchone()
+    except Exception as exc:  # noqa: BLE001 - fail-closed detection
+        logger.warning(
+            "[Search] index_status column check failed: %s; keeping allowlist "
+            "filter with UndefinedColumn fallback (recheck in %ds)",
+            type(exc).__name__,
+            int(_INDEX_STATUS_CHECK_FAILURE_BACKOFF_S),
+        )
+        _rag_chunks_index_status_check_failed_until = (
+            now + _INDEX_STATUS_CHECK_FAILURE_BACKOFF_S
+        )
+        return True
+
+    if isinstance(row, dict):
+        result = bool(next(iter(row.values()), False))
+    else:
+        result = bool(row[0]) if row else False
+    if not result:
+        logger.warning(
+            "[Search] rag_chunks.index_status is missing; apply "
+            "app/db/migrations/010_rag_chunks_index_status.sql."
+        )
+    _rag_chunks_index_status_exists = result
+    _rag_chunks_index_status_checked_at = now
+    return result
+
+
+def invalidate_index_status_cache() -> None:
+    """Reset the column-existence cache to negative (rechecked after negative TTL)."""
+    global _rag_chunks_index_status_exists, _rag_chunks_index_status_checked_at
+    global _rag_chunks_index_status_check_failed_until
+    _rag_chunks_index_status_exists = False
+    _rag_chunks_index_status_checked_at = time.monotonic()
+    _rag_chunks_index_status_check_failed_until = 0.0
+
+
+def is_index_status_undefined_error(exc: BaseException) -> bool:
+    """Return True when PostgreSQL rejected the query for a missing index_status column."""
+    return isinstance(exc, UndefinedColumn) and "index_status" in str(exc)
+
+
+def can_retry_on_connection(conn: Any) -> bool:
+    """Return True only when the connection is IDLE (safe to retry after error)."""
+    info = getattr(conn, "info", None)
+    status = getattr(info, "transaction_status", None)
+    return status == psycopg.pq.TransactionStatus.IDLE
+
+
+def strip_index_status_filter(sql: str) -> str:
+    """Remove only the parameter-free ``index_status`` predicate from SQL."""
+    return sql.replace(f" AND {index_status_visible_sql()}", "")
+
+
+async def execute_with_index_status_fallback(
+    conn: Any, cursor: Any, sql: str, params: Any, *, filtered: bool
+) -> None:
+    """Execute a visibility-filtered query, recovering cleanly if column 010 is absent."""
+    try:
+        await cursor.execute(sql, params)
+    except UndefinedColumn as exc:
+        if not (filtered and is_index_status_undefined_error(exc)):
+            raise
+        invalidate_index_status_cache()
+        logger.warning(
+            "[Search] rag_chunks.index_status disappeared; cache invalidated"
+        )
+        if not can_retry_on_connection(conn):
+            raise
+        await cursor.execute(strip_index_status_filter(sql), params)
+
+
 @traced("retrieval", "similarity_search")
 async def similarity_search(
     conn: psycopg.AsyncConnection,
@@ -384,13 +507,15 @@ async def similarity_search(
     filter_clauses: List[str] = ["TRUE" if physical else "embedding IS NOT NULL"]
     if bool(getattr(active_settings, "rag_retrieval_active_filter_enabled", True)):
         filter_clauses.extend(
-            [
-                "COALESCE(is_active, true) = true",
-                "(expires_at IS NULL OR expires_at > now())",
-                "(valid_from IS NULL OR valid_from <= now())",
-                "(valid_to IS NULL OR valid_to > now())",
-            ]
+            active_chunk_visibility_clauses(include_index_status=False)
         )
+    # index_status allowlist(ACTIVE/INDEXED)는 lifecycle 토글과 무관하게 항상 적용한다.
+    # 컬럼이 없는 구 스키마에서는 execute_with_index_status_fallback이 안전하게 복구한다.
+    index_status_filtered = await rag_chunks_has_index_status(
+        conn, search_path=_PGVECTOR_SEARCH_PATH
+    )
+    if index_status_filtered:
+        filter_clauses.append(index_status_visible_sql())
     filter_params: List[Any] = []
 
     suppressed_tables: List[str] = []
@@ -587,7 +712,9 @@ async def similarity_search(
                 1, int(active_settings.retrieval_statement_timeout_ms)
             )
             await cur.execute(f"SET LOCAL statement_timeout = {statement_timeout_ms};")
-            await cur.execute(sql, final_params)
+            await execute_with_index_status_fallback(
+                conn, cur, sql, final_params, filtered=index_status_filtered
+            )
             rows = await cur.fetchall()
     except UndefinedTable:
         return []
@@ -615,13 +742,14 @@ async def similarity_search(
 
     # Same result contract as the Oracle path: entity scope + provenance keys,
     # with the requested entity constraints re-verified on what came back.
+    eligible_rows = filter_retrievable_chunks([dict(row) for row in rows])
     normalized = [
         normalize_result(
-            dict(row),
+            row,
             backend="postgres",
             index_generation=generation.generation_id if generation else None,
         )
-        for row in rows
+        for row in eligible_rows
     ]
     enforce_result_contract(
         normalized,
