@@ -2092,15 +2092,20 @@ class BaseballStatisticsAgent:
 
     def _format_game_status_to_korean(self, status: str) -> Optional[str]:
         """게임 상태를 한국어로 변환하거나 불필요한 상태는 제거합니다."""
+        normalized = str(status or "").strip().upper()
         # COMPLETED 같은 과거 경기 상태는 표시하지 않음 (이미 지난 경기이므로)
         status_mapping = {
             "COMPLETED": "",  # 완료된 경기는 상태 표시하지 않음
+            "DRAW": "무승부",
             "SCHEDULED": "예정",
             "LIVE": "진행 중",
+            "DELAYED": "지연됨",
+            "SUSPENDED": "중단됨",
             "CANCELLED": "취소됨",
             "POSTPONED": "연기됨",
+            "UNRESOLVED_MISSING": "결과 확인 중",
         }
-        formatted_status = status_mapping.get(status, status)
+        formatted_status = status_mapping.get(normalized, status)
         return formatted_status if formatted_status else None
 
     def _format_stadium_name(self, stadium: str) -> str:

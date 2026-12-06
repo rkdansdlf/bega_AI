@@ -9,6 +9,7 @@ import logging
 from typing import Dict, List, Any, Optional, TYPE_CHECKING
 import psycopg
 from psycopg.rows import dict_row
+from app.core.game_status import completed_game_status_sql
 from app.core.oracle_baseball import QueryDialect, is_oracle_baseball_connection
 from app.schemas.coach_tool_payload import (
     ClutchMomentLine,
@@ -521,7 +522,7 @@ class GameQueryTool:
             away_clause = dialect.in_any("g.away_team", team_variants)
             where_conditions = [
                 f"({home_clause} OR {away_clause})",
-                "g.game_status = 'COMPLETED'",
+                completed_game_status_sql("g"),
             ]
 
             if year is not None:
@@ -696,7 +697,7 @@ class GameQueryTool:
                     END as game_result
                 FROM game g
                 WHERE {" AND ".join(where_conditions)}
-                AND g.game_status = 'COMPLETED'
+                AND {completed_game_status_sql("g")}
                 ORDER BY g.game_date DESC
                 {dialect.limit(limit)};
             """
@@ -976,7 +977,7 @@ class GameQueryTool:
                 LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
                 WHERE ks.season_year = {dialect.bind(year)}
                   AND ks.league_type_code = {dialect.bind(league_code)}
-                  AND g.game_status = 'COMPLETED';
+                  AND {completed_game_status_sql("g")};
             """
 
             await cursor.execute(query, dialect.execute_args())
@@ -1274,7 +1275,7 @@ class GameQueryTool:
                       AND ks.league_type_code = {scoped_dialect.bind(league_code)}
                       AND ({scoped_dialect.in_any("g.home_team", team_variants)}
                            OR {scoped_dialect.in_any("g.away_team", team_variants)})
-                      AND g.game_status = 'COMPLETED';
+                      AND {completed_game_status_sql("g")};
                 """
                 await cursor.execute(scoped_query, scoped_dialect.execute_args())
                 row = await self._fetchone_dict(cursor)
@@ -1294,7 +1295,7 @@ class GameQueryTool:
                     WHERE ks.season_year = {all_games_dialect.bind(year)}
                       AND ({all_games_dialect.in_any("g.home_team", team_variants)}
                            OR {all_games_dialect.in_any("g.away_team", team_variants)})
-                      AND g.game_status = 'COMPLETED';
+                      AND {completed_game_status_sql("g")};
                 """
                 await cursor.execute(all_games_query, all_games_dialect.execute_args())
                 row = await self._fetchone_dict(cursor)

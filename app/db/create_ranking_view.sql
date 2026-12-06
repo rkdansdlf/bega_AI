@@ -12,13 +12,13 @@ WITH team_stats AS (
     FROM (
         SELECT season_id, home_team as team, winning_team, home_score, away_score 
         FROM game 
-        WHERE game_status = 'COMPLETED'
+        WHERE UPPER(TRIM(COALESCE(game_status, ''))) IN ('COMPLETED', 'DRAW')
         
         UNION ALL
         
         SELECT season_id, away_team as team, winning_team, home_score, away_score 
         FROM game 
-        WHERE game_status = 'COMPLETED'
+        WHERE UPPER(TRIM(COALESCE(game_status, ''))) IN ('COMPLETED', 'DRAW')
     ) all_games
     JOIN kbo_seasons ks ON all_games.season_id = ks.season_id
     WHERE ks.league_type_code = '0' -- 정규시즌만

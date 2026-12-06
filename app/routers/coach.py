@@ -1522,7 +1522,14 @@ def _normalize_game_status_bucket(game_status: Optional[str]) -> str:
         return "LIVE"
     if normalized in {"SCHEDULED", "READY", "NOT_STARTED", "PENDING"}:
         return "SCHEDULED"
-    if normalized in {"POSTPONED", "CANCELLED", "CANCELED", "SUSPENDED"}:
+    if normalized in {
+        "POSTPONED",
+        "CANCELLED",
+        "CANCELED",
+        "DELAYED",
+        "SUSPENDED",
+        "UNRESOLVED_MISSING",
+    }:
         return "UNKNOWN"
     return "UNKNOWN"
 
@@ -1797,6 +1804,8 @@ def _get_unavailable_game_status_message(game_status: Optional[str]) -> Optional
         return "연기된 경기는 일정 확정 후 AI 코치 분석을 제공합니다."
     if normalized == "SUSPENDED":
         return "중단된 경기는 경기 상태가 확정된 뒤 AI 코치 분석을 제공합니다."
+    if normalized == "UNRESOLVED_MISSING":
+        return "경기 결과가 아직 확정되지 않아 AI 코치 분석을 제공하지 않습니다."
     return None
 
 
@@ -4863,7 +4872,7 @@ async def _fetch_series_state(
                 )
               )
               AND (
-                UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F')
+                UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                 OR (g.home_score IS NOT NULL AND g.away_score IS NOT NULL)
               )
               AND (
