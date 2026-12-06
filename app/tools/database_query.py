@@ -14,6 +14,7 @@ import threading
 from psycopg import AsyncConnection as PgConnection
 from psycopg.rows import dict_row
 from app.core import kbo_metrics
+from app.core.game_status import completed_game_status_sql
 from app.tools.team_code_resolver import CANONICAL_CODES, TeamCodeResolver
 from app.tools.team_mapping_loader import (
     fetch_team_mapping_rows,
@@ -1220,36 +1221,62 @@ class DatabaseQueryTool:
                     raise ValueError(f"Invalid sort order: {sort_order}")
 
                 if db_column == "home_win_rate":
-                    # 홈 승률 계산용 특수 쿼리 (팀별)
-                    query = """
-                        SELECT 
+                    # 홈 승률 계산용 특수 쿼리 (팀별, 정규시즌 종료/무승부 경기만 집계)
+                    completed_clause = completed_game_status_sql("g")
+                    query = f"""
+                        SELECT
                             t.team_name,
-                            ROUND(SUM(CASE WHEN g.home_score > g.away_score THEN 1 ELSE 0 END)::numeric / COUNT(*), 3) as win_rate,
+                            ROUND(
+                                SUM(CASE WHEN g.home_score > g.away_score THEN 1 ELSE 0 END)::numeric
+                                / NULLIF(SUM(CASE WHEN g.home_score <> g.away_score THEN 1 ELSE 0 END), 0),
+                                3
+                            ) as win_rate,
                             COUNT(*) as games,
                             SUM(CASE WHEN g.home_score > g.away_score THEN 1 ELSE 0 END) as wins
                         FROM game g
+                        LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
                         JOIN teams t ON g.home_team = t.team_id
-                        WHERE g.season = %s
-                        AND g.status IN ('S', 'E')
+                        WHERE COALESCE(ks.season_year, EXTRACT(YEAR FROM g.game_date)::int) = %s
+                          AND COALESCE(ks.league_type_code, 0) = 0
+                          AND {completed_clause}
+                          AND g.home_score IS NOT NULL
+                          AND g.away_score IS NOT NULL
                         GROUP BY t.team_name
-                        ORDER BY win_rate DESC
+                        ORDER BY win_rate DESC NULLS LAST
                         LIMIT %s
                     """
                     await cursor.execute(query, (year, limit))
                     rows = await cursor.fetchall()
 
                     for row in rows:
+                        if isinstance(row, dict):
+                            team_name_val = row["team_name"]
+                            win_rate_val = row["win_rate"]
+                            games_val = row["games"]
+                            wins_val = row["wins"]
+                        else:
+                            team_name_val, win_rate_val, games_val, wins_val = (
+                                row[0],
+                                row[1],
+                                row[2],
+                                row[3],
+                            )
                         result["leaderboard"].append(
                             {
-                                "team_name": row[0],
-                                "stat_value": float(row[1]),
+                                "team_name": team_name_val,
+                                "stat_value": (
+                                    float(win_rate_val)
+                                    if win_rate_val is not None
+                                    else 0.0
+                                ),
                                 "details": {
-                                    "games": row[2],
-                                    "wins": row[3],
+                                    "games": games_val,
+                                    "wins": wins_val,
                                     "type": "team_home_win_rate",
                                 },
                             }
                         )
+                    result["found"] = bool(result["leaderboard"])
                     return result
 
                 if db_column in unsupported_cols:
@@ -2052,7 +2079,7 @@ class DatabaseQueryTool:
                     JOIN teams t ON g.home_team = t.team_id
                     WHERE ks.season_year = %s
                       AND ks.league_type_code = %s
-                      AND g.game_status = 'COMPLETED'
+                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                       AND t.franchise_id IS NOT NULL
 
                     UNION ALL
@@ -2067,7 +2094,7 @@ class DatabaseQueryTool:
                     JOIN teams t ON g.away_team = t.team_id
                     WHERE ks.season_year = %s
                       AND ks.league_type_code = %s
-                      AND g.game_status = 'COMPLETED'
+                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                       AND t.franchise_id IS NOT NULL
                 ),
                 team_stats AS (
@@ -2164,7 +2191,7 @@ class DatabaseQueryTool:
                     JOIN teams t ON g.home_team = t.team_id
                     WHERE ks.season_year = %s
                       AND ks.league_type_code = %s
-                      AND g.game_status = 'COMPLETED'
+                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                       AND t.franchise_id IS NOT NULL
 
                     UNION ALL
@@ -2179,7 +2206,7 @@ class DatabaseQueryTool:
                     JOIN teams t ON g.away_team = t.team_id
                     WHERE ks.season_year = %s
                       AND ks.league_type_code = %s
-                      AND g.game_status = 'COMPLETED'
+                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                       AND t.franchise_id IS NOT NULL
                 ),
                 team_stats AS (
@@ -2774,7 +2801,7 @@ class DatabaseQueryTool:
                     JOIN kbo_seasons ks ON g.season_id = ks.season_id
                     WHERE ks.season_year = %s
                       AND ks.league_type_code = 0
-                      AND g.game_status = 'COMPLETED'
+                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                       AND g.home_score IS NOT NULL
                       AND g.away_score IS NOT NULL
                     UNION ALL
@@ -2785,7 +2812,7 @@ class DatabaseQueryTool:
                     JOIN kbo_seasons ks ON g.season_id = ks.season_id
                     WHERE ks.season_year = %s
                       AND ks.league_type_code = 0
-                      AND g.game_status = 'COMPLETED'
+                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                       AND g.home_score IS NOT NULL
                       AND g.away_score IS NOT NULL
                 ),
@@ -2885,7 +2912,7 @@ class DatabaseQueryTool:
                     JOIN kbo_seasons ks ON g.season_id = ks.season_id
                     WHERE ks.season_year = %s
                       AND ks.league_type_code = %s
-                      AND g.game_status = 'COMPLETED'
+                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                     UNION ALL
                     SELECT
                         {away_team_expr} AS team,
@@ -2900,7 +2927,7 @@ class DatabaseQueryTool:
                     JOIN kbo_seasons ks ON g.season_id = ks.season_id
                     WHERE ks.season_year = %s
                       AND ks.league_type_code = %s
-                      AND g.game_status = 'COMPLETED'
+                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
                 )
                 SELECT
                     team,
@@ -3425,8 +3452,9 @@ class DatabaseQueryTool:
             result["player_name"] = player["name"]
             result["team"] = player.get("team_id")
 
-            # 2. 해당 투수가 선발로 등판한 경기 조회 (home_pitcher 또는 away_pitcher)
-            games_query = """
+            # 2. 해당 투수가 선발로 등판한 종료/무승부 경기 조회 (home_pitcher 또는 away_pitcher)
+            completed_clause = completed_game_status_sql("g")
+            games_query = f"""
                 SELECT 
                     g.game_id,
                     g.game_date,
@@ -3444,9 +3472,12 @@ class DatabaseQueryTool:
                         WHEN g.away_pitcher = %s THEN 'away'
                     END as pitcher_side
                 FROM game g
-                WHERE g.season_id = %s
+                LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
+                WHERE COALESCE(ks.season_year, EXTRACT(YEAR FROM g.game_date)::int) = %s
                 AND (g.home_pitcher = %s OR g.away_pitcher = %s)
-                AND g.game_status IN ('S', 'E')
+                AND {completed_clause}
+                AND g.home_score IS NOT NULL
+                AND g.away_score IS NOT NULL
                 ORDER BY g.game_date
             """
             await cursor.execute(

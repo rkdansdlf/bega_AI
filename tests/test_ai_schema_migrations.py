@@ -106,6 +106,19 @@ def test_managed_migration_script_applies_ingest_checkpoint_migration_in_order()
     assert [script.index(path) for path in migration_paths] == sorted(
         script.index(path) for path in migration_paths
     )
+    assert '"${AI_ROOT}/app/db/migrations/010_rag_chunks_index_status.sql"' in script
+
+
+def test_rag_index_status_migration_is_additive_lock_guarded_and_idempotent():
+    sql = (MIGRATION_DIR / "010_rag_chunks_index_status.sql").read_text(
+        encoding="utf-8"
+    )
+    assert "SET lock_timeout = '5s';" in sql
+    assert "to_regclass('rag_chunks')" in sql
+    assert "ADD COLUMN IF NOT EXISTS index_status varchar(24) DEFAULT 'ACTIVE';" in sql
+    assert "RESET lock_timeout;" in sql
+    assert "DROP TABLE" not in sql
+    assert "DELETE FROM" not in sql
 
 
 def test_data_sync_runbook_documents_persistent_checkpoint_operations():

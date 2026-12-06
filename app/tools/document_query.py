@@ -16,7 +16,15 @@ from ..config import Settings
 from ..core.embeddings import async_embed_query
 from ..core.exceptions import DBRetrievalError
 from ..core.oracle_rag import is_oracle_rag_connection, oracle_exact_document_search
-from ..core.retrieval import similarity_search_with_fallback
+from ..core.retrieval import (
+    execute_with_index_status_fallback,
+    rag_chunks_has_index_status,
+    similarity_search_with_fallback,
+)
+from ..core.retrieval_policy import (
+    active_chunk_visibility_clauses,
+    filter_retrievable_chunks,
+)
 from .query_logging import (
     ACTION_SEARCH_DOCUMENTS,
     DOCUMENT_QUERY_COMPONENT,
@@ -256,6 +264,10 @@ class DocumentQueryTool:
             params.extend([like_value, like_value, like_value])
         params.append(limit)
 
+        index_status_filtered = await rag_chunks_has_index_status(conn)
+        visibility_sql = " AND ".join(
+            active_chunk_visibility_clauses(include_index_status=index_status_filtered)
+        )
         sql = f"""
         SELECT
             id,
@@ -269,12 +281,17 @@ class DocumentQueryTool:
         FROM rag_chunks
         WHERE source_table = ANY(%s)
           AND ({' OR '.join(clauses)})
+          AND {visibility_sql}
         LIMIT %s
         """
 
         async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(sql, params)
-            return [dict(row) for row in await cur.fetchall()]
+            await execute_with_index_status_fallback(
+                conn, cur, sql, params, filtered=index_status_filtered
+            )
+            return filter_retrievable_chunks(
+                [dict(row) for row in await cur.fetchall()]
+            )
 
     def _score_document(self, query_lower: str, doc: Dict[str, Any]) -> float:
         score = float(doc.get("combined_score") or doc.get("similarity") or 0.0)

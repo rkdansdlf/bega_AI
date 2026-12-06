@@ -90,4 +90,7 @@ test_rag_search.py
 !/tests/test_ingest_results.py
 !/tests/test_ingest_worker.py
 !/tests/test_ratelimit.py
+!/tests/test_rag_retrieval_lifecycle.py
+!/tests/test_rag_lifecycle_pg.py
+!/tests/test_game_status_contract.py
 /.worktrees

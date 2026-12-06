@@ -18,6 +18,16 @@ from ..core.oracle_rag import (
     lob_to_text,
     oracle_exact_document_search,
 )
+from ..core.retrieval import (
+    INDEX_STATUS_COLUMN_EXISTS_SQL,
+    execute_with_index_status_fallback,
+    rag_chunks_has_index_status,
+)
+from ..core.retrieval_policy import (
+    active_chunk_visibility_clauses,
+    filter_retrievable_chunks,
+    is_chunk_row_retrievable,
+)
 from .pooled_connection import connection_scope, run_with_fresh_connection_retry
 from .query_logging import (
     ACTION_FIND_RELATED_REGULATIONS,
@@ -257,6 +267,12 @@ class RegulationQueryTool:
             return bool(row)
 
     async def _rag_chunks_table_available(self, conn: psycopg.AsyncConnection) -> bool:
+        present, _has_index_status = await self._rag_chunks_table_state(conn)
+        return present
+
+    async def _rag_chunks_table_state(
+        self, conn: psycopg.AsyncConnection
+    ) -> tuple[bool, bool]:
         if is_oracle_rag_connection(conn):
             cursor = await acquire_cursor(conn)
             try:
@@ -264,7 +280,7 @@ class RegulationQueryTool:
                     "SELECT COUNT(*) FROM user_tables WHERE table_name = 'RAG_CHUNKS'"
                 )
                 row = await cursor.fetchone()
-                return bool(row and row[0])
+                return bool(row and row[0]), False
             finally:
                 close = getattr(cursor, "close", None)
                 if callable(close):
@@ -272,20 +288,31 @@ class RegulationQueryTool:
                     if hasattr(result, "__await__"):
                         await result
         async with conn.cursor(row_factory=dict_row) as cursor:
-            await cursor.execute("""
-                SELECT EXISTS(
-                    SELECT 1
-                    FROM information_schema.tables
-                    WHERE table_schema = 'public'
-                      AND table_name = 'rag_chunks'
-                ) AS present;
+            await cursor.execute(f"""
+                SELECT
+                    EXISTS(
+                        SELECT 1
+                        FROM information_schema.tables
+                        WHERE table_schema = 'public'
+                          AND table_name = 'rag_chunks'
+                    ) AS present,
+                    {INDEX_STATUS_COLUMN_EXISTS_SQL} AS has_index_status;
                 """)
-            return self._row_truthy_value(await cursor.fetchone())
+            row = await cursor.fetchone()
+            has_index_status = bool(hasattr(row, "get") and row.get("has_index_status"))
+            return self._row_truthy_value(row), has_index_status
+
+    @staticmethod
+    def _visibility_clause(has_index_status: bool) -> str:
+        return " AND " + " AND ".join(
+            active_chunk_visibility_clauses(include_index_status=has_index_status)
+        )
 
     async def _search_regulation_once(
         self, conn: psycopg.AsyncConnection, query: str, limit: int
     ) -> tuple[list[dict[str, Any]] | None, str | None]:
-        if not await self._rag_chunks_table_available(conn):
+        present, has_index_status = await self._rag_chunks_table_state(conn)
+        if not present:
             return None, None
 
         if is_oracle_rag_connection(conn):
@@ -304,7 +331,8 @@ class RegulationQueryTool:
             return rows, search_terms[0] if rows and search_terms else None
 
         async with conn.cursor(row_factory=dict_row) as cursor:
-            text_search_query = """
+            visibility_clause = self._visibility_clause(has_index_status)
+            text_search_query = f"""
                 SELECT 
                     id,
                     title,
@@ -323,7 +351,7 @@ class RegulationQueryTool:
                 AND (
                     content ILIKE %s 
                     OR title ILIKE %s
-                )
+                ){visibility_clause}
                 ORDER BY similarity_score DESC, title
                 LIMIT %s;
             """
@@ -333,7 +361,9 @@ class RegulationQueryTool:
 
             for search_term in search_terms:
                 search_pattern = f"%{search_term}%"
-                await cursor.execute(
+                await execute_with_index_status_fallback(
+                    conn,
+                    cursor,
                     text_search_query,
                     (
                         search_pattern,
@@ -342,8 +372,11 @@ class RegulationQueryTool:
                         search_pattern,
                         limit,
                     ),
+                    filtered=has_index_status,
                 )
-                rows = await cursor.fetchall()
+                rows = filter_retrievable_chunks(
+                    [dict(row) for row in await cursor.fetchall()]
+                )
                 if rows:
                     matched_term = search_term
                     break
@@ -423,7 +456,8 @@ class RegulationQueryTool:
     async def _get_regulation_by_category_once(
         self, conn: psycopg.AsyncConnection, category: str, limit: int
     ) -> list[dict[str, Any]] | None:
-        if not await self._rag_chunks_table_available(conn):
+        present, has_index_status = await self._rag_chunks_table_state(conn)
+        if not present:
             return None
 
         keywords = self.regulation_categories.get(category, [])
@@ -445,6 +479,7 @@ class RegulationQueryTool:
             return rows
 
         keyword_conditions = " OR ".join(["content ILIKE %s" for _ in keywords])
+        visibility_clause = self._visibility_clause(has_index_status)
         query = f"""
             SELECT 
                 id,
@@ -456,7 +491,7 @@ class RegulationQueryTool:
                 meta->>'regulation_code' as regulation_code
             FROM rag_chunks 
             WHERE source_table = 'kbo_regulations'
-            AND ({keyword_conditions})
+            AND ({keyword_conditions}){visibility_clause}
             ORDER BY title
             LIMIT %s;
         """
@@ -464,8 +499,12 @@ class RegulationQueryTool:
         search_patterns = [f"%{keyword}%" for keyword in keywords] + [limit]
 
         async with conn.cursor(row_factory=dict_row) as cursor:
-            await cursor.execute(query, search_patterns)
-            return await cursor.fetchall()
+            await execute_with_index_status_fallback(
+                conn, cursor, query, search_patterns, filtered=has_index_status
+            )
+            return filter_retrievable_chunks(
+                [dict(row) for row in await cursor.fetchall()]
+            )
 
     async def get_regulation_by_category(
         self, category: str, limit: int = 10
@@ -617,8 +656,10 @@ class RegulationQueryTool:
                     result = close()
                     if hasattr(result, "__await__"):
                         await result
+        has_index_status = await rag_chunks_has_index_status(conn)
+        visibility_clause = self._visibility_clause(has_index_status)
         async with conn.cursor(row_factory=dict_row) as cursor:
-            query = """
+            query = f"""
                 SELECT 
                     id,
                     title,
@@ -627,13 +668,18 @@ class RegulationQueryTool:
                     meta->>'category' as category
                 FROM rag_chunks 
                 WHERE source_table = 'kbo_regulations'
-                AND meta->>'regulation_code' = %s
+                AND meta->>'regulation_code' = %s{visibility_clause}
                 LIMIT 1;
             """
 
-            await cursor.execute(query, (regulation_code,))
+            await execute_with_index_status_fallback(
+                conn, cursor, query, (regulation_code,), filtered=has_index_status
+            )
             row = await cursor.fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            row_dict = dict(row)
+            return row_dict if is_chunk_row_retrievable(row_dict) else None
 
     async def validate_regulation_reference(
         self, regulation_code: str
