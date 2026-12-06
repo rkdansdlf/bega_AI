@@ -46,10 +46,25 @@ WHERE (metadata IS NULL OR metadata = '{}'::jsonb)
   AND meta IS NOT NULL
   AND meta <> '{}'::jsonb;
 
-UPDATE rag_chunks
-SET source_uri = source_url
-WHERE source_uri IS NULL
-  AND source_url IS NOT NULL;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid = to_regclass('rag_chunks')
+          AND attname = 'source_url'
+          AND attnum > 0
+          AND NOT attisdropped
+    ) THEN
+        EXECUTE '
+            UPDATE rag_chunks
+            SET source_uri = source_url
+            WHERE source_uri IS NULL
+              AND source_url IS NOT NULL
+        ';
+    END IF;
+END
+$$;
 
 UPDATE rag_chunks
 SET embedding_dim = vector_dims(embedding)
