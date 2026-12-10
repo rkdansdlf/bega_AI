@@ -354,14 +354,18 @@ def _diagnose_games(
     date_to: Optional[str],
     game_ids: Sequence[str],
 ) -> List[Dict[str, Any]]:
+    import asyncio
+
     from scripts.coach_grounding_audit import diagnose_games
 
-    return diagnose_games(
-        season_year=season_year,
-        date_from=date_from,
-        date_to=date_to,
-        game_ids=game_ids,
-        max_games=0,
+    return asyncio.run(
+        diagnose_games(
+            season_year=season_year,
+            date_from=date_from,
+            date_to=date_to,
+            game_ids=game_ids,
+            max_games=0,
+        )
     )
 
 

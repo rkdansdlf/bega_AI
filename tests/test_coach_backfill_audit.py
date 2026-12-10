@@ -790,3 +790,26 @@ def test_grounding_disclaimer_accepts_negative_confirmation_phrase():
     from app.core.coach_grounding import has_grounding_disclaimer
 
     assert has_grounding_disclaimer("선발 정보가 확정되지 않아 평가는 제한됩니다.")
+
+
+def test_diagnose_games_wrapper_runs_async_diagnose(monkeypatch):
+    from scripts import coach_backfill_audit, coach_grounding_audit
+
+    calls = []
+
+    async def _fake_diagnose_games(**kwargs):
+        calls.append(kwargs)
+        return [{"game_id": "g1"}]
+
+    monkeypatch.setattr(coach_grounding_audit, "diagnose_games", _fake_diagnose_games)
+
+    records = coach_backfill_audit._diagnose_games(
+        season_year=2025,
+        date_from=None,
+        date_to=None,
+        game_ids=["g1"],
+    )
+
+    assert records == [{"game_id": "g1"}]
+    assert calls[0]["max_games"] == 0
+    assert calls[0]["game_ids"] == ["g1"]

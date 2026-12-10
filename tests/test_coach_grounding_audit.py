@@ -1,7 +1,11 @@
+import asyncio
 from pathlib import Path
 
 import httpx
+import pytest
 
+import app.deps
+import scripts.coach_grounding_audit as audit_module
 from app.routers.coach import EvidenceSeriesState, GameEvidence, assess_game_evidence
 from scripts.coach_grounding_audit import (
     BackendMatchMeta,
@@ -10,6 +14,7 @@ from scripts.coach_grounding_audit import (
     build_diagnosis_summary,
     call_coach_analyze,
     compare_backend_meta,
+    diagnose_games,
     fetch_backend_match_meta,
     parse_sse_stream,
     render_markdown_report,
@@ -514,3 +519,238 @@ def test_render_markdown_report_includes_series_diagnostics():
     assert "시리즈 진단" in markdown
     assert "partial 1" in markdown
     assert "validation_seriesGameNo_mismatch 1" in markdown
+
+
+class _FakeAsyncCursor:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def execute(self, sql, params=None):
+        self._conn.executed.append((sql, params))
+        if self._conn.fail:
+            raise RuntimeError("Database query failure")
+
+    async def fetchall(self):
+        return list(self._conn.rows)
+
+
+class _FakeAsyncConnection:
+    def __init__(self, rows=None, fail=False):
+        self.rows = rows or []
+        self.fail = fail
+        self.executed = []
+
+    def cursor(self, *args, **kwargs):
+        return _FakeAsyncCursor(self)
+
+
+def _make_async_pool(connection):
+    """psycopg_pool.AsyncConnectionPool 처럼 open/close/connection()을 제공하는 fake."""
+
+    class _FakePool:
+        def __init__(self):
+            self.connection_instance = connection
+            self.open_calls = []
+            self.close_calls = 0
+
+        async def open(self, *args, **kwargs):
+            self.open_calls.append({"args": args, "kwargs": kwargs})
+
+        async def close(self):
+            self.close_calls += 1
+
+        def connection(self):
+            class _Ctx:
+                async def __aenter__(self_inner):
+                    return self.connection_instance
+
+                async def __aexit__(self_inner, exc_type, exc, tb):
+                    return False
+
+            return _Ctx()
+
+    return _FakePool()
+
+
+def _install_pool(monkeypatch, pool):
+    monkeypatch.setattr(audit_module, "get_connection_pool", lambda: pool)
+    monkeypatch.setattr(app.deps, "_connection_pool", pool)
+
+
+def _assert_pool_opened_and_closed(pool):
+    assert len(pool.open_calls) == 1
+    assert pool.open_calls[0]["kwargs"] == {"wait": True, "timeout": 10.0}
+    assert pool.close_calls == 1
+    assert app.deps._connection_pool is None
+
+
+def _game_row(game_id, **overrides):
+    row = {
+        "game_id": game_id,
+        "game_date": "2025-10-11",
+        "game_status": "SCHEDULED",
+        "home_team": "LG",
+        "away_team": "KT",
+        "home_pitcher": "임찬규",
+        "away_pitcher": "쿠에바스",
+        "home_score": None,
+        "away_score": None,
+        "season_id": 20255,
+        "season_year": 2025,
+        "league_type_code": 0,
+        "stadium_name": "잠실",
+        "start_time": "18:30",
+        "weather": "맑음",
+        "lineup_count": 18,
+        "lineup_entries": [],
+        "summary_count": 1,
+    }
+    row.update(overrides)
+    return row
+
+
+def _diagnose(**overrides):
+    kwargs = dict(
+        season_year=2025,
+        date_from=None,
+        date_to=None,
+        game_ids=[],
+        max_games=2,
+    )
+    kwargs.update(overrides)
+    return asyncio.run(diagnose_games(**kwargs))
+
+
+def test_diagnose_games_opens_queries_awaits_series_state_and_closes_pool(
+    monkeypatch,
+):
+    conn = _FakeAsyncConnection(
+        rows=[_game_row("20251011LGKT0"), _game_row("20251012LGKT0")]
+    )
+    pool = _make_async_pool(conn)
+    _install_pool(monkeypatch, pool)
+
+    series_calls = []
+
+    async def _fake_fetch_series_state(passed_conn, evidence):
+        series_calls.append((passed_conn, evidence.game_id))
+        return None
+
+    monkeypatch.setattr(audit_module, "_fetch_series_state", _fake_fetch_series_state)
+
+    records = _diagnose()
+
+    assert [item["game_id"] for item in records] == [
+        "20251011LGKT0",
+        "20251012LGKT0",
+    ]
+    assert records[0]["home_team_id"] == "LG"
+    assert records[0]["away_team_id"] == "KT"
+    assert records[0]["series_game_no"] is None
+    assert series_calls == [
+        (conn, "20251011LGKT0"),
+        (conn, "20251012LGKT0"),
+    ]
+    assert len(conn.executed) == 1
+    sql, params = conn.executed[0]
+    assert sql.lstrip().upper().startswith("SELECT")
+    assert "LIMIT %s" in sql
+    assert params == (2025, 2)
+    _assert_pool_opened_and_closed(pool)
+
+
+def test_diagnose_games_filters_by_game_ids(monkeypatch):
+    conn = _FakeAsyncConnection(rows=[_game_row("20251011LGKT0")])
+    pool = _make_async_pool(conn)
+    _install_pool(monkeypatch, pool)
+
+    async def _fake_fetch_series_state(passed_conn, evidence):
+        return None
+
+    monkeypatch.setattr(audit_module, "_fetch_series_state", _fake_fetch_series_state)
+
+    records = _diagnose(season_year=None, game_ids=["20251011LGKT0"], max_games=0)
+
+    assert len(records) == 1
+    sql, params = conn.executed[0]
+    assert "g.game_id = ANY(%s)" in sql
+    assert "LIMIT" not in sql
+    assert params == (["20251011LGKT0"],)
+    _assert_pool_opened_and_closed(pool)
+
+
+def test_diagnose_games_query_error_still_closes_pool(monkeypatch):
+    pool = _make_async_pool(_FakeAsyncConnection(fail=True))
+    _install_pool(monkeypatch, pool)
+
+    with pytest.raises(RuntimeError, match="Database query failure"):
+        _diagnose()
+
+    _assert_pool_opened_and_closed(pool)
+
+
+def test_diagnose_games_series_state_error_still_closes_pool(monkeypatch):
+    conn = _FakeAsyncConnection(rows=[_game_row("20251011LGKT0")])
+    pool = _make_async_pool(conn)
+    _install_pool(monkeypatch, pool)
+
+    async def _failing_fetch_series_state(passed_conn, evidence):
+        raise RuntimeError("series lookup failure")
+
+    monkeypatch.setattr(
+        audit_module, "_fetch_series_state", _failing_fetch_series_state
+    )
+
+    with pytest.raises(RuntimeError, match="series lookup failure"):
+        _diagnose()
+
+    _assert_pool_opened_and_closed(pool)
+
+
+def test_load_validation_input_awaits_diagnose_games(monkeypatch):
+    calls = []
+
+    async def _fake_diagnose_games(**kwargs):
+        calls.append(kwargs)
+        return [{"game_id": "g1"}]
+
+    monkeypatch.setattr(audit_module, "diagnose_games", _fake_diagnose_games)
+
+    records = asyncio.run(
+        audit_module.load_validation_input(
+            season_year=2025,
+            date_from=None,
+            date_to=None,
+            game_ids=["g1"],
+            max_games=1,
+            diagnosis_json=None,
+        )
+    )
+
+    assert records == [{"game_id": "g1"}]
+    assert calls[0]["game_ids"] == ["g1"]
+
+
+def test_main_diagnose_runs_async_path_and_keeps_exit_code(monkeypatch, tmp_path):
+    async def _fake_diagnose_games(**kwargs):
+        return []
+
+    monkeypatch.setattr(audit_module, "diagnose_games", _fake_diagnose_games)
+
+    rc = audit_module.main(
+        [
+            "diagnose",
+            "--season-year",
+            "2025",
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    )
+
+    assert rc == 0
