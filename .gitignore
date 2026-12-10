@@ -94,3 +94,4 @@ test_rag_search.py
 !/tests/test_rag_lifecycle_pg.py
 !/tests/test_game_status_contract.py
 /.worktrees
+!/tests/test_batch_coach_cache_async_pool.py
