@@ -6,6 +6,7 @@ Verify 2025(REGULAR) 매치업 캐시 배치 결과와 DB 상태의 일관성을
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any, Dict, List, Set
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.deps import get_connection_pool
+from app.deps import close_connection_pool, get_connection_pool
 from app.tools.team_code_resolver import CANONICAL_CODES
 
 from scripts.evaluate_coach_quality import evaluate_reports
@@ -59,20 +60,25 @@ def _load_report(path: str) -> Dict[str, Any]:
     return payload
 
 
-def _collect_db_rows(cache_keys: List[str]) -> Dict[str, Dict[str, Any]]:
+async def _collect_db_rows(cache_keys: List[str]) -> Dict[str, Dict[str, Any]]:
     if not cache_keys:
         return {}
 
     pool = get_connection_pool()
-    with pool.connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT cache_key, team_id, year, status, prompt_version, error_message
-            FROM coach_analysis_cache
-            WHERE cache_key = ANY(%s)
-            """,
-            (cache_keys,),
-        ).fetchall()
+    try:
+        await pool.open(wait=True, timeout=10.0)
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT cache_key, team_id, year, status, prompt_version, error_message
+                FROM coach_analysis_cache
+                WHERE cache_key = ANY(%s)
+                """,
+                (cache_keys,),
+            )
+            rows = await cur.fetchall()
+    finally:
+        await close_connection_pool()
 
     records: Dict[str, Dict[str, Any]] = {}
     for row in rows:
@@ -107,7 +113,7 @@ def _build_failure_output(
     }
 
 
-def _check_report(
+async def _check_report(
     report: Dict[str, Any],
     *,
     required_generated_success: int,
@@ -150,7 +156,7 @@ def _check_report(
     cache_keys = [
         str(item.get("cache_key")) for item in details if item.get("cache_key")
     ]
-    db_rows = _collect_db_rows(cache_keys)
+    db_rows = await _collect_db_rows(cache_keys)
     if len(db_rows) != len(set(cache_keys)):
         reasons.append("db:cache_key_not_found")
 
@@ -262,11 +268,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
+async def _async_main() -> int:
     args = parse_args()
     report = _load_report(args.report)
     required_years = set(parse_years_csv(args.require_years))
-    check_result = _check_report(
+    check_result = await _check_report(
         report,
         required_generated_success=args.required_generated_success,
         required_years=required_years if required_years else None,
@@ -293,6 +299,10 @@ def main() -> int:
         )
 
     return 0 if check_result["status"] == "PASS" else 1
+
+
+def main() -> int:
+    return asyncio.run(_async_main())
 
 
 if __name__ == "__main__":

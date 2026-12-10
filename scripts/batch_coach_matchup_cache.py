@@ -64,6 +64,9 @@ def _get_connection_pool():
             conninfo=settings.database_url,
             min_size=1,
             max_size=4,
+            # Open explicitly instead of relying on psycopg_pool's implicit open
+            # (open=None), which is deprecated and may change in future releases.
+            open=True,
             kwargs={
                 "autocommit": True,
                 "target_session_attrs": "read-write",
@@ -1840,6 +1843,15 @@ def _normalize_recovered_pending_result(item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def async_main(args: argparse.Namespace) -> int:
+    try:
+        return await _async_main_impl(args)
+    finally:
+        # Close this script's sync pool (not app.deps' async global pool) so
+        # worker threads are not left running; atexit remains as a backstop.
+        _close_sync_connection_pool()
+
+
+async def _async_main_impl(args: argparse.Namespace) -> int:
     years = parse_years(args.years)
     league_type = parse_league_type(args.league_type)
     request_mode = parse_request_mode(args.mode)
