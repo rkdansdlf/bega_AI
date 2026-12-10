@@ -49,8 +49,9 @@ class _FakeAsyncConnection:
 
     async def execute(self, sql, params=None):
         self.executed.append((sql, params))
-        if sql.lstrip().upper().startswith("SELECT"):
-            return _FakeCursor(rows=self.rows)
+        upper = sql.lstrip().upper()
+        if upper.startswith("SELECT") or "RETURNING" in upper:
+            return _FakeCursor(rows=self.rows, rowcount=len(self.rows))
         return _FakeCursor(rowcount=len(self.rows))
 
     async def commit(self):
@@ -130,7 +131,11 @@ def test_cleanup_expired_cache_dry_run_uses_async_pool(monkeypatch):
     # dry-run: SELECT만 실행되고 DELETE는 없어야 한다.
     assert len(conn.executed) == 1
     assert conn.executed[0][0].lstrip().upper().startswith("SELECT")
-    assert conn.executed[0][1] == (7, [2025])
+    assert conn.executed[0][1] == (
+        7,
+        list(cleanup_module.DEFAULT_EXCLUDED_PROMPT_VERSIONS),
+        [2025],
+    )
     assert not any(
         sql.lstrip().upper().startswith("DELETE") for sql, _ in conn.executed
     )
@@ -154,11 +159,11 @@ def test_cleanup_expired_cache_execute_deletes_and_commits(monkeypatch):
     assert result["dry_run"] is False
     assert result["would_delete"] == 2
     assert result["deleted"] == 2
-    # autocommit=True 환경이므로 commit 횟수 단언 대신 DELETE 실행 확인
-    assert len(conn.executed) == 2
-    assert conn.executed[0][0].lstrip().upper().startswith("SELECT")
-    assert conn.executed[1][0].lstrip().upper().startswith("DELETE")
-    assert any(sql.lstrip().upper().startswith("DELETE") for sql, _ in conn.executed)
+    # 실제 삭제는 DELETE ... RETURNING 단일 문장이다(SELECT 선조회 없음).
+    assert len(conn.executed) == 1
+    assert conn.executed[0][0].lstrip().upper().startswith("DELETE")
+    assert "RETURNING" in conn.executed[0][0].upper()
+    assert result["deleted_keys"] == ["key-1", "key-2"]
 
     assert len(pool.open_calls) == 1
     assert pool.open_calls[0]["kwargs"] == {"wait": True, "timeout": 10.0}
