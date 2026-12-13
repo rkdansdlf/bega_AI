@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import hashlib
 import logging
 import json
 import os
@@ -27,6 +28,7 @@ from .embedding_generations import (
 )
 from ..observability.tracing import traced
 from .exceptions import DBRetrievalError
+from .rag_storage import content_hash as _ai_service_content_hash
 from .request_scope import current_scope
 from .retrieval_contract import (
     RetrievalContractViolation,
@@ -444,6 +446,48 @@ async def execute_with_index_status_fallback(
         await cursor.execute(strip_index_status_filter(sql), params)
 
 
+def _canonical_chunk_content_hash(title: Optional[str], content: str) -> str:
+    """KBO_playwright canonical content hash (title + content, whitespace-collapsed).
+
+    Mirrors ``chunk_content_hash`` in KBO_playwright's
+    ``src/services/rag_index_identity.py``. The shared PostgreSQL table is
+    written predominantly by the crawler with this algorithm; rows ingested
+    through this service carry :func:`_ai_service_content_hash` instead.
+    Readers accept either (see ``_drop_stale_hash_rows``).
+    """
+    normalized = " ".join(f"{title or ''}\n{content or ''}".split()).strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _drop_stale_hash_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop rows whose stored content_hash matches neither writer's algorithm.
+
+    Inline-store defense (audit D-6): the generations path already joins on
+    ``e.content_hash IS NOT DISTINCT FROM r.content_hash``, but the inline
+    path compares nothing, so a chunk whose content changed after embedding
+    is served with a stale vector. Recomputing from the served title/content
+    and requiring a match under either writer's normalization catches that
+    drift. Rows without a stored hash are unverifiable and kept, matching
+    the crawler-side convention.
+    """
+    kept: List[Dict[str, Any]] = []
+    dropped = 0
+    for row in rows:
+        stored = row.get("content_hash")
+        if stored and stored != _canonical_chunk_content_hash(
+            row.get("title"), row.get("content") or ""
+        ) and stored != _ai_service_content_hash(row.get("content") or ""):
+            dropped += 1
+            continue
+        kept.append(row)
+    if dropped:
+        logger.warning(
+            "[Search] dropped %d stale row(s): content_hash matches neither writer algorithm",
+            dropped,
+        )
+    return kept
+
+
 @traced("retrieval", "similarity_search")
 async def similarity_search(
     conn: psycopg.AsyncConnection,
@@ -767,7 +811,9 @@ async def similarity_search(
 
     # Same result contract as the Oracle path: entity scope + provenance keys,
     # with the requested entity constraints re-verified on what came back.
-    eligible_rows = filter_retrievable_chunks([dict(row) for row in rows])
+    eligible_rows = _drop_stale_hash_rows(
+        filter_retrievable_chunks([dict(row) for row in rows])
+    )
     normalized = [
         normalize_result(
             row,

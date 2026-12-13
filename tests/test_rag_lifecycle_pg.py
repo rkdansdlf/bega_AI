@@ -20,6 +20,7 @@ psycopg = pytest.importorskip("psycopg")
 
 from app.config import get_settings  # noqa: E402
 from app.core import retrieval  # noqa: E402
+from app.core.rag_storage import content_hash  # noqa: E402
 from app.tools.document_query import DocumentQueryTool  # noqa: E402
 from app.tools.regulation_query import RegulationQueryTool  # noqa: E402
 
@@ -94,7 +95,7 @@ async def _insert_chunk(
             source_row_id,
             title,
             content,
-            f"hash-{source_row_id}",
+            content_hash(content),
             _vec_literal(_unit_vec(1536, 0)),
             json.dumps(payload_meta, ensure_ascii=False),
             json.dumps(payload_meta, ensure_ascii=False),
