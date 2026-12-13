@@ -25,18 +25,24 @@ from typing import Any, Dict, List, Optional
 import httpx
 from psycopg_pool import ConnectionPool
 
-os.environ.setdefault("BEGA_SKIP_APP_INIT", "1")
-
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app.core.coach_cache_contract import (
-    COACH_CACHE_PROMPT_VERSION,
-    COACH_CACHE_SCHEMA_VERSION,
-    build_coach_cache_identity,
-)
-from app.core.coach_cache_key import build_focus_signature, normalize_focus
-from app.config import get_settings
-from app.tools.team_code_resolver import CANONICAL_CODES, TeamCodeResolver
+_previous_skip_app_init = os.environ.get("BEGA_SKIP_APP_INIT")
+os.environ["BEGA_SKIP_APP_INIT"] = "1"
+try:
+    from app.core.coach_cache_contract import (
+        COACH_CACHE_PROMPT_VERSION,
+        COACH_CACHE_SCHEMA_VERSION,
+        build_coach_cache_identity,
+    )
+    from app.core.coach_cache_key import build_focus_signature, normalize_focus
+    from app.config import explicit_env_only_enabled, get_settings
+    from app.tools.team_code_resolver import CANONICAL_CODES, TeamCodeResolver
+finally:
+    if _previous_skip_app_init is None:
+        os.environ.pop("BEGA_SKIP_APP_INIT", None)
+    else:
+        os.environ["BEGA_SKIP_APP_INIT"] = _previous_skip_app_init
 
 logger = logging.getLogger(__name__)
 _sync_connection_pool: ConnectionPool | None = None
@@ -169,6 +175,9 @@ def _read_env_file_entries(path: Path) -> Dict[str, str]:
 
 
 def _preload_workspace_env(project_root: Path) -> None:
+    if explicit_env_only_enabled():
+        return
+
     for filename in LOCAL_TOKEN_ENV_FILES:
         for key, value in _read_env_file_entries(project_root / filename).items():
             os.environ.setdefault(key, value)
@@ -178,6 +187,8 @@ def resolve_default_internal_api_key(project_root: Path) -> str:
     env_value = (os.getenv("AI_INTERNAL_TOKEN", "") or "").strip()
     if env_value:
         return env_value
+    if explicit_env_only_enabled():
+        return ""
 
     for filename in LOCAL_TOKEN_ENV_FILES:
         token = (
@@ -209,7 +220,6 @@ def _detect_workspace_root(start: Path) -> Path:
 
 
 WORKSPACE_ROOT = _detect_workspace_root(PROJECT_ROOT)
-_preload_workspace_env(WORKSPACE_ROOT)
 _POSTSEASON_REPAIR_MODULE: Any = None
 
 
@@ -2212,6 +2222,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     try:
+        _preload_workspace_env(WORKSPACE_ROOT)
         args = parse_args()
         return asyncio.run(async_main(args))
     except Exception as exc:

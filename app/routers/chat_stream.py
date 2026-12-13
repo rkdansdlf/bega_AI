@@ -19,6 +19,7 @@ import secrets
 import tempfile
 import time
 from datetime import date, datetime
+from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from dotenv import load_dotenv
 
@@ -34,13 +35,18 @@ from fastapi import (
     UploadFile,
     File,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
+from starlette.background import BackgroundTask
 
+from .. import deps as ai_deps
 from ..config import explicit_env_only_enabled, get_settings
-from ..contracts.stream_requests import ChatStreamRequest
+from ..contracts.stream_requests import ChatFiltersRequest, ChatStreamRequest
 from ..deps import (
     get_agent,
+    get_baseball_connection_pool,
     get_connection_pool,
     get_rag_pipeline,
     require_ai_internal_token,
@@ -91,6 +97,7 @@ from ..core.rag import (
 )
 from ..tools.team_code_resolver import CANONICAL_CODES, TeamCodeResolver
 from ..tools.operator_data_query import (
+    get_operator_data_query_domain,
     is_operator_data_query,
     try_build_operator_fast_path_result,
 )
@@ -164,7 +171,7 @@ def _decode_history_payload(payload: Any) -> Optional[List[Dict[str, str]]]:
     if not payload:
         return None
 
-    items: Optional[List[Dict[str, Any]]] = None
+    items: Any = None
 
     if isinstance(payload, list):
         items = payload  # 이미 파싱된 리스트
@@ -176,14 +183,20 @@ def _decode_history_payload(payload: Any) -> Optional[List[Dict[str, str]]]:
             logger.warning("대화 history 디코딩에 실패했습니다.")
             return None
 
-    if not items:
+    if not isinstance(items, list) or not items:
         return None
 
     normalized: List[Dict[str, str]] = []
     for item in items[-MAX_HISTORY_MESSAGES:]:
+        if not isinstance(item, dict):
+            continue
         role = item.get("role")
         content = item.get("content")
-        if role not in {"user", "assistant"} or not isinstance(content, str):
+        if (
+            not isinstance(role, str)
+            or role not in {"user", "assistant"}
+            or not isinstance(content, str)
+        ):
             continue
         text = content.strip()
         if not text:
@@ -214,6 +227,87 @@ def _validate_chat_payload(payload: Dict[str, Any]) -> None:
             status_code=413,
             detail=f"요청 본문이 너무 큽니다. 최대 {MAX_CHAT_REQUEST_BYTES // 1024}KB까지 허용됩니다.",
         )
+
+
+def _validate_chat_filters(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    try:
+        return ChatFiltersRequest.model_validate(
+            {"filters": payload.get("filters")}
+        ).filters
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="filters는 객체 또는 null이어야 합니다.",
+        ) from exc
+
+
+def _chat_filter_openapi_extra() -> Dict[str, Any]:
+    return {
+        "requestBody": {
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "properties": {
+                            "filters": {
+                                "anyOf": [
+                                    {"type": "object", "additionalProperties": True},
+                                    {"type": "null"},
+                                ],
+                                "default": None,
+                                "title": "Filters",
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
+def _chat_filter_openapi_responses() -> Dict[int, Dict[str, Any]]:
+    return {
+        422: {
+            "description": "Invalid request body or filters.",
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "anyOf": [
+                            {"$ref": "#/components/schemas/HTTPValidationError"},
+                            {
+                                "type": "object",
+                                "properties": {"detail": {"type": "string"}},
+                                "required": ["detail"],
+                            },
+                        ]
+                    }
+                }
+            },
+        }
+    }
+
+
+async def _validate_chat_filters_before_agent(request: Request) -> None:
+    """Reject malformed filters before the agent dependency opens DB connections."""
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # Leave malformed JSON to FastAPI's normal request-body validation.
+        return
+
+    if not isinstance(payload, dict):
+        raise RequestValidationError(
+            [
+                {
+                    "type": "dict_type",
+                    "loc": ("body",),
+                    "msg": "Input should be a valid dictionary",
+                    "input": payload,
+                }
+            ]
+        )
+
+    _validate_chat_payload(payload)
+    _validate_chat_filters(payload)
 
 
 async def _render_answer(result: Dict[str, Any], style: str) -> str:
@@ -400,11 +494,20 @@ def _ensure_quality_answer_text(answer: str) -> str:
 
 async def _build_static_chat_result(question: str) -> Optional[Dict[str, Any]]:
     settings = get_settings()
-    if settings.operator_data_fast_path_enabled:
+    if settings.operator_data_fast_path_enabled and is_operator_data_query(question):
+        domain = get_operator_data_query_domain(question)
+        if domain is None:
+            return _build_manual_baseball_data_required_result(question)
         try:
-            pool = get_connection_pool()
+            pool = (
+                get_baseball_connection_pool()
+                if domain == "baseball"
+                else get_connection_pool()
+            )
             async with pool.connection() as conn:
-                result = await try_build_operator_fast_path_result(conn, question)
+                result = await try_build_operator_fast_path_result(
+                    conn, question, domain=domain
+                )
             if result is not None:
                 payload = dict(result)
                 payload["answer"] = _ensure_quality_answer_text(
@@ -421,10 +524,12 @@ async def _build_static_chat_result(question: str) -> Optional[Dict[str, Any]]:
                 )
                 return payload
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[ChatStatic] operator data fast-path skipped: %s", exc)
+            logger.warning(
+                "[ChatStatic] operator data fast-path skipped (error_type=%s)",
+                type(exc).__name__,
+            )
 
-        if is_operator_data_query(question):
-            return _build_manual_baseball_data_required_result(question)
+        return _build_manual_baseball_data_required_result(question)
 
     result = _build_static_kbo_faq_result(question)
     if result is None:
@@ -750,7 +855,10 @@ async def _async_update_hit_count(cache_key: str) -> None:
         async with pool.connection() as conn:
             await update_hit_count(conn, cache_key)
     except Exception as exc:
-        logger.warning("[ChatCache] hit_count background update failed: %s", exc)
+        logger.warning(
+            "[ChatCache] hit_count background update failed (error_type=%s)",
+            type(exc).__name__,
+        )
 
 
 async def _async_delete_cache_key(cache_key: str) -> None:
@@ -762,7 +870,10 @@ async def _async_delete_cache_key(cache_key: str) -> None:
         if deleted:
             logger.info("[ChatCache] Deleted stale key=%s...", cache_key[:8])
     except Exception as exc:
-        logger.warning("[ChatCache] stale cache delete failed: %s", exc)
+        logger.warning(
+            "[ChatCache] stale cache delete failed (error_type=%s)",
+            type(exc).__name__,
+        )
 
 
 async def _async_delete_semantic_cache_key(cache_key: str) -> None:
@@ -774,7 +885,10 @@ async def _async_delete_semantic_cache_key(cache_key: str) -> None:
         if deleted:
             logger.info("[ChatSemanticCache] Deleted stale key=%s...", cache_key[:8])
     except Exception as exc:
-        logger.warning("[ChatSemanticCache] stale cache delete failed: %s", exc)
+        logger.warning(
+            "[ChatSemanticCache] stale cache delete failed (error_type=%s)",
+            type(exc).__name__,
+        )
 
 
 async def _async_update_semantic_hit_count(cache_key: str) -> None:
@@ -785,7 +899,8 @@ async def _async_update_semantic_hit_count(cache_key: str) -> None:
             await update_semantic_hit_count(conn, cache_key)
     except Exception as exc:
         logger.warning(
-            "[ChatSemanticCache] hit_count background update failed: %s", exc
+            "[ChatSemanticCache] hit_count background update failed (error_type=%s)",
+            type(exc).__name__,
         )
 
 
@@ -846,7 +961,10 @@ async def _get_semantic_cache_hit(
     try:
         question_embedding = await async_embed_query(question, settings)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[ChatSemanticCache] embedding lookup failed: %s", exc)
+        logger.warning(
+            "[ChatSemanticCache] embedding lookup failed (error_type=%s)",
+            type(exc).__name__,
+        )
         return None
 
     if not question_embedding:
@@ -949,8 +1067,8 @@ async def _prepare_semantic_cache_hit_for_response(
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "[ChatSemanticCache] shadow observation connection failed: %s",
-                exc,
+                "[ChatSemanticCache] shadow observation connection failed (error_type=%s)",
+                type(exc).__name__,
             )
         record_semantic_shadow_decision(
             route=route,
@@ -1029,7 +1147,10 @@ async def _save_chat_response_caches(
     try:
         question_embedding = await async_embed_query(question, settings)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[ChatSemanticCache] embedding save failed: %s", exc)
+        logger.warning(
+            "[ChatSemanticCache] embedding save failed (error_type=%s)",
+            type(exc).__name__,
+        )
         return
     if not question_embedding:
         return
@@ -1215,8 +1336,8 @@ async def _request_is_disconnected(request: Optional[Request]) -> bool:
         return False
 
 
-def _log_cancelled_stream(question: str, source: str) -> None:
-    logger.info("chat_stream cancelled source=%s question=%s", source, question[:120])
+def _log_cancelled_stream(source: str) -> None:
+    logger.info("chat_stream cancelled source=%s", source)
 
 
 def _clone_perf_payload(raw_perf: Any) -> Dict[str, Any]:
@@ -1236,6 +1357,14 @@ def _finalize_stream_perf_payload(
         perf_payload["first_token_ms"] = first_message_ms
     perf_payload["stream_first_message_ms"] = first_message_ms
     return perf_payload
+
+
+def _public_chat_error(error: Any) -> Optional[str]:
+    if not error:
+        return None
+    if error == "MANUAL_BASEBALL_DATA_REQUIRED":
+        return error
+    return "temporary_generation_issue"
 
 
 def _temporary_generation_error_event() -> Dict[str, str]:
@@ -1276,21 +1405,21 @@ async def _chat_event_generator(
 
     if error_payload:
         if await _request_is_disconnected(request):
-            _log_cancelled_stream(question, "before-error-status")
+            _log_cancelled_stream("before-error-status")
             return
         yield {
             "event": "status",
             "data": json.dumps({"message": "⚠️"}, ensure_ascii=False),
         }
         if await _request_is_disconnected(request):
-            _log_cancelled_stream(question, "after-error-status")
+            _log_cancelled_stream("after-error-status")
             return
         yield {
             "event": "error",
             "data": json.dumps(error_payload, ensure_ascii=False),
         }
         if await _request_is_disconnected(request):
-            _log_cancelled_stream(question, "after-error")
+            _log_cancelled_stream("after-error")
             return
         yield {"event": "done", "data": "[DONE]"}
         return
@@ -1301,7 +1430,7 @@ async def _chat_event_generator(
         return
 
     if await _request_is_disconnected(request):
-        _log_cancelled_stream(question, "before-status")
+        _log_cancelled_stream("before-status")
         return
 
     yield {
@@ -1319,7 +1448,7 @@ async def _chat_event_generator(
             async for delta in answer:
                 if await _request_is_disconnected(request):
                     stream_cancelled = True
-                    _log_cancelled_stream(question, "downstream-disconnect")
+                    _log_cancelled_stream("downstream-disconnect")
                     break
                 if not delta:
                     continue
@@ -1331,10 +1460,13 @@ async def _chat_event_generator(
                 }
         except asyncio.CancelledError:
             stream_cancelled = True
-            _log_cancelled_stream(question, "answer-iterator-cancelled")
+            _log_cancelled_stream("answer-iterator-cancelled")
         except Exception as exc:  # noqa: BLE001
-            answer_stream_error = str(exc)
-            logger.exception("chat_stream answer iteration failed.")
+            answer_stream_error = type(exc).__name__
+            logger.error(
+                "chat_stream answer iteration failed (error_type=%s)",
+                answer_stream_error,
+            )
             fallback_text = (
                 "지금 답변이 중간에 잠깐 끊겼습니다. "
                 "같은 질문을 한 번 더 보내주시면 바로 다시 이어서 볼게요."
@@ -1349,7 +1481,7 @@ async def _chat_event_generator(
     else:
         if await _request_is_disconnected(request):
             stream_cancelled = True
-            _log_cancelled_stream(question, "before-single-message")
+            _log_cancelled_stream("before-single-message")
         else:
             rendered = await _render_answer(result, style)
             full_response_chunks.append(_ensure_quality_answer_text(rendered))
@@ -1363,7 +1495,7 @@ async def _chat_event_generator(
     full_response_text = "".join(full_response_chunks)
     if not stream_cancelled and await _request_is_disconnected(request):
         stream_cancelled = True
-        _log_cancelled_stream(question, "before-meta")
+        _log_cancelled_stream("before-meta")
 
     tool_results_raw = result.get("tool_results", [])
     tool_results_serialized = _safe_serialize(tool_results_raw)
@@ -1376,14 +1508,15 @@ async def _chat_event_generator(
     public_error = None
     internal_result_error = result.get("error")
     if internal_result_error:
+        public_result_error = _public_chat_error(internal_result_error)
         logger.warning(
             "chat_stream user_error_hidden result_error=%s",
-            internal_result_error,
+            public_result_error,
         )
-        public_error = "temporary_generation_issue"
+        public_error = public_result_error
     if answer_stream_error:
         logger.warning(
-            "chat_stream user_error_hidden stream_error=%s",
+            "chat_stream user_error_hidden stream_error_type=%s",
             answer_stream_error,
         )
         public_error = "temporary_generation_issue"
@@ -1485,7 +1618,9 @@ async def _chat_event_generator(
             )
             _record_cache_by_intent(intent, "miss")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[ChatCache] save failed: %s", exc)
+            logger.warning(
+                "[ChatCache] save failed (error_type=%s)", type(exc).__name__
+            )
     if full_response_text and not result_error and not public_error:
         record_chat_token_estimate(
             get_settings(),
@@ -1512,7 +1647,53 @@ async def _chat_event_generator(
     yield {"event": "done", "data": "[DONE]"}
 
 
+async def _close_live_stream_iterator(iterator: Any, *, source: str) -> None:
+    close_iterator = getattr(iterator, "aclose", None)
+    if not callable(close_iterator):
+        return
+    try:
+        await close_iterator()
+    except asyncio.CancelledError:
+        current_task = asyncio.current_task()
+        if current_task is None or current_task.cancelling():
+            raise
+        logger.warning("chat_stream %s cleanup was cancelled", source)
+    except Exception as exc:  # cleanup must not mask the stream outcome
+        logger.warning(
+            "chat_stream %s cleanup failed: %s",
+            source,
+            type(exc).__name__,
+        )
+
+
 async def _chat_live_event_generator(
+    *,
+    request: Optional[Request],
+    question: str,
+    filters: Optional[Dict[str, Any]],
+    style: str,
+    cache_key: Optional[str],
+    stream,
+) -> AsyncGenerator[Dict[str, str], None]:
+    event_stream = _chat_live_event_generator_body(
+        request=request,
+        question=question,
+        filters=filters,
+        style=style,
+        cache_key=cache_key,
+        stream=stream,
+    )
+    try:
+        async for event in event_stream:
+            yield event
+    finally:
+        try:
+            await _close_live_stream_iterator(event_stream, source="event stream")
+        finally:
+            await _close_live_stream_iterator(stream, source="upstream stream")
+
+
+async def _chat_live_event_generator_body(
     *,
     request: Optional[Request],
     question: str,
@@ -1530,7 +1711,7 @@ async def _chat_live_event_generator(
     stream_cancelled = False
 
     if await _request_is_disconnected(request):
-        _log_cancelled_stream(question, "before-live-status")
+        _log_cancelled_stream("before-live-status")
         return
 
     yield {
@@ -1550,7 +1731,7 @@ async def _chat_live_event_generator(
         async for event in stream:
             if await _request_is_disconnected(request):
                 stream_cancelled = True
-                _log_cancelled_stream(question, "downstream-disconnect-live")
+                _log_cancelled_stream("downstream-disconnect-live")
                 break
 
             event_type = event.get("type")
@@ -1597,10 +1778,13 @@ async def _chat_live_event_generator(
                     buffered_meta = raw_meta
     except asyncio.CancelledError:
         stream_cancelled = True
-        _log_cancelled_stream(question, "live-stream-cancelled")
+        _log_cancelled_stream("live-stream-cancelled")
     except Exception as exc:  # noqa: BLE001
-        answer_stream_error = str(exc)
-        logger.exception("chat_stream process_query_stream iteration failed.")
+        answer_stream_error = type(exc).__name__
+        logger.error(
+            "chat_stream process_query_stream iteration failed (error_type=%s)",
+            answer_stream_error,
+        )
         fallback_text = (
             "지금 답변이 중간에 잠깐 끊겼습니다. "
             "같은 질문을 한 번 더 보내주시면 바로 다시 이어서 볼게요."
@@ -1616,7 +1800,7 @@ async def _chat_live_event_generator(
     full_response_text = "".join(full_response_chunks)
     if not stream_cancelled and await _request_is_disconnected(request):
         stream_cancelled = True
-        _log_cancelled_stream(question, "before-live-meta")
+        _log_cancelled_stream("before-live-meta")
 
     tool_results_raw = buffered_meta.get("tool_results", [])
     tool_results_serialized = _safe_serialize(tool_results_raw)
@@ -1628,14 +1812,15 @@ async def _chat_live_event_generator(
     public_error = None
     internal_result_error = buffered_meta.get("error")
     if internal_result_error:
+        public_result_error = _public_chat_error(internal_result_error)
         logger.warning(
             "chat_stream user_error_hidden result_error=%s",
-            internal_result_error,
+            public_result_error,
         )
-        public_error = "temporary_generation_issue"
+        public_error = public_result_error
     if answer_stream_error:
         logger.warning(
-            "chat_stream user_error_hidden stream_error=%s",
+            "chat_stream user_error_hidden stream_error_type=%s",
             answer_stream_error,
         )
         public_error = "temporary_generation_issue"
@@ -1737,7 +1922,9 @@ async def _chat_live_event_generator(
             )
             _record_cache_by_intent(intent, "miss")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[ChatCache] save failed: %s", exc)
+            logger.warning(
+                "[ChatCache] save failed (error_type=%s)", type(exc).__name__
+            )
     if full_response_text and not result_error and not public_error:
         record_chat_token_estimate(
             settings,
@@ -1829,8 +2016,11 @@ async def _chat_stream_event_generator(
     if hasattr(agent, "process_query_stream"):
         try:
             live_stream = agent.process_query_stream(question, context=agent_context)
-        except Exception:  # noqa: BLE001
-            logger.exception("chat_stream live stream initialization failed.")
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "chat_stream live stream initialization failed (error_type=%s)",
+                type(exc).__name__,
+            )
             live_stream = None
         else:
             async for event in _chat_live_event_generator(
@@ -1852,13 +2042,13 @@ async def _chat_stream_event_generator(
             context=agent_context,
         )
     except asyncio.CancelledError:
-        logger.info(
-            "chat_stream cancelled before response could start. question=%s",
-            question[:120],
-        )
+        _log_cancelled_stream("before-response-start")
         raise
-    except Exception:  # noqa: BLE001
-        logger.exception("chat_stream에서 오류가 발생했습니다.")
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "chat_stream request processing failed (error_type=%s)",
+            type(exc).__name__,
+        )
         error_payload = {
             "message": "temporary_issue",
             "detail": "지금은 응답 템포가 잠깐 흔들리고 있어요. 같은 질문을 다시 보내주세요.",
@@ -1876,6 +2066,64 @@ async def _chat_stream_event_generator(
         yield event
 
 
+async def _finish_chat_reservation(reservation: ChatQueueReservation) -> None:
+    if reservation.admitted:
+        await reservation.release()
+    else:
+        await reservation.cancel()
+
+
+async def _reserve_fast_path_chat_capacity(settings) -> ChatQueueReservation | None:
+    """Apply the shared stream RPM budget to static and cached responses.
+
+    Fast paths fail with 429 instead of occupying a queue position while
+    holding a response that is already ready to send.
+    """
+    if not bool(getattr(settings, "chat_queue_enabled", True)):
+        return None
+
+    try:
+        reservation = await get_chat_queue(settings).reserve()
+    except ChatQueueFull as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="요청이 많아 잠시 후 다시 시도해주세요.",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+
+    if not reservation.admitted:
+        status = reservation.status()
+        if not reservation.admitted:
+            await reservation.cancel()
+            raise HTTPException(
+                status_code=429,
+                detail="요청이 많아 잠시 후 다시 시도해주세요.",
+                headers={"Retry-After": str(max(1, status.estimated_wait_time))},
+            )
+
+    return reservation
+
+
+def _attach_fast_path_reservation(
+    response: Any,
+    reservation: ChatQueueReservation | None,
+) -> Any:
+    if reservation is not None:
+        body_iterator = getattr(response, "body_iterator", None)
+        if body_iterator is not None:
+
+            async def cleanup_body_iterator() -> AsyncGenerator[Any, None]:
+                try:
+                    async for chunk in body_iterator:
+                        yield chunk
+                finally:
+                    await _finish_chat_reservation(reservation)
+
+            response.body_iterator = cleanup_body_iterator()
+        response.background = BackgroundTask(_finish_chat_reservation, reservation)
+    return response
+
+
 async def _queued_chat_stream_event_generator(
     *,
     request: Request,
@@ -1890,21 +2138,23 @@ async def _queued_chat_stream_event_generator(
     async def is_disconnected() -> bool:
         return await _request_is_disconnected(request)
 
-    if not reservation.admitted:
-        async for status in reservation.iter_statuses(
-            disconnect_checker=is_disconnected
-        ):
-            yield {
-                "event": "queue",
-                "data": json.dumps(status.to_payload(), ensure_ascii=False),
-            }
-            if status.state == "processing":
-                break
-
-    if not reservation.admitted:
-        return
-
     try:
+        if not reservation.admitted:
+            statuses = reservation.iter_statuses(disconnect_checker=is_disconnected)
+            try:
+                async for status in statuses:
+                    yield {
+                        "event": "queue",
+                        "data": json.dumps(status.to_payload(), ensure_ascii=False),
+                    }
+                    if status.state == "processing":
+                        break
+            finally:
+                await statuses.aclose()
+
+        if not reservation.admitted:
+            return
+
         async for event in _chat_stream_event_generator(
             request=request,
             question=question,
@@ -1916,7 +2166,7 @@ async def _queued_chat_stream_event_generator(
         ):
             yield event
     finally:
-        await reservation.release()
+        await _finish_chat_reservation(reservation)
 
 
 def _make_queued_stream_response(
@@ -1932,7 +2182,7 @@ def _make_queued_stream_response(
     event_version: int = 1,
 ) -> EventSourceResponse:
     settings = get_settings()
-    return versioned_event_source(
+    response = versioned_event_source(
         _queued_chat_stream_event_generator(
             request=request,
             question=question,
@@ -1951,6 +2201,8 @@ def _make_queued_stream_response(
         },
         ping=max(1, int(settings.chat_sse_ping_seconds)),
     )
+    response.background = BackgroundTask(_finish_chat_reservation, reservation)
+    return response
 
 
 class ChatPayload(Dict[str, Any]):
@@ -1976,6 +2228,42 @@ def _validate_chat_question(question: Any) -> str:
         )
 
     return normalized
+
+
+async def _get_chat_agent(
+    request: Request,
+) -> AsyncGenerator[Optional[BaseballStatisticsAgent], None]:
+    """Skip agent/database setup only for validated, local static FAQ answers."""
+    if request.method == "GET":
+        question = _validate_chat_question(request.query_params.get("q", ""))
+    else:
+        try:
+            payload = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            payload = None
+        question = (
+            _validate_chat_question(payload.get("question", ""))
+            if isinstance(payload, dict)
+            else None
+        )
+
+    if question is not None:
+        static_result = _build_static_kbo_faq_result(question)
+        if (
+            not is_operator_data_query(question)
+            and static_result is not None
+            and static_result.get("intent") != "manual_data_request"
+            and static_result.get("strategy") != "manual_baseball_data_required"
+        ):
+            yield None
+            return
+
+    async with asynccontextmanager(ai_deps.get_db_connection)() as conn:
+        async with asynccontextmanager(
+            ai_deps.get_baseball_db_connection
+        )() as baseball_conn:
+            async with asynccontextmanager(get_agent)(conn, baseball_conn) as agent:
+                yield agent
 
 
 def _normalize_content_type(content_type: Optional[str]) -> str:
@@ -2012,25 +2300,31 @@ async def _read_upload_with_limit(
         return spool.read(), content_type or "application/octet-stream"
 
 
-@router.post("/completion")
+@router.post(
+    "/completion",
+    responses=_chat_filter_openapi_responses(),
+    openapi_extra=_chat_filter_openapi_extra(),
+)
 async def chat_completion(
     payload: Dict[str, Any] = Body(...),
-    agent: BaseballStatisticsAgent = Depends(get_agent),
     __: None = Depends(rate_limit_chat_dependency),  # 요청 빈도 제한 적용
     _: None = Depends(require_ai_internal_token),
+    __filters: None = Depends(_validate_chat_filters_before_agent),
+    agent: Optional[BaseballStatisticsAgent] = Depends(_get_chat_agent),
 ):
     """단일 JSON 응답으로 전체 채팅 답변을 반환하는 엔드포인트입니다."""
     _validate_chat_payload(payload)
+    filters = _validate_chat_filters(payload)
     question = _validate_chat_question(payload.get("question", ""))
 
-    filters = payload.get("filters")
     history = _decode_history_payload(payload.get("history"))
     cache_bypass = bool(payload.get("cache_bypass"))
 
     static_result = await _build_static_chat_result(question)
     if static_result is not None:
-        logger.info("[ChatStatic] completion fast-path question=%s", question[:120])
+        logger.info("[ChatStatic] completion fast-path")
         return JSONResponse(_safe_serialize(static_result))
+    assert agent is not None, "non-static chat requests require an agent"
 
     cacheable = (
         not cache_bypass and (history is None) and (not has_temporal_keyword(question))
@@ -2126,8 +2420,7 @@ async def chat_completion(
             result = await agent.process_query(question, context=context)
     except asyncio.TimeoutError as exc:
         logger.warning(
-            "chat_completion timeout before answer stream: question=%s timeout=%.1fs",
-            question[:80],
+            "chat_completion timeout before answer stream: timeout=%.1fs",
             completion_timeout_seconds,
         )
         raise HTTPException(
@@ -2161,21 +2454,25 @@ async def chat_completion(
             model_usage_complete = True
         except TimeoutError as exc:
             logger.warning(
-                "chat_completion timeout while consuming stream: question=%s timeout=%.1fs",
-                question[:80],
+                "chat_completion timeout while consuming stream: timeout=%.1fs",
                 completion_timeout_seconds,
             )
             raise HTTPException(
                 status_code=504,
                 detail="답변 생성 시간이 초과되었습니다. 잠시 후 다시 시도해주세요.",
             ) from exc
-        except Exception as e:
-            logger.error("Error consuming generator: %s", e)
+        except Exception as exc:
+            logger.error(
+                "Error consuming generator (error_type=%s)",
+                type(exc).__name__,
+            )
             public_error = "temporary_generation_issue"
             if full_answer_chunks:
                 result["answer"] = "".join(full_answer_chunks)
             else:
-                result["answer"] = _build_completion_fallback_answer(str(e))
+                result["answer"] = _build_completion_fallback_answer(
+                    "temporary_generation_issue"
+                )
         if public_error:
             result["error"] = public_error
             result["verified"] = False
@@ -2221,7 +2518,10 @@ async def chat_completion(
                 )
                 _record_cache_by_intent(intent, "miss")
             except Exception as exc:
-                logger.warning("[ChatCache] completion save failed: %s", exc)
+                logger.warning(
+                    "[ChatCache] completion save failed (error_type=%s)",
+                    type(exc).__name__,
+                )
         if full_response_text and not result_error:
             record_chat_token_estimate(
                 settings,
@@ -2244,11 +2544,12 @@ async def chat_completion(
                 payload_serialized["answer"] = _ensure_quality_answer_text(answer_text)
             payload_serialized.setdefault("cached", False)
             if payload_serialized.get("error"):
+                public_error = _public_chat_error(payload_serialized.get("error"))
                 logger.warning(
                     "chat_completion user_error_hidden error=%s",
-                    payload_serialized.get("error"),
+                    public_error,
                 )
-                payload_serialized["error"] = "temporary_generation_issue"
+                payload_serialized["error"] = public_error
         return JSONResponse(payload_serialized)
     else:
         # result가 객체라면 dict로 변환
@@ -2277,7 +2578,11 @@ async def chat_completion(
         )
 
 
-@router.post("/stream")
+@router.post(
+    "/stream",
+    responses=_chat_filter_openapi_responses(),
+    openapi_extra=_chat_filter_openapi_extra(),
+)
 async def chat_stream_post(
     payload: Dict[str, Any] = Body(...),
     style: str = Query("markdown", pattern="^(markdown|json|compact)$"),
@@ -2285,30 +2590,36 @@ async def chat_stream_post(
         default=None,
         alias="X-AI-Event-Version",
     ),
-    agent: BaseballStatisticsAgent = Depends(get_agent),
+    __: None = Depends(rate_limit_chat_dependency),
     _: None = Depends(require_ai_internal_token),
+    __filters: None = Depends(_validate_chat_filters_before_agent),
+    agent: Optional[BaseballStatisticsAgent] = Depends(_get_chat_agent),
     request: Request = None,
 ):
     """POST 요청을 통해 질문을 받고, 답변을 SSE 스트림으로 반환합니다."""
     _validate_chat_payload(payload)
+    filters = _validate_chat_filters(payload)
     event_version = negotiate_event_version(
         event_version_header,
         endpoint="chat",
     )
     question = _validate_chat_question(payload.get("question", ""))
-    filters = payload.get("filters")
     history = _decode_history_payload(payload.get("history"))
     cache_bypass = bool(payload.get("cache_bypass"))
 
     # payload에 style이 지정된 경우, 쿼리 파라미터보다 우선 적용합니다.
     style_override = payload.get("style")
-    if style_override in {"markdown", "json", "compact"}:
+    if isinstance(style_override, str) and style_override in {
+        "markdown",
+        "json",
+        "compact",
+    }:
         style = style_override
 
     typed_payload = ChatStreamRequest.model_validate(
         {
             "question": question,
-            "filters": filters if isinstance(filters, dict) else None,
+            "filters": filters,
             "history": history,
             "cache_bypass": bool(payload.get("cache_bypass")),
             "style": style,
@@ -2318,12 +2629,20 @@ async def chat_stream_post(
 
     static_result = await _build_static_chat_result(question)
     if static_result is not None:
-        logger.info("[ChatStatic] stream fast-path question=%s", question[:120])
-        return await _make_static_sse_response(
-            static_result,
-            style,
-            event_version,
-        )
+        logger.info("[ChatStatic] stream fast-path")
+        reservation = await _reserve_fast_path_chat_capacity(get_settings())
+        try:
+            response = await _make_static_sse_response(
+                static_result,
+                style,
+                event_version,
+            )
+        except BaseException:
+            if reservation is not None:
+                await _finish_chat_reservation(reservation)
+            raise
+        return _attach_fast_path_reservation(response, reservation)
+    assert agent is not None, "non-static chat requests require an agent"
 
     # 캐시 적용 조건: history-free 쿼리이고 실시간 키워드 없음
     # history가 있으면 대화 맥락이 있으므로 캐싱 불가
@@ -2369,12 +2688,19 @@ async def chat_stream_post(
                     history=history,
                     planner_mode=str(cached.get("planner_mode") or "unknown"),
                 )
-                return _make_cached_sse_response(
-                    cached,
-                    style,
-                    cache_key,
-                    event_version=event_version,
-                )
+                reservation = await _reserve_fast_path_chat_capacity(get_settings())
+                try:
+                    response = _make_cached_sse_response(
+                        cached,
+                        style,
+                        cache_key,
+                        event_version=event_version,
+                    )
+                except BaseException:
+                    if reservation is not None:
+                        await _finish_chat_reservation(reservation)
+                    raise
+                return _attach_fast_path_reservation(response, reservation)
         semantic_hit = await _prepare_semantic_cache_hit_for_response(
             route="stream",
             question=question,
@@ -2384,13 +2710,20 @@ async def chat_stream_post(
         )
         if semantic_hit:
             semantic_cached, semantic_key = semantic_hit
-            return _make_cached_sse_response(
-                semantic_cached,
-                style,
-                semantic_key,
-                event_version=event_version,
-                semantic_cached=True,
-            )
+            reservation = await _reserve_fast_path_chat_capacity(get_settings())
+            try:
+                response = _make_cached_sse_response(
+                    semantic_cached,
+                    style,
+                    semantic_key,
+                    event_version=event_version,
+                    semantic_cached=True,
+                )
+            except BaseException:
+                if reservation is not None:
+                    await _finish_chat_reservation(reservation)
+                raise
+            return _attach_fast_path_reservation(response, reservation)
 
     settings = get_settings()
     if bool(getattr(settings, "chat_queue_enabled", True)):
@@ -2432,10 +2765,9 @@ async def chat_stream_post(
 async def chat_stream_get(
     q: str = Query("", description="질문 텍스트"),
     style: str = Query("markdown", pattern="^(markdown|json|compact)$"),
-    agent: BaseballStatisticsAgent = Depends(get_agent),
-    pipeline: Any = Depends(get_rag_pipeline),
     __: None = Depends(rate_limit_chat_dependency),
     _: None = Depends(require_ai_internal_token),
+    agent: Optional[BaseballStatisticsAgent] = Depends(_get_chat_agent),
     request: Request = None,
 ):
     """GET 요청을 통해 질문을 받고, 답변을 SSE 스트림으로 반환합니다."""
@@ -2448,6 +2780,12 @@ async def chat_stream_get(
 
     # GET 엔드포인트: filters 없음, cache_key 없음 (캐싱 미적용)
     # GET은 브라우저 테스트/디버깅 용도이므로 캐싱 복잡도를 추가하지 않음
+    static_result = await _build_static_chat_result(question)
+    if static_result is not None:
+        logger.info("[ChatStatic] legacy GET stream fast-path")
+        return await _make_static_sse_response(static_result, style, event_version=1)
+
+    assert agent is not None, "non-static chat requests require an agent"
     return await _stream_response(
         request,
         question,
@@ -2455,7 +2793,6 @@ async def chat_stream_get(
         style=style,
         history=history,
         agent=agent,
-        pipeline=pipeline,
         cache_key=None,
         event_version=1,
     )
@@ -2511,19 +2848,18 @@ async def transcribe_audio(
         )
 
         logger.info(f" 변환 성공! 텍스트 길이: {len(response.text)}")
-        logger.info(f"변환된 텍스트: {response.text}")
 
         return {"text": response.text}
 
     except HTTPException as exc:
+        status_code = exc.status_code
         logger.warning(
-            "Voice transcription request rejected: status=%s detail=%s",
-            exc.status_code,
-            exc.detail,
+            "Voice transcription request rejected: status=%s",
+            status_code,
         )
         raise
-    except Exception:
-        logger.exception("음성 변환 중 오류가 발생했습니다.")
+    except Exception as exc:
+        logger.error("Voice transcription failed (error_type=%s)", type(exc).__name__)
         raise HTTPException(
             status_code=500,
             detail="서버 오류가 발생했습니다. 잠시 후 다시 시도해주세요.",
@@ -2554,7 +2890,10 @@ async def _require_chat_cache_admin(
 
 
 @router.get("/cache/stats")
-async def chat_cache_stats(_: None = Depends(_require_chat_cache_admin)):
+async def chat_cache_stats(
+    _: None = Depends(require_ai_internal_token),
+    cache_admin: None = Depends(_require_chat_cache_admin),
+):
     """캐시 현황 통계를 반환합니다."""
     pool = get_connection_pool()
     async with pool.connection() as conn:
@@ -2565,7 +2904,8 @@ async def chat_cache_stats(_: None = Depends(_require_chat_cache_admin)):
 @router.delete("/cache")
 async def flush_cache_by_intent(
     intent: str = Query(..., description="삭제할 intent"),
-    _: None = Depends(_require_chat_cache_admin),
+    _: None = Depends(require_ai_internal_token),
+    cache_admin: None = Depends(_require_chat_cache_admin),
 ):
     """특정 intent의 캐시 항목을 모두 삭제합니다."""
     pool = get_connection_pool()
@@ -2577,7 +2917,8 @@ async def flush_cache_by_intent(
 @router.delete("/cache/{cache_key}")
 async def invalidate_cache_entry(
     cache_key: str,
-    _: None = Depends(_require_chat_cache_admin),
+    _: None = Depends(require_ai_internal_token),
+    cache_admin: None = Depends(_require_chat_cache_admin),
 ):
     """특정 캐시 키를 무효화합니다."""
     pool = get_connection_pool()

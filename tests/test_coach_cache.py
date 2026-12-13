@@ -23,6 +23,7 @@ from tests.coach_test_support import (
     _install_coach_endpoint_cache_hit,
 )
 
+
 class TestTTLCache:
     """TTL 캐시 테스트"""
 
@@ -74,6 +75,19 @@ class TestTTLCache:
         stats = cache.stats()
         assert stats["total_entries"] <= 3
 
+    def test_cache_update_at_capacity_preserves_other_entries(self):
+        """가득 찬 캐시에서 같은 키 갱신은 다른 유효 항목을 퇴출하지 않는다."""
+        from app.tools.database_query import TTLCache
+
+        cache = TTLCache(ttl_seconds=60, max_size=2)
+        cache.set("first", "first-value")
+        cache.set("second", "second-value")
+
+        cache.set("second", "updated-value")
+
+        assert cache.get("first") == "first-value"
+        assert cache.get("second") == "updated-value"
+
     def test_cache_stats(self):
         """캐시 통계 테스트"""
         from app.tools.database_query import TTLCache
@@ -105,22 +119,26 @@ class TestToolCallerParallel:
         """
 
         async def _async_test():
-            import time
             import asyncio
             from app.agents.tool_caller import ToolCaller, ToolCall
 
             caller = ToolCaller()
-            call_times = []
+            started_tools = set()
+            both_tools_started = asyncio.Event()
 
-            # 시작 시간을 기록하는 추적 도구 (native async — await 지점에서 진짜 동시 실행)
+            # 양쪽 도구가 모두 시작되어야 해제되는 barrier로 병렬 실행을 검증한다.
             async def tracking_tool_1(param1: str) -> dict:
-                call_times.append(("tool_1", time.time()))
-                await asyncio.sleep(0.1)  # 비동기 I/O 시뮬레이션
+                started_tools.add("tool_1")
+                if len(started_tools) == 2:
+                    both_tools_started.set()
+                await both_tools_started.wait()
                 return {"result": f"tool1: {param1}"}
 
             async def tracking_tool_2(param2: str) -> dict:
-                call_times.append(("tool_2", time.time()))
-                await asyncio.sleep(0.1)  # 비동기 I/O 시뮬레이션
+                started_tools.add("tool_2")
+                if len(started_tools) == 2:
+                    both_tools_started.set()
+                await both_tools_started.wait()
                 return {"result": f"tool2: {param2}"}
 
             caller.register_tool(
@@ -142,19 +160,14 @@ class TestToolCallerParallel:
                 ToolCall("tracking_tool_2", {"param2": "test2"}),
             ]
 
-            results = await caller.execute_multiple_tools_parallel(tool_calls)
+            results = await asyncio.wait_for(
+                caller.execute_multiple_tools_parallel(tool_calls), timeout=1
+            )
 
             # 검증: 두 도구 모두 호출됨
-            assert len(call_times) == 2
+            assert started_tools == {"tool_1", "tool_2"}
             assert len(results) == 2
             assert all(r.success for r in results)
-
-            # [P3 Fix] 동시성 검증: 두 도구가 거의 동시에 시작되었는지 확인
-            # 순차 실행이면 0.1초 이상 차이, 병렬이면 0.05초 이내
-            time_diff = abs(call_times[0][1] - call_times[1][1])
-            assert (
-                time_diff < 0.05
-            ), f"Tools not started concurrently: {time_diff:.3f}s apart"
 
         asyncio.run(_async_test())
 
@@ -184,6 +197,103 @@ class TestToolCallerParallel:
 
             assert results[0].success is True
             assert results[1].success is False
+
+        asyncio.run(_async_test())
+
+    def test_parallel_execution_propagates_child_cancellation(self):
+        """자식 도구의 취소는 결과로 오인하지 않고 호출자에게 전파해야 한다."""
+
+        async def _async_test():
+            from app.agents.tool_caller import ToolCaller, ToolCall
+
+            caller = ToolCaller()
+
+            async def cancel_tool() -> None:
+                raise asyncio.CancelledError("tool operation cancelled")
+
+            caller.register_tool("cancel_tool", "Cancel", {}, cancel_tool)
+
+            with pytest.raises(asyncio.CancelledError):
+                await caller.execute_multiple_tools_parallel(
+                    [ToolCall("cancel_tool", {})]
+                )
+
+        asyncio.run(_async_test())
+
+    def test_child_cancellation_cancels_and_joins_siblings(self):
+        """자식 취소 시 형제 도구도 정리한 뒤 병렬 호출을 끝내야 한다."""
+
+        async def _async_test():
+            from app.agents.tool_caller import ToolCaller, ToolCall
+
+            caller = ToolCaller()
+            sibling_started = asyncio.Event()
+            sibling_cleaned_up = asyncio.Event()
+
+            async def blocked_tool() -> None:
+                sibling_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    sibling_cleaned_up.set()
+
+            async def cancel_tool() -> None:
+                await sibling_started.wait()
+                raise asyncio.CancelledError
+
+            caller.register_tool("blocked_tool", "Blocked", {}, blocked_tool)
+            caller.register_tool("cancel_tool", "Cancel", {}, cancel_tool)
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(
+                    caller.execute_multiple_tools_parallel(
+                        [ToolCall("blocked_tool", {}), ToolCall("cancel_tool", {})]
+                    ),
+                    timeout=0.5,
+                )
+
+            assert sibling_cleaned_up.is_set()
+
+        asyncio.run(_async_test())
+
+    def test_parent_cancellation_cleans_running_and_queued_tools(self):
+        """호출자 취소 시 실행 중 도구를 정리하고 semaphore 대기도 취소해야 한다."""
+
+        async def _async_test():
+            from app.agents.tool_caller import ToolCaller, ToolCall
+
+            caller = ToolCaller()
+            running_started = asyncio.Event()
+            running_cleaned_up = asyncio.Event()
+            queued_started = asyncio.Event()
+
+            async def running_tool() -> None:
+                running_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    running_cleaned_up.set()
+
+            async def queued_tool() -> None:
+                queued_started.set()
+
+            caller.register_tool("running_tool", "Running", {}, running_tool)
+            caller.register_tool("queued_tool", "Queued", {}, queued_tool)
+
+            batch_task = asyncio.create_task(
+                caller.execute_multiple_tools_parallel(
+                    [ToolCall("running_tool", {}), ToolCall("queued_tool", {})],
+                    max_concurrency=1,
+                )
+            )
+            await asyncio.wait_for(running_started.wait(), timeout=1)
+            batch_task.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(batch_task, timeout=1)
+
+            assert running_cleaned_up.is_set()
+            assert not queued_started.is_set()
 
         asyncio.run(_async_test())
 

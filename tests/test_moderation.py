@@ -190,8 +190,118 @@ def test_moderation_openrouter_provider_uses_model_without_gemini_key(
     }
 
 
+@pytest.mark.parametrize(
+    "provider_payload,json_error",
+    [
+        ({"choices": [{"message": {"content": ""}}]}, False),
+        ({"choices": [{"message": {}}]}, False),
+        ({"choices": []}, False),
+        ({}, False),
+        (None, True),
+    ],
+)
+def test_moderation_empty_openrouter_decision_uses_rule_fallback(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_payload: dict[str, object] | None,
+    json_error: bool,
+) -> None:
+    monkeypatch.setattr(
+        "app.routers.moderation.get_settings",
+        lambda: _settings(openrouter_api_key="openrouter-test-key"),
+    )
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object] | None:
+            if json_error:
+                raise ValueError("invalid provider JSON")
+            return provider_payload
+
+    class FakeClient:
+        async def post(self, _url: str, **_kwargs: object) -> FakeResponse:
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        moderation,
+        "get_shared_httpx_client",
+        lambda *args, **kwargs: FakeClient(),
+        raising=False,
+    )
+
+    response = client.post(
+        "/moderation/safety-check",
+        json={"content": "오늘 경기 정말 재밌었어요!"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["action"] == "ALLOW"
+    assert response.json()["decisionSource"] == "FALLBACK"
+    assert response.json()["riskLevel"] == "LOW"
+
+
+@pytest.mark.parametrize(
+    "model_text,content,expected_action,expected_risk",
+    [
+        ("not-json", "오늘 경기 정말 재밌었어요!", "ALLOW", "LOW"),
+        (
+            '{"category":"SAFE","reason":"","action":"MAYBE","riskLevel":"LOW"}',
+            "오늘 경기 정말 재밌었어요!",
+            "ALLOW",
+            "LOW",
+        ),
+        (
+            '{"category":"SAFE","reason":"","riskLevel":"LOW"}',
+            "오늘 경기 정말 재밌었어요!",
+            "ALLOW",
+            "LOW",
+        ),
+        ("not-json", "병신", "BLOCK", "HIGH"),
+    ],
+)
+def test_openrouter_http_200_invalid_decision_text_uses_rule_fallback(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    model_text: str,
+    content: str,
+    expected_action: str,
+    expected_risk: str,
+) -> None:
+    monkeypatch.setattr(
+        "app.routers.moderation.get_settings",
+        lambda: _settings(openrouter_api_key="openrouter-test-key"),
+    )
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {"choices": [{"message": {"content": model_text}}]}
+
+    class FakeClient:
+        async def post(self, _url: str, **_kwargs: object) -> FakeResponse:
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        moderation,
+        "get_shared_httpx_client",
+        lambda *args, **kwargs: FakeClient(),
+        raising=False,
+    )
+
+    response = client.post("/moderation/safety-check", json={"content": content})
+
+    assert response.status_code == 200
+    assert response.json()["action"] == expected_action
+    assert response.json()["decisionSource"] == "FALLBACK"
+    assert response.json()["riskLevel"] == expected_risk
+
+
 def test_moderation_model_runtime_error_uses_fallback_rule(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     monkeypatch.setattr(
         "app.routers.moderation.get_settings",
@@ -199,7 +309,10 @@ def test_moderation_model_runtime_error_uses_fallback_rule(
     )
     mock_client = MagicMock()
     mock_client.__enter__.return_value = mock_client
-    mock_client.models.generate_content.side_effect = RuntimeError("model unavailable")
+    sentinel = "SYNTHETIC_PROVIDER_DIAGNOSTIC_SENTINEL"
+    mock_client.models.generate_content.side_effect = RuntimeError(
+        f"model unavailable: {sentinel}"
+    )
     monkeypatch.setattr(
         "app.routers.moderation.genai.Client",
         lambda **_: mock_client,
@@ -214,6 +327,59 @@ def test_moderation_model_runtime_error_uses_fallback_rule(
     assert body["action"] == "ALLOW"
     assert body["decisionSource"] == "FALLBACK"
     assert body["riskLevel"] == "LOW"
+    assert sentinel not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_moderation_incomplete_model_response_uses_rule_fallback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.routers.moderation.get_settings",
+        lambda: _settings(openrouter_api_key="openrouter-test-key"),
+    )
+
+    async def incomplete_model_result(
+        _content: str, _settings: object
+    ) -> moderation.ModerationResult:
+        return moderation._model_result_from_text(
+            '{"category":"SAFE","reason":"정상 콘텐츠","riskLevel":"LOW"}'
+        )
+
+    monkeypatch.setattr(
+        moderation, "_evaluate_openrouter_model", incomplete_model_result
+    )
+
+    response = client.post(
+        "/moderation/safety-check",
+        json={"content": "오늘 경기 정말 재밌었어요!"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["action"] == "ALLOW"
+    assert response.json()["decisionSource"] == "FALLBACK"
+    assert response.json()["riskLevel"] == "LOW"
+
+
+@pytest.mark.parametrize(
+    "model_payload",
+    [
+        '{"category":"SAFE","reason":"","riskLevel":"LOW"}',
+        '{"category":"SAFE","reason":"","action":"MAYBE","riskLevel":"LOW"}',
+        '{"category":"SAFE","reason":"","action":"ALLOW","riskLevel":"UNKNOWN"}',
+        '{"category":"OTHER","reason":"","action":"ALLOW","riskLevel":"LOW"}',
+        '{"category":"INAPPROPRIATE","reason":"","action":"ALLOW","riskLevel":"LOW"}',
+        '{"category":"SAFE","reason":"","action":"BLOCK","riskLevel":"LOW"}',
+        '{"category":"SAFE","reason":"","action":"ALLOW","riskLevel":"HIGH"}',
+        'BLOCK: {"category":"SAFE","reason":"","action":"ALLOW","riskLevel":"LOW"}',
+        '{"category":"SAFE","reason":"","action":"BLOCK","action":"ALLOW","riskLevel":"LOW"}',
+        '{"category":"SAFE","action":"ALLOW","riskLevel":"LOW"}',
+        '{"reason":"","action":"ALLOW","riskLevel":"LOW"}',
+    ],
+)
+def test_model_result_rejects_incomplete_or_unknown_schema(model_payload: str) -> None:
+    with pytest.raises(ValueError):
+        moderation._model_result_from_text(model_payload)
 
 
 def test_moderation_model_parse_error_high_risk_uses_fallback_block(

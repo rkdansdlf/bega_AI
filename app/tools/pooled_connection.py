@@ -60,13 +60,16 @@ async def run_with_fresh_connection_retry(
     operation: Callable[[psycopg.AsyncConnection], Awaitable[T]],
     logger: logging.Logger,
     retry_warning_message: str,
+    domain: str = "cache",
 ) -> T:
     try:
-        async with connection_scope(connection) as conn:
+        async with connection_scope(connection, domain=domain) as conn:
             return await operation(conn)
     except Exception as exc:
         if "connection is closed" not in str(exc).lower():
             raise
-        logger.warning(retry_warning_message, exc)
-        async with connection_scope(connection, force_fresh=True) as conn:
+        logger.warning(retry_warning_message, type(exc).__name__)
+        async with connection_scope(
+            connection, force_fresh=True, domain=domain
+        ) as conn:
             return await operation(conn)

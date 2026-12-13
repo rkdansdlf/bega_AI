@@ -120,7 +120,7 @@ def integration_client(monkeypatch):
     pipeline = _make_pipeline()
     agent = _IntegrationFakeAgent(pipeline)
 
-    test_app.dependency_overrides[chat_stream.get_agent] = lambda: agent
+    test_app.dependency_overrides[chat_stream._get_chat_agent] = lambda: agent
     test_app.dependency_overrides[chat_stream.rate_limit_chat_dependency] = lambda: None
 
     monkeypatch.setattr(

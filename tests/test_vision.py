@@ -137,8 +137,9 @@ def test_analyze_ticket_openrouter_success(client, mock_settings):
 
 
 def test_analyze_ticket_openrouter_falls_back_to_mistral_on_primary_error(
-    client, mock_settings
+    client, mock_settings, caplog
 ):
+    caplog.set_level("WARNING", logger="app.routers.vision")
     mock_settings.llm_provider = "openrouter"
     mock_settings.openrouter_api_key = "test_router_key"
     mock_settings.vision_model = GEMMA_VISION_MODEL
@@ -179,6 +180,7 @@ def test_analyze_ticket_openrouter_falls_back_to_mistral_on_primary_error(
         response = client.post("/vision/ticket", files=files)
 
         assert response.status_code == 200
+        assert "quota exceeded" not in caplog.text
         data = response.json()
         assert data["date"] == "2026-05-07"
         assert data["homeTeam"] == "SSG"
@@ -431,3 +433,32 @@ def test_unusable_model_output_is_not_logged(
     assert response.status_code == 500
     assert MODEL_OUTPUT_MARKER not in caplog.text
     assert "unusable response" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_detail"),
+    [
+        ("/vision/ticket", "Failed to analyze ticket image"),
+        ("/vision/seat-view-classify", "Failed to classify seat-view image"),
+    ],
+)
+def test_vision_unexpected_error_logs_type_without_exception_text(
+    client, mock_settings, caplog, path, expected_detail
+):
+    mock_settings.llm_provider = "openrouter"
+    sensitive_exception_text = "synthetic private model response detail"
+
+    with patch(
+        "app.routers.vision._request_openrouter_vision_json",
+        new=AsyncMock(side_effect=RuntimeError(sensitive_exception_text)),
+    ):
+        with caplog.at_level("ERROR", logger="app.routers.vision"):
+            response = client.post(
+                path,
+                files={"file": ("upload.jpg", JPEG_BYTES, "image/jpeg")},
+            )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == expected_detail
+    assert "RuntimeError" in caplog.text
+    assert sensitive_exception_text not in caplog.text

@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta
 import json
 import logging
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence
 
 from psycopg.rows import dict_row
 
@@ -70,6 +70,7 @@ async def try_build_operator_fast_path_result(
     query: str,
     *,
     today: Optional[date] = None,
+    domain: Optional[Literal["baseball", "operator"]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return an operator-provided fast-path answer or ``None``.
 
@@ -84,26 +85,26 @@ async def try_build_operator_fast_path_result(
     try:
         resolver = TeamCodeResolver()
         today_value = today or kst_today()
-        if _is_lineup_query(normalized_query):
+        if domain in (None, "baseball") and _is_lineup_query(normalized_query):
             result = await _lineup_result(conn, normalized_query, resolver, today_value)
             if result is not None:
                 return result
-        if _is_schedule_query(normalized_query):
+        if domain in (None, "operator") and _is_schedule_query(normalized_query):
             result = await _schedule_result(
                 conn, normalized_query, resolver, today_value
             )
             if result is not None:
                 return result
-        if _is_roster_query(normalized_query):
+        if domain in (None, "operator") and _is_roster_query(normalized_query):
             result = await _roster_result(conn, normalized_query, resolver)
             if result is not None:
                 return result
-        if _is_season_event_query(normalized_query):
+        if domain in (None, "operator") and _is_season_event_query(normalized_query):
             result = await _season_event_result(conn, normalized_query)
             if result is not None:
                 return result
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[OperatorData] fast-path skipped: %s", exc)
+        logger.warning("[OperatorData] fast-path skipped: %s", type(exc).__name__)
         return None
 
     return None
@@ -578,6 +579,33 @@ def is_operator_data_query(query: str) -> bool:
             _is_season_event_query,
         )
     )
+
+
+def get_operator_data_query_domain(
+    query: str,
+) -> Optional[Literal["baseball", "operator"]]:
+    """Identify the owning pool, or return ``None`` for mixed/unknown queries.
+
+    Lineup rows join ``game_lineups`` to ``game`` in the baseball database.
+    Schedules, roster events, and season metadata are stored in operator-owned
+    tables on the general AI database.
+    """
+    normalized_query = _normalize_text(query).lower()
+    if not normalized_query:
+        return None
+
+    reads_baseball = _is_lineup_query(normalized_query)
+    reads_operator = any(
+        predicate(normalized_query)
+        for predicate in (
+            _is_schedule_query,
+            _is_roster_query,
+            _is_season_event_query,
+        )
+    )
+    if reads_baseball == reads_operator:
+        return None
+    return "baseball" if reads_baseball else "operator"
 
 
 def _contains_any(value: str, tokens: Iterable[str]) -> bool:

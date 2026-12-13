@@ -6,10 +6,12 @@
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .config import get_settings
 from .core.errors import (
@@ -48,6 +50,102 @@ class AIReadinessUnavailableResponse(BaseModel):
     retryable: bool
     status: Literal["NOT_READY"]
     components: dict[str, dict[str, Any]]
+
+
+class _ChatRequestBodyTooLarge(Exception):
+    pass
+
+
+class ChatRequestBodySizeLimitMiddleware:
+    """Bound raw JSON bodies for chat POST routes before request parsing."""
+
+    _PATHS = {"/ai/chat/completion", "/ai/chat/stream"}
+
+    def __init__(self, app: ASGIApp, *, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or scope.get("path") not in self._PATHS
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+        try:
+            await chat_stream.rate_limit_chat_dependency(request)
+            require_ai_internal_token(
+                request,
+                x_internal_api_key=request.headers.get("X-Internal-Api-Key", ""),
+                authorization=request.headers.get("Authorization", ""),
+            )
+        except HTTPException as exc:
+            response = JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=exc.headers,
+            )
+            await response(scope, receive, send)
+            return
+
+        scope.setdefault("state", {})["_ai_chat_admission_checked"] = True
+
+        headers = dict(scope.get("headers", []))
+        content_length = headers.get(b"content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > self.max_bytes:
+                    await self._respond_too_large(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+
+        received_bytes = 0
+        body_too_large = False
+        response_started = False
+
+        async def receive_with_limit() -> Message:
+            nonlocal received_bytes, body_too_large
+            message = await receive()
+            if message.get("type") == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > self.max_bytes:
+                    body_too_large = True
+                    raise _ChatRequestBodyTooLarge
+            return message
+
+        async def track_response_start(message: Message) -> None:
+            nonlocal response_started
+            if body_too_large:
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive_with_limit, track_response_start)
+        except _ChatRequestBodyTooLarge:
+            pass
+
+        if body_too_large and not response_started:
+            await self._respond_too_large(scope, receive, send)
+
+    async def _respond_too_large(
+        self, scope: Scope, receive: Receive, send: Send
+    ) -> None:
+        response = JSONResponse(
+            status_code=413,
+            content={
+                "detail": (
+                    "요청 본문이 너무 큽니다. 최대 "
+                    f"{self.max_bytes // 1024}KB까지 허용됩니다."
+                )
+            },
+        )
+        await response(scope, receive, send)
 
 
 def _include_internal_router(
@@ -108,6 +206,10 @@ def create_app() -> FastAPI:
     )
     install_ai_stream_http_error_handler(app)
     app.add_middleware(LegacyApiDeprecationMiddleware)
+    app.add_middleware(
+        ChatRequestBodySizeLimitMiddleware,
+        max_bytes=chat_stream.MAX_CHAT_REQUEST_BYTES,
+    )
     # Outermost: every response carries X-Request-ID, logs/Sentry share the id.
     app.add_middleware(RequestIdMiddleware)
 
@@ -123,7 +225,10 @@ def create_app() -> FastAPI:
 
     # API 라우터 등록
     # 각 라우터는 특정 기능 그룹(채팅, 검색, 데이터 수집)에 대한 엔드포인트를 정의합니다.
-    _include_internal_router(app, chat_stream.router)
+    # Chat routes carry endpoint-specific admission order and enforce the
+    # internal token on each internal route. Router-level auth here would run
+    # before route-level rate limits and initialize dependencies out of order.
+    app.include_router(chat_stream.router)
     _include_internal_router(app, feedback.router)
     _include_internal_router(app, search.router)
     _include_internal_router(app, ingest.router)
@@ -149,7 +254,8 @@ def create_app() -> FastAPI:
             import logging
 
             logging.getLogger(__name__).warning(
-                "[Observability] failed to mount /metrics endpoint: %s", exc
+                "[Observability] failed to mount /metrics endpoint (error_type=%s)",
+                type(exc).__name__,
             )
 
     def _custom_openapi():

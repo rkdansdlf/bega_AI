@@ -45,11 +45,33 @@ class _OperatorConn:
         return _OperatorCursor(self.rows)
 
 
+class _PoolContext:
+    def __init__(self, pool: "_TrackingPool") -> None:
+        self.pool = pool
+
+    async def __aenter__(self) -> _OperatorConn:
+        self.pool.checkout_count += 1
+        return self.pool.connection_value
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+
+class _TrackingPool:
+    def __init__(self, connection: _OperatorConn) -> None:
+        self.connection_value = connection
+        self.checkout_count = 0
+
+    def connection(self) -> _PoolContext:
+        return _PoolContext(self)
+
+
 def _operator_pipeline(enabled: bool, rows: list[Mapping[str, Any]]) -> RAGPipeline:
     pipeline = RAGPipeline.__new__(RAGPipeline)
     pipeline.settings = SimpleNamespace(operator_data_fast_path_enabled=enabled)
     pipeline.connection = _OperatorConn(rows)
     pipeline._pool = None
+    pipeline._baseball_pool = None
     return pipeline
 
 
@@ -302,6 +324,84 @@ def test_operator_data_fast_path_flag_on_returns_operator_answer() -> None:
     assert result["source_tier"] == "operator_data"
     assert result["operator_data_partial"] is True
     assert "확인된 항목만" in result["answer"]
+
+
+def test_operator_lineup_fast_path_uses_baseball_pool() -> None:
+    pipeline = _operator_pipeline(True, [])
+    general_pool = _TrackingPool(_OperatorConn([]))
+    baseball_pool = _TrackingPool(
+        _OperatorConn(
+            [
+                {
+                    "game_id": "20260605LGKT0",
+                    "team_code": "LG",
+                    "player_name": "홍길동",
+                    "position": "CF",
+                    "batting_order": 1,
+                    "notes": {
+                        "source_type": "manual_lineup",
+                        "is_verified": True,
+                        "confidence": 0.95,
+                    },
+                    "game_date": "2026-06-05",
+                    "home_team": "LG",
+                    "away_team": "KT",
+                    "confidence": 0.95,
+                }
+            ]
+        )
+    )
+    pipeline._pool = general_pool
+    pipeline._baseball_pool = baseball_pool
+
+    result = asyncio.run(
+        pipeline._build_operator_or_static_kbo_result(
+            "2026-06-05 LG 선발 라인업 알려줘."
+        )
+    )
+
+    assert result is not None
+    assert result["strategy"] == "operator_data_fast_path"
+    assert "홍길동" in result["answer"]
+    assert baseball_pool.checkout_count == 1
+    assert general_pool.checkout_count == 0
+
+
+def test_operator_schedule_fast_path_stays_on_general_pool() -> None:
+    pipeline = _operator_pipeline(True, [])
+    general_pool = _TrackingPool(_OperatorConn([]))
+    baseball_pool = _TrackingPool(_OperatorConn([]))
+    pipeline._pool = general_pool
+    pipeline._baseball_pool = baseball_pool
+
+    result = asyncio.run(
+        pipeline._build_operator_or_static_kbo_result("오늘 KBO 경기 일정 알려줘.")
+    )
+
+    assert result is not None
+    assert result["strategy"] == "manual_baseball_data_required"
+    assert general_pool.checkout_count == 1
+    assert baseball_pool.checkout_count == 0
+
+
+def test_mixed_operator_fast_path_domains_do_not_checkout_either_pool() -> None:
+    pipeline = _operator_pipeline(True, [])
+    general_pool = _TrackingPool(_OperatorConn([]))
+    baseball_pool = _TrackingPool(_OperatorConn([]))
+    pipeline._pool = general_pool
+    pipeline._baseball_pool = baseball_pool
+
+    result = asyncio.run(
+        pipeline._build_operator_or_static_kbo_result(
+            "2026-06-05 LG 라인업과 부상자 명단 알려줘."
+        )
+    )
+
+    assert result is not None
+    assert result["strategy"] == "manual_baseball_data_required"
+    assert "MANUAL_BASEBALL_DATA_REQUIRED" in result["answer"]
+    assert general_pool.checkout_count == 0
+    assert baseball_pool.checkout_count == 0
 
 
 def test_operator_data_fast_path_without_rows_keeps_manual_contract() -> None:

@@ -23,6 +23,7 @@ from tests.coach_test_support import (
     _install_coach_endpoint_cache_hit,
 )
 
+
 def test_assess_game_evidence_requires_summary_for_review_only():
     from app.routers import coach as coach_router
 
@@ -66,20 +67,24 @@ def test_preview_partial_data_does_not_require_manual_baseball_data():
         league_context={"game_date": evidence.game_date},
     )
 
-    preview_request = asyncio.run(coach_router._build_manual_data_request(
-        object(),
-        payload,
-        evidence,
-        preview_assessment,
-        analysis_type=coach_router.COACH_ANALYSIS_TYPE_PREVIEW,
-    ))
-    review_request = asyncio.run(coach_router._build_manual_data_request(
-        object(),
-        payload,
-        evidence,
-        review_assessment,
-        analysis_type=coach_router.COACH_ANALYSIS_TYPE_REVIEW,
-    ))
+    preview_request = asyncio.run(
+        coach_router._build_manual_data_request(
+            object(),
+            payload,
+            evidence,
+            preview_assessment,
+            analysis_type=coach_router.COACH_ANALYSIS_TYPE_PREVIEW,
+        )
+    )
+    review_request = asyncio.run(
+        coach_router._build_manual_data_request(
+            object(),
+            payload,
+            evidence,
+            review_assessment,
+            analysis_type=coach_router.COACH_ANALYSIS_TYPE_REVIEW,
+        )
+    )
 
     assert preview_request is None
     assert review_request is not None
@@ -249,7 +254,9 @@ def test_coach_llm_smoke_response_validator_requires_expected_json():
 
 
 @pytest.mark.asyncio
-async def test_endpoint_stream_meta_preview_cache_hit_does_not_require_manual_data(monkeypatch):
+async def test_endpoint_stream_meta_preview_cache_hit_does_not_require_manual_data(
+    monkeypatch,
+):
     from app.routers import coach
 
     evidence = _build_game_evidence(
@@ -462,7 +469,9 @@ def test_endpoint_stream_rejects_unsupported_version_before_work() -> None:
         def __getattr__(self, _name: str) -> object:
             nonlocal producer_work_started
             producer_work_started = True
-            raise AssertionError("producer work must not start for an unsupported version")
+            raise AssertionError(
+                "producer work must not start for an unsupported version"
+            )
 
     app = FastAPI()
     install_ai_stream_http_error_handler(app)
@@ -488,6 +497,89 @@ def test_endpoint_stream_rejects_unsupported_version_before_work() -> None:
     }
     assert not isinstance(response.json().get("detail"), dict)
     assert producer_work_started is False
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [[], [{"x": 1}], "season_year=2026", 2026, True],
+)
+def test_chat_endpoints_reject_non_object_filters_with_422(filters) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.routers import chat_stream
+
+    app = FastAPI()
+    app.include_router(chat_stream.router)
+    agent_dependency_called = False
+
+    def fail_if_agent_dependency_runs() -> object:
+        nonlocal agent_dependency_called
+        agent_dependency_called = True
+        raise AssertionError("invalid filters must be rejected before agent setup")
+
+    app.dependency_overrides[chat_stream._get_chat_agent] = (
+        fail_if_agent_dependency_runs
+    )
+    app.dependency_overrides[chat_stream.rate_limit_chat_dependency] = lambda: None
+    app.dependency_overrides[chat_stream.require_ai_internal_token] = lambda: None
+    client = TestClient(app, raise_server_exceptions=False)
+
+    for endpoint in ("completion", "stream"):
+        response = client.post(
+            f"/ai/chat/{endpoint}",
+            json={
+                "question": "정규화 캐시 재현용 사용자 질의",
+                "filters": filters,
+            },
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == "filters는 객체 또는 null이어야 합니다."
+        assert agent_dependency_called is False
+
+
+@pytest.mark.parametrize("filters", [None, {}, {"season_year": 2026}])
+def test_chat_stream_request_accepts_object_or_null_filters(filters) -> None:
+    from app.contracts.stream_requests import ChatFiltersRequest
+
+    request = ChatFiltersRequest.model_validate({"filters": filters})
+
+    assert request.filters == filters
+
+
+def test_chat_endpoints_document_filter_shape_and_422_error_variants() -> None:
+    from fastapi import FastAPI
+
+    from app.routers import chat_stream
+
+    app = FastAPI()
+    app.include_router(chat_stream.router)
+    document = app.openapi()
+
+    for path in ("/ai/chat/completion", "/ai/chat/stream"):
+        operation = document["paths"][path]["post"]
+        request_schema = operation["requestBody"]["content"]["application/json"][
+            "schema"
+        ]
+        filters_schema = request_schema["properties"]["filters"]
+        assert {branch.get("type") for branch in filters_schema["anyOf"]} == {
+            "object",
+            "null",
+        }
+
+        error_schema = operation["responses"]["422"]["content"]["application/json"][
+            "schema"
+        ]
+        assert "$ref" not in error_schema
+        assert any(
+            branch.get("$ref", "").endswith("/HTTPValidationError")
+            for branch in error_schema["anyOf"]
+        )
+        assert any(
+            branch.get("properties", {}).get("detail", {}).get("type") == "string"
+            for branch in error_schema["anyOf"]
+        )
 
 
 # ============================================================

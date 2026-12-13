@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from collections import OrderedDict
@@ -110,14 +111,28 @@ class RedisEmbeddingBackend:
         ttl_seconds: int,
         key_prefix: str = "embed",
         operation_timeout_seconds: float = 2.0,
+        fallback_backend: Optional[EmbeddingCacheBackend] = None,
     ) -> None:
         self._client = client
         self._ttl = max(1, int(ttl_seconds))
         self._prefix = key_prefix
         self._operation_timeout = max(0.001, float(operation_timeout_seconds))
+        self._fallback_backend = fallback_backend
 
     def _full_key(self, key: str) -> str:
         return f"{self._prefix}:{key}"
+
+    async def _fallback_get(self, key: str) -> Optional[List[float]]:
+        if self._fallback_backend is None:
+            return None
+        try:
+            return await self._fallback_backend.get(key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[EmbedCache] In-memory fallback GET failed err=%s",
+                type(exc).__name__,
+            )
+            return None
 
     async def get(self, key: str) -> Optional[List[float]]:
         try:
@@ -126,33 +141,72 @@ class RedisEmbeddingBackend:
                 timeout=self._operation_timeout,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[EmbedCache] Redis GET failed key=%s err=%s", key, exc)
+            logger.warning(
+                "[EmbedCache] Redis GET failed err_type=%s",
+                type(exc).__name__,
+            )
             _record_cache_result(self.backend_label, hit=False)
-            return None
+            return await self._fallback_get(key)
         if raw is None:
             _record_cache_result(self.backend_label, hit=False)
-            return None
+            return await self._fallback_get(key)
         try:
             value = json.loads(raw)
         except (TypeError, ValueError) as exc:
-            logger.warning("[EmbedCache] Redis decode failed key=%s err=%s", key, exc)
+            logger.warning(
+                "[EmbedCache] Redis decode failed err_type=%s",
+                type(exc).__name__,
+            )
             _record_cache_result(self.backend_label, hit=False)
-            return None
+            return await self._fallback_get(key)
+        if (
+            not isinstance(value, list)
+            or not value
+            or any(isinstance(item, bool) for item in value)
+        ):
+            logger.warning("[EmbedCache] Redis value is not an embedding vector")
+            _record_cache_result(self.backend_label, hit=False)
+            return await self._fallback_get(key)
+        try:
+            embedding = [float(item) for item in value]
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("[EmbedCache] Redis value is not an embedding vector")
+            _record_cache_result(self.backend_label, hit=False)
+            return await self._fallback_get(key)
+        if not all(math.isfinite(item) for item in embedding):
+            logger.warning("[EmbedCache] Redis value is not a finite embedding vector")
+            _record_cache_result(self.backend_label, hit=False)
+            return await self._fallback_get(key)
         _record_cache_result(self.backend_label, hit=True)
-        return value
+        return embedding
 
     async def set(
         self, key: str, embedding: List[float], *, ttl: Optional[int] = None
     ) -> None:
+        effective_ttl = max(1, int(ttl)) if ttl is not None else self._ttl
+        if self._fallback_backend is not None:
+            try:
+                await self._fallback_backend.set(
+                    key,
+                    embedding,
+                    ttl=effective_ttl,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[EmbedCache] In-memory fallback SET failed err=%s",
+                    type(exc).__name__,
+                )
         try:
             payload = json.dumps(embedding)
-            effective_ttl = ttl if ttl is not None else self._ttl
             await asyncio.wait_for(
                 self._client.set(self._full_key(key), payload, ex=effective_ttl),
                 timeout=self._operation_timeout,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[EmbedCache] Redis SET failed key=%s err=%s", key, exc)
+            logger.warning(
+                "[EmbedCache] Redis SET failed err_type=%s",
+                type(exc).__name__,
+            )
 
     async def healthcheck(self) -> bool:
         try:
@@ -163,7 +217,10 @@ class RedisEmbeddingBackend:
                 )
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[EmbedCache] Redis healthcheck failed: %s", exc)
+            logger.warning(
+                "[EmbedCache] Redis healthcheck failed err_type=%s",
+                type(exc).__name__,
+            )
             return False
 
 
@@ -227,15 +284,20 @@ def _build_redis_backend() -> Optional[EmbeddingCacheBackend]:
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "[EmbedCache] Redis client init failed: %s — using in-memory", exc
+            "[EmbedCache] Redis client init failed err_type=%s — using in-memory",
+            type(exc).__name__,
         )
         return None
     ttl = int(os.getenv("EMBEDDING_CACHE_TTL_SECONDS", "86400"))
+    fallback = InMemoryLRUBackend(
+        max_size=int(os.getenv("EMBED_QUERY_CACHE_MAX", "2048"))
+    )
     logger.info("[EmbedCache] Redis backend ready ttl=%ds prefix=embed", ttl)
     return RedisEmbeddingBackend(
         client,
         ttl_seconds=ttl,
         operation_timeout_seconds=operation_timeout,
+        fallback_backend=fallback,
     )
 
 

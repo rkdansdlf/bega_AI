@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from scripts import batch_coach_auto_brief as batch_module
 from scripts.batch_coach_auto_brief import (
     _collect_report_breakdowns,
     _filter_targets_by_date_window,
@@ -8,6 +9,41 @@ from scripts.batch_coach_auto_brief import (
     _prioritize_unresolved_targets,
 )
 from scripts.batch_coach_matchup_cache import MatchupTarget
+
+
+def test_main_preloads_workspace_env_before_argument_parsing(monkeypatch) -> None:
+    events: list[tuple[str, object]] = []
+    args = object()
+
+    monkeypatch.setattr(
+        batch_module,
+        "_preload_workspace_env",
+        lambda root: events.append(("preload", root)),
+    )
+    monkeypatch.setattr(
+        batch_module,
+        "parse_args",
+        lambda: events.append(("parse", args)) or args,
+    )
+    monkeypatch.setattr(
+        batch_module,
+        "async_main",
+        lambda parsed_args: events.append(("async_main", parsed_args)) or object(),
+    )
+    monkeypatch.setattr(
+        batch_module.asyncio,
+        "run",
+        lambda coroutine: events.append(("run", coroutine)) or 0,
+    )
+
+    assert batch_module.main() == 0
+    assert [event[0] for event in events] == [
+        "preload",
+        "parse",
+        "async_main",
+        "run",
+    ]
+    assert events[0][1] == batch_module.WORKSPACE_ROOT
 
 
 def _build_target(

@@ -971,7 +971,10 @@ def parse_coach_response_with_meta(
                 meta["normalization_applied"] = bool(meta["normalization_reasons"])
                 return CoachResponse(**normalized_data), None, meta
             except Exception as e:
-                logger.warning(f"Fallback parsing failed: {e}")
+                logger.warning(
+                    "Fallback parsing failed (error_type=%s)",
+                    type(e).__name__,
+                )
 
         if not json_str:
             error = "No JSON found"
@@ -980,7 +983,10 @@ def parse_coach_response_with_meta(
 
         data, repair_reasons, load_error = _load_json_object_with_repairs(json_str)
         if load_error:
-            logger.warning(f"[CoachValidator] {load_error}")
+            logger.warning(
+                "[CoachValidator] JSON loading failed (error_code=%s)",
+                classify_parse_error(load_error),
+            )
             error = load_error
             meta["error_code"] = classify_parse_error(error)
             return None, error, meta
@@ -993,13 +999,19 @@ def parse_coach_response_with_meta(
         try:
             return CoachResponse(**normalized_data), None, meta
         except Exception as e:
-            logger.warning(f"[CoachValidator] Pydantic validation error: {e}")
+            logger.warning(
+                "[CoachValidator] Pydantic validation failed (error_type=%s)",
+                type(e).__name__,
+            )
             error = f"Validation error: {e}"
             meta["error_code"] = classify_parse_error(error)
             return None, error, meta
 
     except Exception as e:
-        logger.error(f"[CoachValidator] Failed to parse coach response: {e}")
+        logger.error(
+            "[CoachValidator] Failed to parse coach response (error_type=%s)",
+            type(e).__name__,
+        )
         error = f"Unknown error: {e}"
         meta["error_code"] = classify_parse_error(error)
         return None, error, meta

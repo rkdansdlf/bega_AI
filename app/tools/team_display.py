@@ -22,9 +22,9 @@ def resolve_team_display_name(
             resolved_name = team_name_resolver(team_value)
         except Exception as exc:
             logger.debug(
-                "[TeamDisplay] Resolver failed for %s: %s",
+                "[TeamDisplay] Resolver failed for %s (error_type=%s)",
                 team_value,
-                exc,
+                type(exc).__name__,
             )
         else:
             if (

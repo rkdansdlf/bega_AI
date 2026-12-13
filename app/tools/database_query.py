@@ -15,6 +15,8 @@ from psycopg import AsyncConnection as PgConnection
 from psycopg.rows import dict_row
 from app.core import kbo_metrics
 from app.core.game_status import completed_game_status_sql
+from app.core.baseball_query import adapt_baseball_connection
+from app.core.oracle_baseball import is_oracle_baseball_connection
 from app.tools.team_code_resolver import CANONICAL_CODES, TeamCodeResolver
 from app.tools.team_mapping_loader import (
     fetch_team_mapping_rows,
@@ -39,6 +41,10 @@ FORM_BATTER_RECENT_GAMES = 7
 FORM_STARTER_RECENT_GAMES = 3
 FORM_RELIEVER_RECENT_GAMES = 5
 _DUPLICATE_PLAYER_ID_CANONICAL_MAP = {59359: 56632}
+_PLAYER_SEASON_REGULAR_LEAGUE = "REGULAR"
+_PLAYER_SEASON_KBO1_LEVEL = "KBO1"
+_ADVANCED_BATTING_MIN_PA = 100
+_ADVANCED_PITCHING_MIN_IP = 30
 
 
 def _canonical_player_id_expr(column: str) -> str:
@@ -47,6 +53,13 @@ def _canonical_player_id_expr(column: str) -> str:
         for duplicate_id, canonical_id in _DUPLICATE_PLAYER_ID_CANONICAL_MAP.items()
     )
     return f"(CASE {column} {cases} ELSE {column} END)"
+
+
+def _canonical_player_id_value(player_id: Any) -> Any:
+    try:
+        return _DUPLICATE_PLAYER_ID_CANONICAL_MAP.get(int(player_id), player_id)
+    except (TypeError, ValueError):
+        return player_id
 
 
 def _clamp_score(
@@ -338,6 +351,11 @@ class TTLCache:
     def set(self, key: str, value: Any) -> None:
         """캐시에 값을 저장합니다."""
         with self._lock:
+            if key in self._cache:
+                self._cache[key] = (value, time.time())
+                logger.debug(f"[TTLCache] Set: {key}")
+                return
+
             # 캐시 크기 제한
             if len(self._cache) >= self.max_size:
                 self._evict_oldest()
@@ -399,8 +417,8 @@ class DatabaseQueryTool:
     4. 검색 결과가 비어있으면 절대 추측하지 않음
     """
 
-    def __init__(self, connection: PgConnection):
-        self.connection = connection
+    def __init__(self, connection: Any):
+        self.connection = adapt_baseball_connection(connection)
         self.team_resolver = TeamCodeResolver()
         self.team_resolution_metrics = get_team_resolution_metrics()
         self.NAME_TO_STATS_CODE = self.team_resolver.name_to_canonical
@@ -441,6 +459,54 @@ class DatabaseQueryTool:
         if getattr(self, "_mapping_load_pending", False):
             self._mapping_load_pending = False
             await self._load_team_mappings()
+
+    async def _season_player_stats_available(
+        self,
+        cursor: Any,
+        year: int,
+        position: str,
+        *,
+        league: Optional[str] = _PLAYER_SEASON_REGULAR_LEAGUE,
+        level: Optional[str] = None,
+    ) -> Optional[bool]:
+        """요청 시즌·포지션의 내부 정규시즌 기록이 하나라도 있는지 확인한다."""
+        tables_by_position = {
+            "batting": ("player_season_batting",),
+            "pitching": ("player_season_pitching",),
+            "both": ("player_season_batting", "player_season_pitching"),
+        }
+        tables = tables_by_position.get(position)
+        if not tables:
+            return None
+
+        available_by_table = []
+        where_clauses = ["season = %s"]
+        params: List[Any] = [year]
+        if league is not None:
+            where_clauses.append("league = %s")
+            params.append(league)
+        if level is not None:
+            where_clauses.append("level = %s")
+            params.append(level)
+        where_sql = " AND ".join(where_clauses)
+
+        for table_name in tables:
+            # Table names come only from the fixed allowlist above.
+            if is_oracle_baseball_connection(self.connection):
+                query = (
+                    f"SELECT CASE WHEN EXISTS (SELECT 1 FROM {table_name} "
+                    f"WHERE {where_sql}) "
+                    "THEN 1 ELSE 0 END AS available FROM dual"
+                )
+            else:
+                query = (
+                    f"SELECT EXISTS (SELECT 1 FROM {table_name} "
+                    f"WHERE {where_sql}) AS available"
+                )
+            await cursor.execute(query, tuple(params))
+            row = await cursor.fetchone()
+            available_by_table.append(bool(row and row.get("available")))
+        return all(available_by_table)
 
     async def _fetch_team_mapping_rows(
         self, connection: PgConnection
@@ -488,6 +554,7 @@ class DatabaseQueryTool:
             return cached
 
         columns: set[str] = set()
+        cursor = None
         try:
             await self._ensure_team_mappings_loaded()
             cursor = self.connection.cursor(row_factory=dict_row)
@@ -501,14 +568,24 @@ class DatabaseQueryTool:
                 (table_name,),
             )
             rows = await cursor.fetchall()
-            columns = {str(row["column_name"]) for row in rows}
-            await cursor.close()
+            columns = {str(row["column_name"]).lower() for row in rows}
         except Exception as e:
             logger.warning(
                 "[DatabaseQuery] Failed to inspect columns for table '%s': %s",
                 table_name,
-                e,
+                type(e).__name__,
             )
+            raise
+        finally:
+            if cursor is not None:
+                try:
+                    await cursor.close()
+                except Exception as close_error:
+                    logger.warning(
+                        "[DatabaseQuery] Failed to close column cursor for '%s': %s",
+                        table_name,
+                        type(close_error).__name__,
+                    )
 
         self._table_columns_cache[table_name] = columns
         return columns
@@ -659,14 +736,27 @@ class DatabaseQueryTool:
             await self._ensure_team_mappings_loaded()
             cursor = self.connection.cursor(row_factory=dict_row)
 
-            # 우선 선수가 존재하는지 확인
-            check_query = """
-                SELECT DISTINCT name FROM player_basic 
+            # Resolve the requested name to one internal player identity before
+            # aggregating either batting or pitching records.
+            check_query = f"""
+                SELECT DISTINCT
+                    player_id,
+                    name,
+                    CASE WHEN LOWER(name) = LOWER(%s) THEN 0 ELSE 1 END AS exact_match_order,
+                    CASE
+                        WHEN player_id = {_canonical_player_id_expr("player_id")} THEN 0
+                        ELSE 1
+                    END AS canonical_match_order
+                FROM player_basic
                 WHERE (LOWER(name) = LOWER(%s) OR LOWER(name) LIKE LOWER(%s))
-                LIMIT 5
+                ORDER BY exact_match_order, canonical_match_order, player_id
+                LIMIT 6
             """
-            await cursor.execute(check_query, (player_name, f"%{player_name}%"))
-            existing_players = [row["name"] for row in await cursor.fetchall()]
+            await cursor.execute(
+                check_query,
+                (player_name, player_name, f"%{player_name}%"),
+            )
+            existing_players = [dict(row) for row in await cursor.fetchall()]
 
             if not existing_players:
                 result["error"] = (
@@ -678,24 +768,89 @@ class DatabaseQueryTool:
                 return result
             else:
                 logger.info(
-                    f"[DatabaseQuery] Found matching players: {existing_players}"
+                    "[DatabaseQuery] Found matching player identities: %s",
+                    existing_players,
                 )
-                # 정확히 일치하는 선수명이 있으면 그것을 사용, 없으면 첫 번째 결과 사용
-                exact_match = next(
-                    (
-                        name
-                        for name in existing_players
-                        if name.lower() == player_name.lower()
-                    ),
-                    None,
+
+            exact_matches = [
+                row
+                for row in existing_players
+                if str(row.get("name") or "").casefold() == player_name.casefold()
+            ]
+            identity_candidates = exact_matches or existing_players
+            unique_candidates: Dict[Any, Dict[str, Any]] = {}
+            for candidate in identity_candidates:
+                raw_player_id = candidate.get("player_id")
+                canonical_player_id = _canonical_player_id_value(raw_player_id)
+                identity_candidate = unique_candidates.get(canonical_player_id)
+                if identity_candidate is None:
+                    identity_candidate = {
+                        "player_id": canonical_player_id,
+                        "player_name": candidate.get("name"),
+                        "source_player_ids": [],
+                    }
+                    unique_candidates[canonical_player_id] = identity_candidate
+                if raw_player_id not in identity_candidate["source_player_ids"]:
+                    identity_candidate["source_player_ids"].append(raw_player_id)
+                if raw_player_id == canonical_player_id:
+                    identity_candidate["player_name"] = candidate.get("name")
+
+            resolved_candidates = list(unique_candidates.values())
+            if (
+                len(resolved_candidates) != 1
+                or resolved_candidates[0].get("player_id") is None
+            ):
+                required_data = f"선수 {player_name}의 통산 기록 식별"
+                required_fields = "player_id, player_name"
+                result["error"] = "MANUAL_BASEBALL_DATA_REQUIRED"
+                result["message"] = (
+                    "MANUAL_BASEBALL_DATA_REQUIRED: 내부 선수 기록에서 이름으로 선수를 "
+                    "유일하게 식별할 수 없습니다. 필요한 내부 자료: "
+                    f"{required_data}; 필수 항목: {required_fields}. "
+                    "신뢰된 내부 DB 또는 승인된 내부 동기화 경로로 식별 자료를 제공해 주세요."
                 )
-                matched_name = exact_match if exact_match else existing_players[0]
-                player_name = matched_name  # 실제 데이터베이스의 선수명으로 업데이트
+                result["identity_candidates"] = resolved_candidates
+                result["manual_data_required"] = {
+                    "required_data": required_data,
+                    "required_fields": required_fields,
+                    "expected_source": "trusted_internal_database_or_approved_internal_sync",
+                }
+                return result
+
+            resolved_identity = resolved_candidates[0]
+            player_id = resolved_identity["player_id"]
+            player_name = resolved_identity["player_name"]
+            result["player_id"] = player_id
+            result["player_name"] = player_name
 
             # 타격 통산 통계 조회 (합계)
             if position in ["batting", "both"]:
-                batting_query = """
+                batting_canonical_player_expr = _canonical_player_id_expr(
+                    "psb.player_id"
+                )
+                batting_query = f"""
+                    WITH normalized_batting AS (
+                        SELECT
+                            psb.*,
+                            {batting_canonical_player_expr} AS canonical_player_id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY {batting_canonical_player_expr},
+                                             psb.season, psb.team_code
+                                ORDER BY
+                                    CASE
+                                        WHEN psb.player_id = {batting_canonical_player_expr}
+                                        THEN 0 ELSE 1
+                                    END,
+                                    psb.plate_appearances DESC NULLS LAST,
+                                    psb.updated_at DESC NULLS LAST,
+                                    psb.id DESC
+                            ) AS canonical_row_number
+                        FROM player_season_batting psb
+                        WHERE psb.league = 'REGULAR'
+                          AND {batting_canonical_player_expr} = %s
+                    )
                     SELECT 
+                        psb.canonical_player_id as player_id,
                         pb.name as player_name,
                         COUNT(DISTINCT psb.season) as seasons_played,
                         SUM(psb.games) as total_games,
@@ -710,32 +865,52 @@ class DatabaseQueryTool:
                         SUM(psb.walks) as total_walks,
                         SUM(psb.strikeouts) as total_strikeouts,
                         SUM(psb.stolen_bases) as total_stolen_bases,
-                        ROUND((CASE WHEN SUM(psb.at_bats) > 0 THEN SUM(psb.hits)::decimal / SUM(psb.at_bats) ELSE 0 END)::numeric, 3) as career_avg,
-                        ROUND((CASE WHEN SUM(psb.at_bats + psb.walks + psb.hbp + psb.sacrifice_flies) > 0 
-                                   THEN (SUM(psb.hits) + SUM(psb.walks) + SUM(psb.hbp))::decimal / 
-                                         SUM(psb.at_bats + psb.walks + psb.hbp + psb.sacrifice_flies) 
+                        ROUND((CASE WHEN SUM(COALESCE(psb.at_bats, 0)) > 0
+                                   THEN SUM(COALESCE(psb.hits, 0))::decimal /
+                                        SUM(COALESCE(psb.at_bats, 0))
+                                   ELSE 0 END)::numeric, 3) as career_avg,
+                        ROUND((CASE WHEN SUM(COALESCE(psb.at_bats, 0) +
+                                             COALESCE(psb.walks, 0) +
+                                             COALESCE(psb.hbp, 0) +
+                                             COALESCE(psb.sacrifice_flies, 0)) > 0
+                                   THEN (SUM(COALESCE(psb.hits, 0)) +
+                                         SUM(COALESCE(psb.walks, 0)) +
+                                         SUM(COALESCE(psb.hbp, 0)))::decimal /
+                                         SUM(COALESCE(psb.at_bats, 0) +
+                                             COALESCE(psb.walks, 0) +
+                                             COALESCE(psb.hbp, 0) +
+                                             COALESCE(psb.sacrifice_flies, 0))
                                    ELSE 0 END)::numeric, 3) as career_obp,
-                        ROUND((CASE WHEN SUM(psb.at_bats) > 0 
-                                   THEN (SUM(psb.hits) + SUM(psb.doubles) + 2*SUM(psb.triples) + 3*SUM(psb.home_runs))::decimal / SUM(psb.at_bats)
+                        ROUND((CASE WHEN SUM(COALESCE(psb.at_bats, 0)) > 0
+                                   THEN (SUM(COALESCE(psb.hits, 0)) +
+                                         SUM(COALESCE(psb.doubles, 0)) +
+                                         2 * SUM(COALESCE(psb.triples, 0)) +
+                                         3 * SUM(COALESCE(psb.home_runs, 0)))::decimal /
+                                        SUM(COALESCE(psb.at_bats, 0))
                                    ELSE 0 END)::numeric, 3) as career_slg
-                    FROM player_season_batting psb
-                    JOIN player_basic pb ON psb.player_id = pb.player_id
+                    FROM normalized_batting psb
+                    JOIN player_basic pb ON psb.canonical_player_id = pb.player_id
                     JOIN (
-                        SELECT DISTINCT ON (season_year) *
-                        FROM kbo_seasons
-                        WHERE league_type_code = %s
-                        ORDER BY season_year, season_id
+                        SELECT *
+                        FROM (
+                            SELECT
+                                ks.*,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY season_year ORDER BY season_id
+                                ) AS season_row_number
+                            FROM kbo_seasons ks
+                            WHERE league_type_code = %s
+                        ) ranked_seasons
+                        WHERE season_row_number = 1
                     ) ks
                         ON psb.season = ks.season_year
-                    WHERE (LOWER(pb.name) = LOWER(%s) OR LOWER(pb.name) LIKE LOWER(%s))
+                    WHERE psb.canonical_row_number = 1
                     AND psb.plate_appearances >= 10  -- 최소 기준
-                    GROUP BY pb.player_id, pb.name
+                    GROUP BY psb.canonical_player_id, pb.name
                     ORDER BY total_home_runs DESC
                     LIMIT 1
                 """
-                await cursor.execute(
-                    batting_query, (0, player_name, f"%{player_name}%")
-                )
+                await cursor.execute(batting_query, (player_id, 0))
                 batting_row = await cursor.fetchone()
 
                 if batting_row:
@@ -754,8 +929,32 @@ class DatabaseQueryTool:
 
             # 투구 통산 통계 조회 (합계 및 평균)
             if position in ["pitching", "both"]:
-                pitching_query = """
+                pitching_canonical_player_expr = _canonical_player_id_expr(
+                    "psp.player_id"
+                )
+                pitching_query = f"""
+                    WITH normalized_pitching AS (
+                        SELECT
+                            psp.*,
+                            {pitching_canonical_player_expr} AS canonical_player_id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY {pitching_canonical_player_expr},
+                                             psp.season, psp.team_code
+                                ORDER BY
+                                    CASE
+                                        WHEN psp.player_id = {pitching_canonical_player_expr}
+                                        THEN 0 ELSE 1
+                                    END,
+                                    psp.innings_pitched DESC NULLS LAST,
+                                    psp.updated_at DESC NULLS LAST,
+                                    psp.id DESC
+                            ) AS canonical_row_number
+                        FROM player_season_pitching psp
+                        WHERE psp.league = 'REGULAR'
+                          AND {pitching_canonical_player_expr} = %s
+                    )
                     SELECT 
+                        psp.canonical_player_id as player_id,
                         pb.name as player_name,
                         COUNT(DISTINCT psp.season) as seasons_played,
                         SUM(psp.games) as total_games,
@@ -776,24 +975,29 @@ class DatabaseQueryTool:
                         ROUND((CASE WHEN SUM(psp.innings_pitched) > 0 
                                    THEN (SUM(psp.hits_allowed) + SUM(psp.walks_allowed)) / SUM(psp.innings_pitched) 
                                    ELSE 0 END)::numeric, 2) as career_whip
-                    FROM player_season_pitching psp
-                    JOIN player_basic pb ON psp.player_id = pb.player_id
+                    FROM normalized_pitching psp
+                    JOIN player_basic pb ON psp.canonical_player_id = pb.player_id
                     JOIN (
-                        SELECT DISTINCT ON (season_year) *
-                        FROM kbo_seasons
-                        WHERE league_type_code = %s
-                        ORDER BY season_year, season_id
+                        SELECT *
+                        FROM (
+                            SELECT
+                                ks.*,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY season_year ORDER BY season_id
+                                ) AS season_row_number
+                            FROM kbo_seasons ks
+                            WHERE league_type_code = %s
+                        ) ranked_seasons
+                        WHERE season_row_number = 1
                     ) ks
                         ON psp.season = ks.season_year
-                    WHERE (LOWER(pb.name) = LOWER(%s) OR LOWER(pb.name) LIKE LOWER(%s))
+                    WHERE psp.canonical_row_number = 1
                     AND psp.innings_pitched >= 1  -- 최소 기준
-                    GROUP BY pb.player_id, pb.name
+                    GROUP BY psp.canonical_player_id, pb.name
                     ORDER BY total_wins DESC
                     LIMIT 1
                 """
-                await cursor.execute(
-                    pitching_query, (0, player_name, f"%{player_name}%")
-                )
+                await cursor.execute(pitching_query, (player_id, 0))
                 pitching_row = await cursor.fetchone()
 
                 if pitching_row:
@@ -804,7 +1008,9 @@ class DatabaseQueryTool:
                     )
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying career stats: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying career stats: {type(e).__name__}"
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -822,12 +1028,12 @@ class DatabaseQueryTool:
         특정 선수의 시즌 통계를 실제 DB에서 조회합니다.
 
         Args:
-            player_name: 선수명 (부분 매칭 지원)
+            player_name: 선수명 (정확 일치 우선, 유일한 경우 부분 매칭 지원)
             year: 시즌 년도
             position: 조회할 포지션 ("batting", "pitching", "both")
 
         Returns:
-            실제 DB에서 조회된 선수 통계 딕셔너리
+            식별 가능한 선수 통계 또는 모호성 시 수동 식별 요청
         """
         logger.info(
             f"[DatabaseQuery] Querying player stats: {player_name}, {year}, {position}"
@@ -840,70 +1046,250 @@ class DatabaseQueryTool:
             "pitching_stats": None,
             "found": False,
             "error": None,
+            "season_data_available": None,
         }
+
+        if not isinstance(player_name, str) or not player_name.strip():
+            required_data = f"{year}년 선수 시즌 통계 조회 대상"
+            required_fields = "비어 있지 않은 player_name"
+            result["error"] = "MANUAL_BASEBALL_DATA_REQUIRED"
+            result["message"] = (
+                "MANUAL_BASEBALL_DATA_REQUIRED: 선수명이 비어 있어 조회 대상을 "
+                f"식별할 수 없습니다. 필요한 내부 자료: {required_data}; "
+                f"필수 항목: {required_fields}."
+            )
+            result["manual_data_required"] = {
+                "year": year,
+                "required_data": required_data,
+                "required_fields": required_fields,
+                "expected_source": "operator_provided_player_identity",
+            }
+            return result
+
+        escaped_player_name = (
+            player_name.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        )
 
         try:
             await self._ensure_team_mappings_loaded()
             cursor = self.connection.cursor(row_factory=dict_row)
 
-            # 타격 통계 조회
-            if position in ["batting", "both"]:
-                batting_query = """
-                    SELECT DISTINCT
-                        pb.name as player_name, 
-                        t.team_name,
-                        psb.season as season_year,
-                        psb.plate_appearances, psb.at_bats, psb.hits, psb.doubles, psb.triples, psb.home_runs,
-                        psb.rbi, psb.runs, psb.walks, psb.strikeouts, psb.stolen_bases, psb.caught_stealing,
-                        psb.avg, psb.obp, psb.slg, psb.ops, psb.babip
-                    FROM player_season_batting psb
-                    JOIN player_basic pb ON psb.player_id = pb.player_id
-                    LEFT JOIN teams t ON psb.team_code = t.team_id
-                    WHERE LOWER(pb.name) LIKE LOWER(%s) 
-                    AND psb.season = %s 
-                    ORDER BY psb.plate_appearances DESC
-                    LIMIT 1
-                """
-                await cursor.execute(batting_query, (f"%{player_name}%", year))
-                batting_row = await cursor.fetchone()
+            async def fetch_candidates(stat_type: str) -> List[Dict[str, Any]]:
+                if stat_type == "batting":
+                    table_name = "player_season_batting"
+                    stats_alias = "psb"
+                    workload_column = "plate_appearances"
+                    stat_columns = """
+                        psb.season AS season_year,
+                        psb.plate_appearances, psb.at_bats, psb.hits,
+                        psb.doubles, psb.triples, psb.home_runs, psb.rbi,
+                        psb.runs, psb.walks, psb.strikeouts, psb.stolen_bases,
+                        psb.caught_stealing, psb.avg, psb.obp, psb.slg,
+                        psb.ops, psb.babip
+                    """
+                else:
+                    table_name = "player_season_pitching"
+                    stats_alias = "psp"
+                    workload_column = "innings_pitched"
+                    stat_columns = """
+                        psp.season AS season_year,
+                        psp.games, psp.games_started, psp.wins, psp.losses,
+                        psp.saves, psp.holds, psp.innings_pitched,
+                        psp.hits_allowed, psp.runs_allowed, psp.earned_runs,
+                        psp.home_runs_allowed, psp.walks_allowed,
+                        psp.strikeouts, psp.era, psp.whip
+                    """
 
-                if batting_row:
-                    result["batting_stats"] = dict(batting_row)
-                    result["found"] = True
-                    logger.info(
-                        f"[DatabaseQuery] Found batting stats for {player_name}"
+                query = f"""
+                    WITH player_rows AS (
+                        SELECT
+                            pb.player_id AS player_id,
+                            pb.name AS player_name,
+                            t.team_name AS team_name,
+                            {stats_alias}.team_code AS team_code,
+                            {stat_columns},
+                            ROW_NUMBER() OVER (
+                                PARTITION BY pb.player_id, {stats_alias}.team_code
+                                ORDER BY
+                                    CASE
+                                        WHEN LOWER(pb.name) = LOWER(%s) THEN 0
+                                        ELSE 1
+                                    END,
+                                    {stats_alias}.{workload_column} DESC,
+                                    pb.name
+                            ) AS team_row_num
+                        FROM {table_name} {stats_alias}
+                        JOIN player_basic pb
+                            ON {stats_alias}.player_id = pb.player_id
+                        LEFT JOIN teams t
+                            ON {stats_alias}.team_code = t.team_id
+                        WHERE LOWER(pb.name) LIKE LOWER(%s)
+                          ESCAPE '!'
+                          AND {stats_alias}.season = %s
+                    )
+                    SELECT *
+                    FROM player_rows
+                    WHERE team_row_num = 1
+                    ORDER BY
+                        CASE
+                            WHEN LOWER(player_name) = LOWER(%s) THEN 0
+                            ELSE 1
+                        END,
+                        {workload_column} DESC,
+                        player_name,
+                        player_id,
+                        team_code
+                    LIMIT 2
+                """
+                await cursor.execute(
+                    query,
+                    (player_name, f"%{escaped_player_name}%", year, player_name),
+                )
+                return [dict(row) for row in await cursor.fetchall()]
+
+            await cursor.execute(
+                """
+                    SELECT DISTINCT player_id, name
+                    FROM player_basic
+                    WHERE LOWER(name) = LOWER(%s)
+                    ORDER BY player_id
+                    LIMIT 2
+                """,
+                (player_name,),
+            )
+            exact_player_identities = [dict(row) for row in await cursor.fetchall()]
+
+            candidate_rows: Dict[str, List[Dict[str, Any]]] = {}
+            unresolved_partial_rows: Dict[str, List[Dict[str, Any]]] = {}
+            if position == "both":
+                requested_stat_types = ["batting", "pitching"]
+            elif position in ["batting", "pitching"]:
+                requested_stat_types = [position]
+            else:
+                requested_stat_types = []
+
+            for stat_type in requested_stat_types:
+                rows = await fetch_candidates(stat_type)
+                exact_rows = [
+                    row
+                    for row in rows
+                    if str(row.get("player_name") or "").casefold()
+                    == player_name.casefold()
+                ]
+                if exact_player_identities and not exact_rows:
+                    candidate_rows[stat_type] = []
+                    unresolved_partial_rows[stat_type] = rows
+                else:
+                    candidate_rows[stat_type] = (
+                        exact_rows if exact_player_identities else exact_rows or rows
                     )
 
-            # 투구 통계 조회
-            if position in ["pitching", "both"]:
-                pitching_query = """
-                    SELECT DISTINCT
-                        pb.name as player_name,
-                        t.team_name,
-                        psp.season as season_year,
-                        psp.games, psp.games_started, psp.wins, psp.losses, psp.saves, psp.holds,
-                        psp.innings_pitched, psp.hits_allowed, psp.runs_allowed, psp.earned_runs,
-                        psp.home_runs_allowed, psp.walks_allowed, psp.strikeouts, psp.era, psp.whip
-                    FROM player_season_pitching psp
-                    JOIN player_basic pb ON psp.player_id = pb.player_id
-                    LEFT JOIN teams t ON psp.team_code = t.team_id
-                    WHERE LOWER(pb.name) LIKE LOWER(%s) 
-                    AND psp.season = %s 
-                    ORDER BY psp.innings_pitched DESC
-                    LIMIT 1
-                """
-                await cursor.execute(pitching_query, (f"%{player_name}%", year))
-                pitching_row = await cursor.fetchone()
+            identity_candidates: Dict[tuple, Dict[str, Any]] = {}
+            identity_is_incomplete = False
+            if len(exact_player_identities) > 1:
+                identity_is_incomplete = True
+                for identity in exact_player_identities:
+                    player_id = identity.get("player_id")
+                    identity_candidates[(player_id, None)] = {
+                        "player_id": player_id,
+                        "player_name": identity.get("name"),
+                        "team_code": None,
+                    }
+            else:
+                for rows in candidate_rows.values():
+                    for row in rows:
+                        player_id = row.get("player_id")
+                        team_code = row.get("team_code")
+                        if player_id is None or not team_code:
+                            identity_is_incomplete = True
+                        identity_candidates[(player_id, team_code)] = {
+                            "player_id": player_id,
+                            "player_name": row.get("player_name"),
+                            "team_code": team_code,
+                        }
 
-                if pitching_row:
-                    result["pitching_stats"] = dict(pitching_row)
-                    result["found"] = True
-                    logger.info(
-                        f"[DatabaseQuery] Found pitching stats for {player_name}"
-                    )
+                if exact_player_identities and any(unresolved_partial_rows.values()):
+                    identity_is_incomplete = True
+                    for identity in exact_player_identities:
+                        player_id = identity.get("player_id")
+                        identity_candidates.setdefault(
+                            (player_id, None),
+                            {
+                                "player_id": player_id,
+                                "player_name": identity.get("name"),
+                                "team_code": None,
+                            },
+                        )
+                    for rows in unresolved_partial_rows.values():
+                        for row in rows:
+                            player_id = row.get("player_id")
+                            team_code = row.get("team_code")
+                            identity_candidates[(player_id, team_code)] = {
+                                "player_id": player_id,
+                                "player_name": row.get("player_name"),
+                                "team_code": team_code,
+                            }
+
+                if exact_player_identities and not identity_candidates:
+                    exact_identity = exact_player_identities[0]
+                    player_id = exact_identity.get("player_id")
+                    identity_candidates[(player_id, None)] = {
+                        "player_id": player_id,
+                        "player_name": exact_identity.get("name"),
+                        "team_code": None,
+                    }
+                    identity_is_incomplete = True
+
+            if identity_is_incomplete or len(identity_candidates) > 1:
+                candidates = list(identity_candidates.values())
+                required_data = (
+                    f"{year}년 {player_name} 선수의 {position} 시즌 통계 식별"
+                )
+                required_fields = (
+                    "player_id, player_name, team_code, requested position, season"
+                )
+                message = (
+                    "MANUAL_BASEBALL_DATA_REQUIRED: 내부 시즌 기록에서 선수 또는 팀을 "
+                    "유일하게 식별할 수 없습니다. 필요한 내부 자료: "
+                    f"{required_data}; 필수 항목: {required_fields}. "
+                    "신뢰된 내부 DB 또는 승인된 내부 동기화 경로로 식별 자료를 제공해 주세요."
+                )
+                result["error"] = "MANUAL_BASEBALL_DATA_REQUIRED"
+                result["message"] = message
+                result["identity_candidates"] = candidates
+                result["manual_data_required"] = {
+                    "year": year,
+                    "required_data": required_data,
+                    "required_fields": required_fields,
+                    "expected_source": "trusted_internal_database_or_approved_internal_sync",
+                }
+                return result
+
+            resolved_identity = next(iter(identity_candidates), None)
+            for stat_type, rows in candidate_rows.items():
+                if not rows:
+                    continue
+                row = rows[0]
+                if (row.get("player_id"), row.get("team_code")) != resolved_identity:
+                    continue
+                stat_row = dict(row)
+                stat_row.pop("team_row_num", None)
+                result[f"{stat_type}_stats"] = stat_row
+                result["found"] = True
+                logger.info(
+                    "[DatabaseQuery] Found %s stats for %s",
+                    stat_type,
+                    player_name,
+                )
+
+            result["season_data_available"] = await self._season_player_stats_available(
+                cursor, year, position
+            )
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying player stats: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying player stats: {type(e).__name__}"
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -959,10 +1345,21 @@ class DatabaseQueryTool:
         for index, requested_name in enumerate(normalized_names):
             values_params.extend([index, requested_name])
 
+        if is_oracle_baseball_connection(self.connection):
+            requested_rows_sql = " UNION ALL ".join(
+                "SELECT %s AS player_order, %s AS requested_name FROM dual"
+                for _ in normalized_names
+            )
+        else:
+            requested_rows_sql = f"VALUES {values_sql}"
+        requested_cte = (
+            "WITH requested(player_order, requested_name) AS ("
+            f"{requested_rows_sql}"
+            ")"
+        )
+
         batting_query = f"""
-            WITH requested(player_order, requested_name) AS (
-                VALUES {values_sql}
-            ),
+            {requested_cte},
             ranked AS (
                 SELECT
                     requested.player_order,
@@ -1013,9 +1410,7 @@ class DatabaseQueryTool:
         """
 
         pitching_query = f"""
-            WITH requested(player_order, requested_name) AS (
-                VALUES {values_sql}
-            ),
+            {requested_cte},
             ranked AS (
                 SELECT
                     requested.player_order,
@@ -1109,7 +1504,9 @@ class DatabaseQueryTool:
                     result["found"] = True
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying batch player stats: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying batch player stats: {type(e).__name__}"
+            )
             for result in results:
                 result["error"] = str(e)
         finally:
@@ -1152,7 +1549,33 @@ class DatabaseQueryTool:
             "found": False,
             "total_qualified_players": 0,
             "error": None,
+            "season_data_available": None,
         }
+
+        normalized_stat = "".join(
+            character for character in str(stat_name).lower() if character.isalnum()
+        )
+        if position == "batting" and normalized_stat in {
+            "득점권타율",
+            "scoringpositionavg",
+            "rispavg",
+            "rispbattingaverage",
+        }:
+            message = (
+                "MANUAL_BASEBALL_DATA_REQUIRED: 득점권 타율 리더보드는 현재 "
+                "내부 DB에서 지원되지 않습니다. 필요 자료: 선수 식별자, 시즌·리그 "
+                "범위, 득점권 타수와 안타. 자료는 신뢰된 내부 DB 또는 승인된 내부 "
+                "동기화 경로로 제공해 주세요."
+            )
+            result["error"] = "MANUAL_BASEBALL_DATA_REQUIRED"
+            result["message"] = message
+            result["manual_data_required"] = {
+                "year": year,
+                "required_data": "득점권 타율 리더보드",
+                "required_fields": "선수 ID/이름, 시즌·리그 범위, 득점권 타수와 안타",
+                "expected_source": "trusted_internal_database_or_approved_internal_sync",
+            }
+            return result
 
         try:
             await self._ensure_team_mappings_loaded()
@@ -1222,30 +1645,76 @@ class DatabaseQueryTool:
 
                 if db_column == "home_win_rate":
                     # 홈 승률 계산용 특수 쿼리 (팀별, 정규시즌 종료/무승부 경기만 집계)
-                    completed_clause = completed_game_status_sql("g")
-                    query = f"""
+                    not_dummy_condition = (
+                        "AND NVL(g.is_dummy, 0) = 0"
+                        if is_oracle_baseball_connection(self.connection)
+                        else "AND g.is_dummy IS NOT TRUE"
+                    )
+                    mock_game_condition = (
+                        "AND g.game_id NOT LIKE 'MOCK%'"
+                        if is_oracle_baseball_connection(self.connection)
+                        else "AND g.game_id NOT LIKE 'MOCK%%'"
+                    )
+                    completed_status_condition = f"AND {completed_game_status_sql('g')}"
+                    base_conditions = """
+                        WHERE COALESCE(
+                                ks.season_year,
+                                EXTRACT(YEAR FROM g.game_date)
+                              ) = %s
+                          AND COALESCE(ks.league_type_code, 0) = 0
+                          {completed_status_condition}
+                          AND g.home_score IS NOT NULL
+                          AND g.away_score IS NOT NULL
+                          AND t.franchise_id IS NOT NULL
+                          {not_dummy_condition}
+                          {mock_game_condition}
+                    """.format(
+                        completed_status_condition=completed_status_condition,
+                        not_dummy_condition=not_dummy_condition,
+                        mock_game_condition=mock_game_condition,
+                    )
+                    team_filter_condition = ""
+                    params = [year]
+                    if team_filter:
+                        team_variants = list(
+                            dict.fromkeys(
+                                self.get_team_variants(team_filter, year) or []
+                            )
+                        )
+                        if team_variants:
+                            placeholders = ", ".join("%s" for _ in team_variants)
+                            team_filter_condition = f"AND t.team_id IN ({placeholders})"
+                            params.extend(team_variants)
+                        else:
+                            team_filter_condition = "AND 1 = 0"
+                    params.append(limit)
+                    query = """
                         SELECT
-                            t.team_name,
-                            ROUND(
-                                SUM(CASE WHEN g.home_score > g.away_score THEN 1 ELSE 0 END)::numeric
-                                / NULLIF(SUM(CASE WHEN g.home_score <> g.away_score THEN 1 ELSE 0 END), 0),
-                                3
-                            ) as win_rate,
-                            COUNT(*) as games,
-                            SUM(CASE WHEN g.home_score > g.away_score THEN 1 ELSE 0 END) as wins
+                            t.team_name AS team_name,
+                            COALESCE(
+                                ROUND(
+                                    1.0 * SUM(CASE WHEN g.home_score > g.away_score THEN 1 ELSE 0 END)
+                                    / NULLIF(SUM(CASE WHEN g.home_score <> g.away_score THEN 1 ELSE 0 END), 0),
+                                    3
+                                ),
+                                0.0
+                            ) AS win_rate,
+                            COUNT(*) AS games,
+                            SUM(CASE WHEN g.home_score > g.away_score THEN 1 ELSE 0 END) AS wins,
+                            COUNT(*) OVER() AS total_qualified_teams
                         FROM game g
                         LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
                         JOIN teams t ON g.home_team = t.team_id
-                        WHERE COALESCE(ks.season_year, EXTRACT(YEAR FROM g.game_date)::int) = %s
-                          AND COALESCE(ks.league_type_code, 0) = 0
-                          AND {completed_clause}
-                          AND g.home_score IS NOT NULL
-                          AND g.away_score IS NOT NULL
-                        GROUP BY t.team_name
-                        ORDER BY win_rate DESC NULLS LAST
+                        {base_conditions}
+                          {team_filter_condition}
+                        GROUP BY t.team_id, t.team_name
+                        ORDER BY win_rate DESC, t.team_name ASC
                         LIMIT %s
-                    """
-                    await cursor.execute(query, (year, limit))
+                    """.format(
+                        base_conditions=base_conditions,
+                        team_filter_condition=team_filter_condition,
+                    )
+                    await cursor.execute(query, tuple(params))
                     rows = await cursor.fetchall()
 
                     for row in rows:
@@ -1277,6 +1746,35 @@ class DatabaseQueryTool:
                             }
                         )
                     result["found"] = bool(result["leaderboard"])
+                    if rows:
+                        first_row = rows[0]
+                        total_qualified = (
+                            first_row.get("total_qualified_teams")
+                            if isinstance(first_row, dict)
+                            else (first_row[4] if len(first_row) > 4 else None)
+                        )
+                        result["total_qualified_players"] = self.safe_int(
+                            total_qualified, len(rows)
+                        )
+                    result["season_data_available"] = bool(rows)
+                    if not rows and team_filter:
+                        availability_query = f"""
+                            SELECT COUNT(*) AS available_games
+                            FROM game g
+                            LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
+                            JOIN teams t ON g.home_team = t.team_id
+                            {base_conditions}
+                        """
+                        await cursor.execute(availability_query, (year,))
+                        availability_row = await cursor.fetchone()
+                        available_games = (
+                            availability_row.get("available_games")
+                            if isinstance(availability_row, dict)
+                            else (availability_row[0] if availability_row else 0)
+                        )
+                        result["season_data_available"] = bool(
+                            availability_row and self.safe_int(available_games, 0)
+                        )
                     return result
 
                 if db_column in unsupported_cols:
@@ -1306,13 +1804,24 @@ class DatabaseQueryTool:
                             CASE
                                 WHEN psb.player_id = {canonical_player_expr} THEN 0
                                 ELSE 1
-                            END AS duplicate_priority
+                            END AS duplicate_priority,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY {canonical_player_expr}, psb.team_code
+                                ORDER BY
+                                    CASE
+                                        WHEN psb.player_id = {canonical_player_expr} THEN 0
+                                        ELSE 1
+                                    END,
+                                    psb.plate_appearances DESC NULLS LAST,
+                                    psb.updated_at DESC NULLS LAST,
+                                    psb.id DESC
+                            ) AS canonical_row_number
                         FROM player_season_batting psb
                         WHERE psb.season = %s
                           AND psb.league = 'REGULAR'
                     ),
                     latest_batting AS (
-                        SELECT DISTINCT ON (canonical_player_id, team_code)
+                        SELECT
                             canonical_player_id AS player_id,
                             team_code,
                             plate_appearances,
@@ -1329,13 +1838,7 @@ class DatabaseQueryTool:
                             gdp,
                             {db_column} as stat_value
                         FROM normalized_batting
-                        ORDER BY
-                            canonical_player_id,
-                            team_code,
-                            duplicate_priority,
-                            plate_appearances DESC NULLS LAST,
-                            updated_at DESC NULLS LAST,
-                            id DESC
+                        WHERE canonical_row_number = 1
                     ),
                     qualified_batting AS (
                         SELECT
@@ -1435,13 +1938,24 @@ class DatabaseQueryTool:
                             CASE
                                 WHEN psp.player_id = {canonical_player_expr} THEN 0
                                 ELSE 1
-                            END AS duplicate_priority
+                            END AS duplicate_priority,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY {canonical_player_expr}, psp.team_code
+                                ORDER BY
+                                    CASE
+                                        WHEN psp.player_id = {canonical_player_expr} THEN 0
+                                        ELSE 1
+                                    END,
+                                    psp.innings_pitched DESC NULLS LAST,
+                                    psp.updated_at DESC NULLS LAST,
+                                    psp.id DESC
+                            ) AS canonical_row_number
                         FROM player_season_pitching psp
                         WHERE psp.season = %s
                           AND psp.league = 'REGULAR'
                     ),
                     latest_pitching AS (
-                        SELECT DISTINCT ON (canonical_player_id, team_code)
+                        SELECT
                             canonical_player_id AS player_id,
                             team_code,
                             innings_pitched,
@@ -1458,13 +1972,7 @@ class DatabaseQueryTool:
                             quality_starts,
                             {db_column} as stat_value
                         FROM normalized_pitching
-                        ORDER BY
-                            canonical_player_id,
-                            team_code,
-                            duplicate_priority,
-                            innings_pitched DESC NULLS LAST,
-                            updated_at DESC NULLS LAST,
-                            id DESC
+                        WHERE canonical_row_number = 1
                     ),
                     qualified_pitching AS (
                         SELECT
@@ -1526,14 +2034,20 @@ class DatabaseQueryTool:
                 result["total_qualified_players"] = self.safe_int(
                     total_qualified_players, len(rows)
                 )
+                result["season_data_available"] = True
                 logger.info(f"[DatabaseQuery] Found {len(rows)} players in leaderboard")
             else:
+                result["season_data_available"] = (
+                    await self._season_player_stats_available(cursor, year, position)
+                )
                 logger.warning(
                     f"[DatabaseQuery] No data found for {stat_name} leaderboard"
                 )
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying leaderboard: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying leaderboard: {type(e).__name__}"
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -1606,7 +2120,7 @@ class DatabaseQueryTool:
                 )
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error validating player: {e}")
+            logger.error(f"[DatabaseQuery] Error validating player: {type(e).__name__}")
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -1641,7 +2155,11 @@ class DatabaseQueryTool:
             "error": None,
         }
 
-        award_columns = await self._get_table_columns("awards")
+        try:
+            award_columns = await self._get_table_columns("awards")
+        except Exception as e:
+            result["error"] = str(e)
+            return result
         season_column = "award_year"
         if "award_year" not in award_columns and "year" in award_columns:
             season_column = "year"
@@ -1719,7 +2237,7 @@ class DatabaseQueryTool:
 
             result["found"] = len(result["awards"]) > 0
         except Exception as e:
-            logger.error("[DatabaseQuery] Error querying awards: %s", e)
+            logger.error("[DatabaseQuery] Error querying awards: %s", type(e).__name__)
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -1760,7 +2278,9 @@ class DatabaseQueryTool:
                 )
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error looking up position: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error looking up position: {type(e).__name__}"
+            )
             result["error"] = str(e)
 
         return result
@@ -2003,8 +2523,11 @@ class DatabaseQueryTool:
             }
         except Exception as exc:
             logger.warning(
-                "[DatabaseQuery] team_standings_daily rank lookup failed: %s", exc
+                "[DatabaseQuery] team_standings_daily rank lookup failed: %s",
+                type(exc).__name__,
             )
+            if is_oracle_baseball_connection(self.connection):
+                raise
             return None
         finally:
             await cursor.close()
@@ -2025,6 +2548,7 @@ class DatabaseQueryTool:
             "draws": 0,
             "found": False,
             "error": None,
+            "season_data_available": None,
         }
         if not self._is_regular_analysis_team(team_name):
             result["error"] = "unsupported_team_for_regular_analysis"
@@ -2049,9 +2573,20 @@ class DatabaseQueryTool:
             self.team_resolver.query_mode,
         )
 
-        standings_result = await self._get_current_team_rank_from_standings_daily(
-            team_name, year
-        )
+        try:
+            standings_result = await self._get_current_team_rank_from_standings_daily(
+                team_name, year
+            )
+        except Exception as exc:
+            logger.error(
+                "[DatabaseQuery] Current standings lookup failed: %s",
+                type(exc).__name__,
+            )
+            result["error"] = str(exc)
+            self._record_team_query_result(
+                "get_team_season_rank", team_name, year, result
+            )
+            return result
         if standings_result is not None:
             self._record_team_query_result(
                 "get_team_season_rank", team_name, year, standings_result
@@ -2141,9 +2676,12 @@ class DatabaseQueryTool:
                 logger.warning(
                     f"[DatabaseQuery] Team {team_name}({target_team_code}) not found in rankings. Available: {[r['team'] for r in rankings]}"
                 )
+            result["season_data_available"] = bool(rankings)
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error calculating team rank: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error calculating team rank: {type(e).__name__}"
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -2245,7 +2783,9 @@ class DatabaseQueryTool:
                 result["found"] = True
 
         except Exception as e:
-            logger.error("[DatabaseQuery] Error calculating team by rank: %s", e)
+            logger.error(
+                "[DatabaseQuery] Error calculating team by rank: %s", type(e).__name__
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -2345,7 +2885,9 @@ class DatabaseQueryTool:
             return result
 
         except Exception as exc:
-            logger.error("[DatabaseQuery] Error loading team standings: %s", exc)
+            logger.error(
+                "[DatabaseQuery] Error loading team standings: %s", type(exc).__name__
+            )
             result["error"] = str(exc)
             return result
         finally:
@@ -2489,7 +3031,7 @@ class DatabaseQueryTool:
                 "value": "errors",
                 "label": "실책",
                 "sort": "ASC",
-                "league": "TRUE",
+                "league": "1 = 1",
             },
             "fielding_pct": {
                 "table": "team_season_fielding",
@@ -2497,7 +3039,7 @@ class DatabaseQueryTool:
                 "value": "fielding_pct",
                 "label": "수비율",
                 "sort": "DESC",
-                "league": "TRUE",
+                "league": "1 = 1",
             },
             "double_plays": {
                 "table": "team_season_fielding",
@@ -2505,7 +3047,7 @@ class DatabaseQueryTool:
                 "value": "double_plays",
                 "label": "병살 처리",
                 "sort": "DESC",
-                "league": "TRUE",
+                "league": "1 = 1",
             },
             "sb_success_rate": {
                 "table": "team_season_baserunning",
@@ -2513,7 +3055,7 @@ class DatabaseQueryTool:
                 "value": "sb_success_rate",
                 "label": "도루 성공률",
                 "sort": "DESC",
-                "league": "TRUE",
+                "league": "1 = 1",
             },
             "overall_profile": {
                 "table": "team_season_batting",
@@ -2602,7 +3144,9 @@ class DatabaseQueryTool:
                 )
             result["found"] = bool(result["team_metric_leaderboard"])
         except Exception as e:
-            logger.error("[DatabaseQuery] Team metric leaderboard error: %s", e)
+            logger.error(
+                "[DatabaseQuery] Team metric leaderboard error: %s", type(e).__name__
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -2701,6 +3245,8 @@ class DatabaseQueryTool:
                         ) AS starter_games
                     FROM player_season_pitching
                     WHERE season = %s
+                      AND league = %s
+                      AND level = %s
                     GROUP BY 1
                 ),
                 metrics AS (
@@ -2725,7 +3271,15 @@ class DatabaseQueryTool:
                 ORDER BY stat_value {resolved_sort}, team_code ASC
                 LIMIT %s
             """
-            await cursor.execute(query, (year, max(1, int(limit or 10))))
+            await cursor.execute(
+                query,
+                (
+                    year,
+                    _PLAYER_SEASON_REGULAR_LEAGUE,
+                    _PLAYER_SEASON_KBO1_LEVEL,
+                    max(1, int(limit or 10)),
+                ),
+            )
             rows = await cursor.fetchall()
             for row in rows:
                 team_code = row.get("team_code")
@@ -2743,7 +3297,10 @@ class DatabaseQueryTool:
                 )
             result["found"] = bool(result["team_metric_leaderboard"])
         except Exception as e:
-            logger.error("[DatabaseQuery] Team role metric leaderboard error: %s", e)
+            logger.error(
+                "[DatabaseQuery] Team role metric leaderboard error: %s",
+                type(e).__name__,
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -2848,7 +3405,10 @@ class DatabaseQueryTool:
                 )
             result["found"] = bool(result["team_metric_leaderboard"])
         except Exception as e:
-            logger.error("[DatabaseQuery] Team game metric leaderboard error: %s", e)
+            logger.error(
+                "[DatabaseQuery] Team game metric leaderboard error: %s",
+                type(e).__name__,
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -2873,7 +3433,7 @@ class DatabaseQueryTool:
             "year": year,
             "form_type": normalized_form_type,
             "team_name": team_name,
-            "recent_limit": max(1, int(recent_limit or 10)),
+            "recent_limit": recent_limit,
             "as_of_date": as_of_date,
             "form_rows": [],
             "found": False,
@@ -2881,54 +3441,131 @@ class DatabaseQueryTool:
             "source": "game",
         }
 
+        invalid_limits = []
+        normalized_limits: Dict[str, int] = {}
+        for name, value in (
+            ("limit", limit),
+            ("recent_limit", recent_limit),
+        ):
+            try:
+                normalized = int(value)
+            except (TypeError, ValueError, OverflowError):
+                invalid_limits.append(name)
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, str)):
+                invalid_limits.append(name)
+                continue
+            if not 1 <= normalized <= 100:
+                invalid_limits.append(name)
+                continue
+            normalized_limits[name] = normalized
+
+        if invalid_limits:
+            result["error"] = "invalid_limit"
+            result["message"] = (
+                "limit and recent_limit must each be integers between 1 and 100; "
+                f"invalid values: {', '.join(invalid_limits)}"
+            )
+            return result
+
+        normalized_limit = normalized_limits["limit"]
+        normalized_recent_limit = normalized_limits["recent_limit"]
+        result["recent_limit"] = normalized_recent_limit
+
+        bound_as_of_date = None
+        if as_of_date is not None:
+            if isinstance(as_of_date, date):
+                bound_as_of_date = as_of_date
+            elif (
+                isinstance(as_of_date, str)
+                and len(as_of_date) == 10
+                and as_of_date[4] == "-"
+                and as_of_date[7] == "-"
+                and as_of_date[:4].isdigit()
+                and as_of_date[5:7].isdigit()
+                and as_of_date[8:].isdigit()
+            ):
+                try:
+                    bound_as_of_date = date.fromisoformat(as_of_date)
+                except ValueError:
+                    pass
+
+            if bound_as_of_date is None:
+                result["error"] = "invalid_as_of_date"
+                result["message"] = (
+                    "as_of_date must be a valid date in YYYY-MM-DD format."
+                )
+                return result
+
         home_team_expr = self._canonical_team_expr("g.home_team")
         away_team_expr = self._canonical_team_expr("g.away_team")
         winning_team_expr = self._canonical_team_expr("g.winning_team")
-        team_filter = ""
+        filters = []
         params: list[Any] = [year, 0, year, 0]
-        if as_of_date:
-            team_filter += " AND game_date <= %s"
-            params.append(as_of_date)
+        if bound_as_of_date is not None:
+            filters.append("game_date <= %s")
+            params.append(bound_as_of_date)
         if team_name:
             variants = self.get_team_variants(team_name, year)
-            team_filter += " AND team = ANY(%s)"
-            params.append(variants)
+            if variants:
+                filters.append("team IN (" + ", ".join("%s" for _ in variants) + ")")
+                params.extend(variants)
+            else:
+                filters.append("1 = 0")
+        filtered_conditions = " AND ".join(["team IS NOT NULL", *filters])
 
-        try:
-            await self._ensure_team_mappings_loaded()
-            cursor = self.connection.cursor(row_factory=dict_row)
-            query = f"""
-                WITH team_games AS (
-                    SELECT
-                        {home_team_expr} AS team,
-                        {away_team_expr} AS opponent,
-                        'home' AS side,
-                        {winning_team_expr} AS winning_team,
-                        g.game_id,
-                        g.game_date,
-                        g.home_score AS team_score,
-                        g.away_score AS opponent_score
-                    FROM game g
-                    JOIN kbo_seasons ks ON g.season_id = ks.season_id
-                    WHERE ks.season_year = %s
-                      AND ks.league_type_code = %s
-                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
-                    UNION ALL
-                    SELECT
-                        {away_team_expr} AS team,
-                        {home_team_expr} AS opponent,
-                        'away' AS side,
-                        {winning_team_expr} AS winning_team,
-                        g.game_id,
-                        g.game_date,
-                        g.away_score AS team_score,
-                        g.home_score AS opponent_score
-                    FROM game g
-                    JOIN kbo_seasons ks ON g.season_id = ks.season_id
-                    WHERE ks.season_year = %s
-                      AND ks.league_type_code = %s
-                      AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
-                )
+        team_name_cases = " ".join(
+            f"WHEN '{team_code}' THEN %s" for team_code in sorted(CANONICAL_CODES)
+        )
+        team_name_params = [
+            self.get_team_name(team_code, year) or team_code
+            for team_code in sorted(CANONICAL_CODES)
+        ]
+        team_name_sort = f"CASE team {team_name_cases} ELSE team END"
+        recent_limit_sql = str(normalized_recent_limit)
+        recent_preview_limit_sql = str(min(normalized_recent_limit, 3))
+
+        base_ctes = f"""
+            WITH team_games AS (
+                SELECT
+                    {home_team_expr} AS team,
+                    {away_team_expr} AS opponent,
+                    'home' AS side,
+                    {winning_team_expr} AS winning_team,
+                    g.game_id,
+                    g.game_date,
+                    g.home_score AS team_score,
+                    g.away_score AS opponent_score
+                FROM game g
+                JOIN kbo_seasons ks ON g.season_id = ks.season_id
+                WHERE ks.season_year = %s
+                  AND ks.league_type_code = %s
+                  AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN (
+                      'COMPLETED', 'DRAW', 'TIE', 'D', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F'
+                  )
+                UNION ALL
+                SELECT
+                    {away_team_expr} AS team,
+                    {home_team_expr} AS opponent,
+                    'away' AS side,
+                    {winning_team_expr} AS winning_team,
+                    g.game_id,
+                    g.game_date,
+                    g.away_score AS team_score,
+                    g.home_score AS opponent_score
+                FROM game g
+                JOIN kbo_seasons ks ON g.season_id = ks.season_id
+                WHERE ks.season_year = %s
+                  AND ks.league_type_code = %s
+                  AND UPPER(TRIM(COALESCE(g.game_status, ''))) IN (
+                      'COMPLETED', 'DRAW', 'TIE', 'D', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F'
+                  )
+            ),
+            filtered_team_games AS (
+                SELECT * FROM team_games
+                WHERE {filtered_conditions}
+            ),
+            classified_team_games AS (
                 SELECT
                     team,
                     opponent,
@@ -2939,128 +3576,315 @@ class DatabaseQueryTool:
                     team_score,
                     opponent_score,
                     CASE
-                        WHEN winning_team = team THEN 'win'
-                        WHEN winning_team IS NOT NULL AND winning_team <> team THEN 'loss'
-                        WHEN team_score = opponent_score THEN 'draw'
+                        WHEN winning_team = team AND team_score > opponent_score THEN 'win'
+                        WHEN winning_team = opponent AND team_score < opponent_score THEN 'loss'
+                        WHEN winning_team IS NULL AND team_score = opponent_score THEN 'draw'
                         ELSE 'unknown'
                     END AS result
-                FROM team_games
-                WHERE team IS NOT NULL
-                {team_filter}
-                ORDER BY team ASC, game_date DESC, game_id DESC
+                FROM filtered_team_games
+            ),
+            ranked_team_games AS (
+                SELECT
+                    *,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY team ORDER BY game_date DESC, game_id DESC
+                    ) AS recent_rank,
+                    FIRST_VALUE(result) OVER (
+                        PARTITION BY team ORDER BY game_date DESC, game_id DESC
+                    ) AS latest_result
+                FROM classified_team_games
+            ),
+            streak_team_games AS (
+                SELECT
+                    *,
+                    SUM(CASE WHEN result = latest_result THEN 0 ELSE 1 END) OVER (
+                        PARTITION BY team
+                        ORDER BY game_date DESC, game_id DESC
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    ) AS streak_break_count
+                FROM ranked_team_games
+            ),
+            team_aggregates AS (
+                SELECT
+                    team,
+                    SUM(CASE WHEN recent_rank <= {recent_limit_sql} THEN 1 ELSE 0 END) AS games,
+                    SUM(CASE WHEN recent_rank <= {recent_limit_sql} AND result = 'win' THEN 1 ELSE 0 END) AS wins,
+                    SUM(CASE WHEN recent_rank <= {recent_limit_sql} AND result = 'loss' THEN 1 ELSE 0 END) AS losses,
+                    SUM(CASE WHEN recent_rank <= {recent_limit_sql} AND result = 'draw' THEN 1 ELSE 0 END) AS draws,
+                    COUNT(CASE WHEN side = 'home' THEN 1 END) AS home_games,
+                    SUM(CASE WHEN side = 'home' AND result = 'win' THEN 1 ELSE 0 END) AS home_wins,
+                    SUM(CASE WHEN side = 'home' AND result = 'loss' THEN 1 ELSE 0 END) AS home_losses,
+                    SUM(CASE WHEN side = 'home' AND result = 'draw' THEN 1 ELSE 0 END) AS home_draws,
+                    COUNT(CASE WHEN side = 'away' THEN 1 END) AS away_games,
+                    SUM(CASE WHEN side = 'away' AND result = 'win' THEN 1 ELSE 0 END) AS away_wins,
+                    SUM(CASE WHEN side = 'away' AND result = 'loss' THEN 1 ELSE 0 END) AS away_losses,
+                    SUM(CASE WHEN side = 'away' AND result = 'draw' THEN 1 ELSE 0 END) AS away_draws,
+                    MAX(CASE WHEN recent_rank = 1 THEN latest_result END) AS streak_type,
+                    MAX(CASE WHEN streak_break_count = 0 THEN recent_rank ELSE 0 END) AS streak_count
+                FROM streak_team_games
+                GROUP BY team
+            ),
+            quality_games AS (
+                SELECT
+                    game_id,
+                    MAX(game_date) AS game_date,
+                    MAX(winning_team) AS recorded_winning_team,
+                    CASE
+                        WHEN MAX(CASE WHEN winning_team IS NULL THEN 1 ELSE 0 END) = 1
+                            THEN 'missing_winning_team'
+                        WHEN MAX(CASE
+                            WHEN winning_team IS NOT NULL
+                             AND (team IS NULL OR winning_team <> team)
+                             AND (opponent IS NULL OR winning_team <> opponent)
+                            THEN 1 ELSE 0
+                        END) = 1 THEN 'winner_not_participant'
+                        ELSE 'winning_team_score_mismatch'
+                    END AS reason
+                FROM classified_team_games
+                WHERE result = 'unknown'
+                GROUP BY game_id
+            ),
+            quality_summary AS (
+                SELECT COUNT(*) AS issue_count FROM quality_games
+            )
+        """
+        team_ctes = f"""
+            ,
+            team_named AS (
+                SELECT
+                    team_aggregates.*,
+                    {team_name_sort} AS team_name_sort,
+                    CASE
+                        WHEN wins + losses > 0
+                        THEN 1.0 * wins / (wins + losses)
+                        ELSE NULL
+                    END AS win_pct,
+                    CASE
+                        WHEN home_wins + home_losses > 0
+                        THEN 1.0 * home_wins / (home_wins + home_losses)
+                        ELSE NULL
+                    END AS home_win_pct,
+                    CASE
+                        WHEN away_wins + away_losses > 0
+                        THEN 1.0 * away_wins / (away_wins + away_losses)
+                        ELSE NULL
+                    END AS away_win_pct
+                FROM team_aggregates
+            ),
+            ranked_teams AS (
+                SELECT
+                    team_named.*,
+                    ROW_NUMBER() OVER (ORDER BY
+                        CASE
+                            WHEN %s = 'streak' AND streak_type = 'win' THEN 0
+                            WHEN %s = 'streak' THEN 1
+                            ELSE 0
+                        END,
+                        CASE WHEN %s = 'streak' THEN streak_count END DESC,
+                        CASE WHEN %s <> 'streak' THEN COALESCE(win_pct, 0) END DESC,
+                        CASE WHEN %s <> 'streak' THEN wins END DESC,
+                        team_name_sort ASC,
+                        team ASC
+                    ) AS output_rank
+                FROM team_named
+            ),
+            selected_teams AS (
+                SELECT * FROM ranked_teams WHERE output_rank <= %s
+            )
+        """
+
+        cursor = None
+        try:
+            await self._ensure_team_mappings_loaded()
+            cursor = self.connection.cursor(row_factory=dict_row)
+            query = f"""
+                {base_ctes}
+                {team_ctes}
+                SELECT
+                    selected_teams.*,
+                    recent.recent_rank,
+                    recent.game_id AS recent_game_id,
+                    recent.game_date AS recent_game_date,
+                    recent.opponent AS recent_opponent,
+                    recent.result AS recent_result,
+                    recent.team_score AS recent_team_score,
+                    recent.opponent_score AS recent_opponent_score,
+                    quality_summary.issue_count AS quality_issue_count
+                FROM selected_teams
+                JOIN streak_team_games recent ON recent.team = selected_teams.team
+                CROSS JOIN quality_summary
+                WHERE recent.recent_rank <= {recent_preview_limit_sql}
+                ORDER BY selected_teams.output_rank, recent.recent_rank
             """
-            await cursor.execute(query, params)
+            query_params = [
+                *params,
+                *team_name_params,
+                normalized_form_type,
+                normalized_form_type,
+                normalized_form_type,
+                normalized_form_type,
+                normalized_form_type,
+                normalized_limit,
+            ]
+            await cursor.execute(query, query_params)
             games = await cursor.fetchall()
             if not games:
                 return result
 
-            grouped: Dict[str, list[Dict[str, Any]]] = defaultdict(list)
+            issue_count = int(games[0].get("quality_issue_count") or 0)
+            if issue_count:
+                quality_query = f"""
+                    {base_ctes},
+                    sampled_quality_games AS (
+                        SELECT
+                            quality_games.*,
+                            ROW_NUMBER() OVER (
+                                ORDER BY game_date DESC, game_id DESC
+                            ) AS sample_rank
+                        FROM quality_games
+                    )
+                    SELECT
+                        sampled.game_id,
+                        sampled.game_date,
+                        sampled.recorded_winning_team,
+                        sampled.reason,
+                        affected.team,
+                        affected.side,
+                        affected.team_score,
+                        affected.opponent_score,
+                        sampled.sample_rank
+                    FROM sampled_quality_games sampled
+                    JOIN classified_team_games affected
+                      ON affected.game_id = sampled.game_id
+                     AND affected.result = 'unknown'
+                    WHERE sampled.sample_rank <= 100
+                    ORDER BY sampled.sample_rank,
+                        CASE WHEN affected.side = 'home' THEN 0 ELSE 1 END
+                """
+                await cursor.execute(quality_query, params)
+                quality_rows = await cursor.fetchall()
+                unresolved_by_game: Dict[str, Dict[str, Any]] = {}
+                for game in quality_rows:
+                    game_id = str(game.get("game_id") or "unknown")
+                    game_date = game.get("game_date")
+                    issue = unresolved_by_game.setdefault(
+                        game_id,
+                        {
+                            "game_id": game_id,
+                            "game_date": (
+                                game_date.isoformat()
+                                if hasattr(game_date, "isoformat")
+                                else game_date
+                            ),
+                            "affected_teams": [],
+                            "reason": game.get("reason"),
+                            "recorded_winning_team": game.get("recorded_winning_team"),
+                            "home_score": None,
+                            "away_score": None,
+                        },
+                    )
+                    team_code = game.get("team")
+                    side = game.get("side")
+                    if (
+                        team_code is not None
+                        and team_code not in issue["affected_teams"]
+                    ):
+                        issue["affected_teams"].append(team_code)
+                    if side == "home":
+                        issue["home_score"] = game.get("team_score")
+                        issue["away_score"] = game.get("opponent_score")
+                    elif side == "away":
+                        issue["home_score"] = game.get("opponent_score")
+                        issue["away_score"] = game.get("team_score")
+
+                result["error"] = "MANUAL_BASEBALL_DATA_REQUIRED"
+                result["message"] = (
+                    f"MANUAL_BASEBALL_DATA_REQUIRED: {year}년 팀 흐름에서 최종 결과가 "
+                    f"확인되지 않는 경기 {issue_count}건을 찾았습니다. 세부 표본 "
+                    f"{len(unresolved_by_game)}건을 확인하고 신뢰된 내부 DB 또는 "
+                    "승인된 내부 동기화 경로에서 경기 결과를 보완해 주세요."
+                )
+                result["data_quality_issue_count"] = issue_count
+                result["data_quality_issues"] = list(unresolved_by_game.values())
+                result["data_quality_issues_truncated"] = issue_count > len(
+                    unresolved_by_game
+                )
+                result["manual_data_required"] = {
+                    "year": year,
+                    "required_data": "팀별 최근 경기, 홈/원정 기록 및 연승·연패 흐름",
+                    "required_fields": (
+                        "game_id, game_date, home_team, away_team, home_score, "
+                        "away_score, winning_team, game_status"
+                    ),
+                    "expected_source": "trusted_internal_database_or_approved_internal_sync",
+                }
+                return result
+
+            grouped: Dict[str, Dict[str, Any]] = {}
             for row in games:
-                grouped[str(row["team"])].append(dict(row))
+                team_code = str(row["team"])
+                team_row = grouped.get(team_code)
+                if team_row is None:
 
-            rows: list[Dict[str, Any]] = []
-            for team_code, team_games in grouped.items():
-                recent_games = team_games[: result["recent_limit"]]
+                    def _as_int(field: str) -> int:
+                        return int(row.get(field) or 0)
 
-                def _count(subset: list[Dict[str, Any]], value: str) -> int:
-                    return sum(1 for game in subset if game.get("result") == value)
+                    def _as_pct(field: str) -> float | None:
+                        value = row.get(field)
+                        return float(value) if value is not None else None
 
-                wins = _count(recent_games, "win")
-                losses = _count(recent_games, "loss")
-                draws = _count(recent_games, "draw")
-                decided = wins + losses
-                home_games = [game for game in team_games if game.get("side") == "home"]
-                away_games = [game for game in team_games if game.get("side") == "away"]
-                home_wins = _count(home_games, "win")
-                home_losses = _count(home_games, "loss")
-                away_wins = _count(away_games, "win")
-                away_losses = _count(away_games, "loss")
-                streak_type = "none"
-                streak_count = 0
-                for game in team_games:
-                    game_result = str(game.get("result") or "unknown")
-                    if game_result == "unknown":
-                        continue
-                    if streak_count == 0:
-                        streak_type = game_result
-                        streak_count = 1
-                    elif game_result == streak_type:
-                        streak_count += 1
-                    else:
-                        break
-
-                rows.append(
-                    {
+                    team_row = {
                         "team_code": team_code,
                         "team_name": self.get_team_name(team_code, year) or team_code,
-                        "games": len(recent_games),
-                        "wins": wins,
-                        "losses": losses,
-                        "draws": draws,
-                        "win_pct": (wins / decided) if decided else None,
-                        "home_games": len(home_games),
-                        "home_wins": home_wins,
-                        "home_losses": home_losses,
-                        "home_draws": _count(home_games, "draw"),
-                        "home_win_pct": (
-                            home_wins / (home_wins + home_losses)
-                            if (home_wins + home_losses)
-                            else None
+                        "games": _as_int("games"),
+                        "wins": _as_int("wins"),
+                        "losses": _as_int("losses"),
+                        "draws": _as_int("draws"),
+                        "win_pct": _as_pct("win_pct"),
+                        "home_games": _as_int("home_games"),
+                        "home_wins": _as_int("home_wins"),
+                        "home_losses": _as_int("home_losses"),
+                        "home_draws": _as_int("home_draws"),
+                        "home_win_pct": _as_pct("home_win_pct"),
+                        "away_games": _as_int("away_games"),
+                        "away_wins": _as_int("away_wins"),
+                        "away_losses": _as_int("away_losses"),
+                        "away_draws": _as_int("away_draws"),
+                        "away_win_pct": _as_pct("away_win_pct"),
+                        "streak_type": row.get("streak_type") or "none",
+                        "streak_count": _as_int("streak_count"),
+                        "recent_games": [],
+                    }
+                    grouped[team_code] = team_row
+
+                game_date = row.get("recent_game_date")
+                team_row["recent_games"].append(
+                    {
+                        "game_id": row.get("recent_game_id"),
+                        "game_date": (
+                            game_date.isoformat()
+                            if hasattr(game_date, "isoformat")
+                            else game_date
                         ),
-                        "away_games": len(away_games),
-                        "away_wins": away_wins,
-                        "away_losses": away_losses,
-                        "away_draws": _count(away_games, "draw"),
-                        "away_win_pct": (
-                            away_wins / (away_wins + away_losses)
-                            if (away_wins + away_losses)
-                            else None
+                        "opponent": self.get_team_name(row.get("recent_opponent"), year)
+                        or row.get("recent_opponent"),
+                        "result": row.get("recent_result"),
+                        "score": (
+                            f"{row.get('recent_team_score')}-"
+                            f"{row.get('recent_opponent_score')}"
                         ),
-                        "streak_type": streak_type,
-                        "streak_count": streak_count,
-                        "recent_games": [
-                            {
-                                "game_id": game.get("game_id"),
-                                "game_date": (
-                                    game["game_date"].isoformat()
-                                    if hasattr(game.get("game_date"), "isoformat")
-                                    else game.get("game_date")
-                                ),
-                                "opponent": self.get_team_name(
-                                    game.get("opponent"), year
-                                )
-                                or game.get("opponent"),
-                                "result": game.get("result"),
-                                "score": f"{game.get('team_score')}-{game.get('opponent_score')}",
-                            }
-                            for game in recent_games[:3]
-                        ],
                     }
                 )
 
-            if normalized_form_type == "streak":
-                rows.sort(
-                    key=lambda row: (
-                        0 if row.get("streak_type") == "win" else 1,
-                        -(row.get("streak_count") or 0),
-                        row.get("team_name") or "",
-                    )
-                )
-            else:
-                rows.sort(
-                    key=lambda row: (
-                        -(row.get("win_pct") or 0.0),
-                        -(row.get("wins") or 0),
-                        row.get("team_name") or "",
-                    )
-                )
-            result["form_rows"] = rows[: max(1, int(limit or 10))]
+            for team_row in grouped.values():
+                team_row["recent_games"] = team_row["recent_games"][:3]
+            result["form_rows"] = list(grouped.values())
             result["found"] = bool(result["form_rows"])
         except Exception as e:
-            logger.error("[DatabaseQuery] Team form table error: %s", e)
+            logger.error("[DatabaseQuery] Team form table error: %s", type(e).__name__)
             result["error"] = str(e)
         finally:
-            if "cursor" in locals():
+            if cursor is not None:
                 await cursor.close()
 
         return result
@@ -3090,6 +3914,12 @@ class DatabaseQueryTool:
                 recent_limit=recent_limit,
                 limit=10,
             )
+            if form_result.get("error"):
+                result["error"] = form_result["error"]
+                for key in ("message", "manual_data_required", "data_quality_issues"):
+                    if key in form_result:
+                        result[key] = form_result[key]
+                return result
             form_by_team = {
                 str(row.get("team_code")): row
                 for row in (form_result.get("form_rows") or [])
@@ -3144,7 +3974,7 @@ class DatabaseQueryTool:
                 bool(team.get("found")) for team in result["teams"]
             )
         except Exception as e:
-            logger.error("[DatabaseQuery] Team comparison error: %s", e)
+            logger.error("[DatabaseQuery] Team comparison error: %s", type(e).__name__)
             result["error"] = str(e)
 
         return result
@@ -3261,7 +4091,9 @@ class DatabaseQueryTool:
                 )
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error getting team basic info: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error getting team basic info: {type(e).__name__}"
+            )
             result["error"] = str(e)
 
         return result
@@ -3391,9 +4223,14 @@ class DatabaseQueryTool:
             logger.info(
                 f"[DatabaseQuery] Found team data: {len(batters)} batters, {len(pitchers)} pitchers"
             )
+            result["season_data_available"] = await self._season_player_stats_available(
+                cursor, year, "both"
+            )
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying team summary: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying team summary: {type(e).__name__}"
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -3538,7 +4375,7 @@ class DatabaseQueryTool:
 
         except Exception as e:
             logger.error(
-                f"[DatabaseQuery] Error querying pitcher starting win rate: {e}"
+                f"[DatabaseQuery] Error querying pitcher starting win rate: {type(e).__name__}"
             )
             result["error"] = str(e)
         finally:
@@ -3561,11 +4398,43 @@ class DatabaseQueryTool:
             "found": False,
             "batting_advanced": None,
             "pitching_advanced": None,
+            "season_data_available": None,
         }
 
         try:
+            player_stats = await self.get_player_season_stats(
+                player_name, year, position
+            )
+            result["season_data_available"] = player_stats.get("season_data_available")
+            if player_stats.get("error"):
+                for key in (
+                    "error",
+                    "message",
+                    "manual_data_required",
+                    "identity_candidates",
+                ):
+                    if key in player_stats:
+                        result[key] = player_stats[key]
+                return result
+
+            batting_identity = player_stats.get("batting_stats")
+            pitching_identity = player_stats.get("pitching_stats")
+            resolved_identity = batting_identity or pitching_identity
+            if resolved_identity:
+                result["player_name"] = (
+                    resolved_identity.get("player_name") or player_name
+                )
+                result["player_id"] = resolved_identity.get("player_id")
+
             await self._ensure_team_mappings_loaded()
             cursor = self.connection.cursor(row_factory=dict_row)
+            result["season_data_available"] = await self._season_player_stats_available(
+                cursor,
+                year,
+                position,
+                league=_PLAYER_SEASON_REGULAR_LEAGUE,
+                level=_PLAYER_SEASON_KBO1_LEVEL,
+            )
 
             avg_query = """
                 SELECT 
@@ -3576,83 +4445,142 @@ class DatabaseQueryTool:
                     ROUND((SUM(earned_runs) * 9.0 / NULLIF(SUM(innings_pitched), 0))::numeric, 2) as lg_era
                 FROM (
                     SELECT avg, obp, slg, ops, NULL as earned_runs, NULL as innings_pitched 
-                    FROM player_season_batting WHERE season = %s AND plate_appearances >= 50
+                    FROM player_season_batting
+                    WHERE season = %s
+                      AND league = %s
+                      AND level = %s
+                      AND plate_appearances >= %s
                     UNION ALL
                     SELECT NULL, NULL, NULL, NULL, earned_runs, innings_pitched 
-                    FROM player_season_pitching WHERE season = %s AND innings_pitched >= 10
+                    FROM player_season_pitching
+                    WHERE season = %s
+                      AND league = %s
+                      AND level = %s
+                      AND innings_pitched >= %s
                 ) combined
             """
-            await cursor.execute(avg_query, (year, year))
+            await cursor.execute(
+                avg_query,
+                (
+                    year,
+                    _PLAYER_SEASON_REGULAR_LEAGUE,
+                    _PLAYER_SEASON_KBO1_LEVEL,
+                    _ADVANCED_BATTING_MIN_PA,
+                    year,
+                    _PLAYER_SEASON_REGULAR_LEAGUE,
+                    _PLAYER_SEASON_KBO1_LEVEL,
+                    _ADVANCED_PITCHING_MIN_IP,
+                ),
+            )
             lg_avg = await cursor.fetchone()
 
-            if position in ["batting", "both"]:
+            if position in ["batting", "both"] and batting_identity:
                 bat_query = """
                     SELECT 
-                        avg, obp, slg, ops, iso, babip, plate_appearances, team_code
+                        psb.player_id, pb.name AS player_name,
+                        psb.avg, psb.obp, psb.slg, psb.ops, psb.iso, psb.babip,
+                        psb.plate_appearances, psb.team_code
                     FROM player_season_batting psb
                     JOIN player_basic pb ON psb.player_id = pb.player_id
-                    WHERE (LOWER(pb.name) = LOWER(%s) OR LOWER(pb.name) LIKE LOWER(%s))
-                    AND psb.season = %s
-                    LIMIT 1
-                """
-                await cursor.execute(bat_query, (player_name, f"%{player_name}%", year))
-                bat_row = await cursor.fetchone()
-
-                if (
-                    bat_row
-                    and lg_avg
-                    and lg_avg.get("lg_ops")
-                    and bat_row.get("ops") is not None
-                ):
-                    try:
-                        bat_row["ops_plus"] = round(
-                            (float(bat_row["ops"]) / float(lg_avg["lg_ops"])) * 100, 1
-                        )
-                    except (TypeError, ValueError, ZeroDivisionError):
-                        bat_row["ops_plus"] = None
-                    result["batting_advanced"] = dict(bat_row)
-                    result["found"] = True
-
-            if position in ["pitching", "both"]:
-                pitch_query = """
-                    SELECT 
-                        era, whip, fip, quality_starts, innings_pitched, strikeouts, team_code
-                    FROM player_season_pitching psp
-                    JOIN player_basic pb ON psp.player_id = pb.player_id
-                    WHERE (LOWER(pb.name) = LOWER(%s) OR LOWER(pb.name) LIKE LOWER(%s))
-                    AND psp.season = %s
+                    WHERE psb.player_id = %s
+                      AND psb.team_code = %s
+                      AND psb.season = %s
+                      AND psb.league = %s
+                      AND psb.level = %s
+                    ORDER BY psb.plate_appearances DESC, pb.name
                     LIMIT 1
                 """
                 await cursor.execute(
-                    pitch_query, (player_name, f"%{player_name}%", year)
+                    bat_query,
+                    (
+                        batting_identity["player_id"],
+                        batting_identity["team_code"],
+                        year,
+                        _PLAYER_SEASON_REGULAR_LEAGUE,
+                        _PLAYER_SEASON_KBO1_LEVEL,
+                    ),
+                )
+                bat_row = await cursor.fetchone()
+
+                if bat_row:
+                    ops_plus = None
+                    if (
+                        self.safe_int(bat_row.get("plate_appearances"))
+                        >= _ADVANCED_BATTING_MIN_PA
+                        and lg_avg
+                        and lg_avg.get("lg_ops")
+                        and bat_row.get("ops") is not None
+                    ):
+                        try:
+                            ops_plus = round(
+                                (float(bat_row["ops"]) / float(lg_avg["lg_ops"])) * 100,
+                                1,
+                            )
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            ops_plus = None
+                    bat_row["ops_plus"] = ops_plus
+                    result["batting_advanced"] = dict(bat_row)
+                    result["found"] = True
+
+            if position in ["pitching", "both"] and pitching_identity:
+                pitch_query = """
+                    SELECT 
+                        psp.player_id, pb.name AS player_name,
+                        psp.era, psp.whip, psp.fip, psp.quality_starts,
+                        psp.innings_pitched, psp.strikeouts, psp.team_code
+                    FROM player_season_pitching psp
+                    JOIN player_basic pb ON psp.player_id = pb.player_id
+                    WHERE psp.player_id = %s
+                      AND psp.team_code = %s
+                      AND psp.season = %s
+                      AND psp.league = %s
+                      AND psp.level = %s
+                    ORDER BY psp.innings_pitched DESC, pb.name
+                    LIMIT 1
+                """
+                await cursor.execute(
+                    pitch_query,
+                    (
+                        pitching_identity["player_id"],
+                        pitching_identity["team_code"],
+                        year,
+                        _PLAYER_SEASON_REGULAR_LEAGUE,
+                        _PLAYER_SEASON_KBO1_LEVEL,
+                    ),
                 )
                 pitch_row = await cursor.fetchone()
 
-                if (
-                    pitch_row
-                    and lg_avg
-                    and lg_avg.get("lg_era")
-                    and pitch_row.get("era") is not None
-                ):
-                    try:
-                        # ERA+ = (League ERA / Pitcher ERA) * 100
-                        if float(pitch_row["era"]) > 0:
-                            pitch_row["era_plus"] = round(
-                                (float(lg_avg["lg_era"]) / float(pitch_row["era"]))
-                                * 100,
-                                1,
-                            )
-                        else:
-                            pitch_row["era_plus"] = 0
-                    except (TypeError, ValueError, ZeroDivisionError):
-                        pitch_row["era_plus"] = None
+                if pitch_row:
+                    era_plus = None
+                    if (
+                        self.safe_float(pitch_row.get("innings_pitched"))
+                        >= _ADVANCED_PITCHING_MIN_IP
+                        and lg_avg
+                        and lg_avg.get("lg_era")
+                        and pitch_row.get("era") is not None
+                    ):
+                        try:
+                            # ERA+ = (League ERA / Pitcher ERA) * 100
+                            if float(pitch_row["era"]) > 0:
+                                era_plus = round(
+                                    (float(lg_avg["lg_era"]) / float(pitch_row["era"]))
+                                    * 100,
+                                    1,
+                                )
+                            else:
+                                era_plus = 0
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            era_plus = None
+                    pitch_row["era_plus"] = era_plus
                     result["pitching_advanced"] = dict(pitch_row)
                     result["found"] = True
 
             result["league_averages"] = dict(lg_avg) if lg_avg else None
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error in get_advanced_stats: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error in get_advanced_stats: {type(e).__name__}"
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -3671,7 +4599,10 @@ class DatabaseQueryTool:
         )
 
         # TTL 캐시 확인 (Coach 최적화)
-        cache_key = f"team_advanced_metrics:{team_name}:{year}"
+        cache_key = (
+            f"team_advanced_metrics:{team_name}:{year}:"
+            f"{_PLAYER_SEASON_REGULAR_LEAGUE}:{_PLAYER_SEASON_KBO1_LEVEL}"
+        )
         cached_result = _coach_cache.get(cache_key)
         if cached_result is not None:
             logger.info(
@@ -3726,12 +4657,20 @@ class DatabaseQueryTool:
                 WITH team_batting AS (
                     SELECT
                         {canonical_team_code_expr} as team_code,
-                        ROUND(AVG(avg)::numeric, 3) as avg,
-                        ROUND(AVG(ops)::numeric, 3) as ops,
+                        ROUND(
+                            AVG(CASE WHEN plate_appearances >= %s THEN avg END)::numeric,
+                            3
+                        ) as avg,
+                        ROUND(
+                            AVG(CASE WHEN plate_appearances >= %s THEN ops END)::numeric,
+                            3
+                        ) as ops,
                         SUM(home_runs) as total_hr,
                         SUM(rbi) as total_rbi
                     FROM player_season_batting
-                    WHERE season = %s AND plate_appearances > 50
+                    WHERE season = %s
+                      AND league = %s
+                      AND level = %s
                     GROUP BY 1
                 ),
                 ranked_batting AS (
@@ -3743,7 +4682,17 @@ class DatabaseQueryTool:
                 )
                 SELECT * FROM ranked_batting WHERE team_code = ANY(%s);
             """
-            await cursor.execute(batting_query, (year, team_variants))
+            await cursor.execute(
+                batting_query,
+                (
+                    _ADVANCED_BATTING_MIN_PA,
+                    _ADVANCED_BATTING_MIN_PA,
+                    year,
+                    _PLAYER_SEASON_REGULAR_LEAGUE,
+                    _PLAYER_SEASON_KBO1_LEVEL,
+                    team_variants,
+                ),
+            )
             bat_row = await cursor.fetchone()
             if bat_row:
                 result["metrics"]["batting"] = {
@@ -3769,9 +4718,14 @@ class DatabaseQueryTool:
                         SUM(CASE WHEN (COALESCE(games_started, 0) > 0) THEN games_started 
                                  WHEN (COALESCE(quality_starts, 0) > 0 OR (innings_pitched / NULLIF(games, 0)) >= 3) THEN games 
                                  ELSE 0 END) as total_gs,
-                        ROUND(AVG(era)::numeric, 2) as avg_era
+                        ROUND(
+                            AVG(CASE WHEN innings_pitched >= %s THEN era END)::numeric,
+                            2
+                        ) as avg_era
                     FROM player_season_pitching
                     WHERE season = %s
+                      AND league = %s
+                      AND level = %s
                     GROUP BY 1
                 ),
                 fatigue_calc AS (
@@ -3790,7 +4744,16 @@ class DatabaseQueryTool:
                 )
                 SELECT * FROM ranked_pitching WHERE team_code = ANY(%s);
             """
-            await cursor.execute(pitching_query, (year, team_variants))
+            await cursor.execute(
+                pitching_query,
+                (
+                    _ADVANCED_PITCHING_MIN_IP,
+                    year,
+                    _PLAYER_SEASON_REGULAR_LEAGUE,
+                    _PLAYER_SEASON_KBO1_LEVEL,
+                    team_variants,
+                ),
+            )
             pitch_row = await cursor.fetchone()
             if pitch_row:
                 result["metrics"]["pitching"] = {
@@ -3816,13 +4779,27 @@ class DatabaseQueryTool:
                     SELECT 
                         {canonical_team_code_expr} as canonical_team_code,
                         SUM(CASE WHEN NOT (COALESCE(games_started, 0) > 0 OR COALESCE(quality_starts, 0) > 0 OR (innings_pitched / NULLIF(games, 0)) >= 3) THEN innings_pitched ELSE 0 END) / NULLIF(SUM(innings_pitched), 0) * 100 as bullpen_share,
-                        AVG(era) as avg_era
+                        AVG(
+                            CASE
+                                WHEN innings_pitched >= %s THEN era
+                            END
+                        ) as avg_era
                     FROM player_season_pitching
                     WHERE season = %s
+                      AND league = %s
+                      AND level = %s
                     GROUP BY 1
                 ) as league_stats;
             """
-            await cursor.execute(league_avg_query, (year,))
+            await cursor.execute(
+                league_avg_query,
+                (
+                    _ADVANCED_PITCHING_MIN_IP,
+                    year,
+                    _PLAYER_SEASON_REGULAR_LEAGUE,
+                    _PLAYER_SEASON_KBO1_LEVEL,
+                ),
+            )
             l_avg = await cursor.fetchone()
             if l_avg:
                 result["league_averages"]["bullpen_share"] = (
@@ -3847,7 +4824,9 @@ class DatabaseQueryTool:
             return result
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error in advanced metrics: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error in advanced metrics: {type(e).__name__}"
+            )
             result["error"] = str(e)
             self._record_team_query_result(
                 "get_team_advanced_metrics", team_name, year, result
@@ -3933,7 +4912,9 @@ class DatabaseQueryTool:
 
             return result
         except Exception as e:
-            logger.error(f"[DatabaseQueryTool] Error fetching game info: {e}")
+            logger.error(
+                f"[DatabaseQueryTool] Error fetching game info: {type(e).__name__}"
+            )
             return result
 
     async def get_team_recent_form(
@@ -4120,7 +5101,9 @@ class DatabaseQueryTool:
                 _coach_cache.set(cache_key, result)
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying recent form: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying recent form: {type(e).__name__}"
+            )
             result["error"] = str(e)
 
         self._record_team_query_result("get_team_recent_form", team_name, year, result)
@@ -4141,6 +5124,7 @@ class DatabaseQueryTool:
         where_clauses = [
             f"ge.{player_column} = %s",
             "ks.season_year = %s",
+            "ks.league_type_code = 0",
             "ge.wpa IS NOT NULL",
             "g.home_score IS NOT NULL",
         ]
@@ -4321,13 +5305,16 @@ class DatabaseQueryTool:
         as_of_game_date: Optional[str] = None,
         exclude_game_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        oracle_connection = is_oracle_baseball_connection(self.connection)
+        is_starting_fallback = "0" if oracle_connection else "FALSE"
+        starter_value = int(is_starter) if oracle_connection else is_starter
         where_clauses = [
             "gps.player_id = %s",
             "ks.season_year = %s",
             "g.home_score IS NOT NULL",
-            "COALESCE(gps.is_starting, FALSE) = %s",
+            f"COALESCE(gps.is_starting, {is_starting_fallback}) = %s",
         ]
-        params: List[Any] = [player_id, year, is_starter]
+        params: List[Any] = [player_id, year, starter_value]
         if as_of_game_date:
             where_clauses.append("g.game_date < %s")
             params.append(as_of_game_date)
@@ -4770,7 +5757,10 @@ class DatabaseQueryTool:
             if result["found"]:
                 _coach_cache.set(cache_key, result)
         except Exception as e:
-            logger.error("[DatabaseQuery] Error querying player form signals: %s", e)
+            logger.error(
+                "[DatabaseQuery] Error querying player form signals: %s",
+                type(e).__name__,
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -4868,7 +5858,9 @@ class DatabaseQueryTool:
             if result["found"]:
                 _coach_cache.set(cache_key, result)
         except Exception as e:
-            logger.error("[DatabaseQuery] Error querying clutch moments: %s", e)
+            logger.error(
+                "[DatabaseQuery] Error querying clutch moments: %s", type(e).__name__
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -4961,7 +5953,9 @@ class DatabaseQueryTool:
             if result["found"]:
                 _coach_cache.set(cache_key, result)
         except Exception as e:
-            logger.error("[DatabaseQuery] Error querying player WPA stats: %s", e)
+            logger.error(
+                "[DatabaseQuery] Error querying player WPA stats: %s", type(e).__name__
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -4996,6 +5990,7 @@ class DatabaseQueryTool:
             cursor = self.connection.cursor(row_factory=dict_row)
             where_clauses = [
                 "ks.season_year = %s",
+                "ks.league_type_code = 0",
                 "ge.batter_id IS NOT NULL",
                 "ge.wpa IS NOT NULL",
                 "g.home_score IS NOT NULL",
@@ -5051,7 +6046,9 @@ class DatabaseQueryTool:
             if result["found"]:
                 _coach_cache.set(cache_key, result)
         except Exception as e:
-            logger.error("[DatabaseQuery] Error querying WPA leaders: %s", e)
+            logger.error(
+                "[DatabaseQuery] Error querying WPA leaders: %s", type(e).__name__
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -5172,7 +6169,9 @@ class DatabaseQueryTool:
                 _coach_cache.set(cache_key, result)
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying monthly trend: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying monthly trend: {type(e).__name__}"
+            )
             result["error"] = str(e)
 
         self._record_team_query_result(
@@ -5283,7 +6282,9 @@ class DatabaseQueryTool:
                 _coach_cache.set(cache_key, result)
 
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying matchup stats: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying matchup stats: {type(e).__name__}"
+            )
             result["error"] = str(e)
 
         self._record_team_query_result(
@@ -5468,7 +6469,9 @@ class DatabaseQueryTool:
 
             result["found"] = bool(result["fielding_error_games"])
         except Exception as e:
-            logger.error(f"[DatabaseQuery] Error querying fielding error games: {e}")
+            logger.error(
+                f"[DatabaseQuery] Error querying fielding error games: {type(e).__name__}"
+            )
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -5494,6 +6497,7 @@ class DatabaseQueryTool:
             "sample_size": 0,
             "found": False,
             "error": None,
+            "season_data_available": None,
         }
         position_names = {
             "P": "투수",
@@ -5510,34 +6514,22 @@ class DatabaseQueryTool:
         }
 
         try:
-            await self._ensure_team_mappings_loaded()
-            cursor = self.connection.cursor(row_factory=dict_row)
-            target_query = """
-                SELECT
-                    pb.player_id,
-                    pb.name AS player_name,
-                    t.team_name,
-                    psb.team_code,
-                    psb.season AS season_year,
-                    psb.plate_appearances,
-                    psb.at_bats,
-                    psb.hits,
-                    psb.home_runs,
-                    psb.rbi,
-                    psb.avg,
-                    psb.obp,
-                    psb.slg,
-                    psb.ops
-                FROM player_season_batting psb
-                JOIN player_basic pb ON pb.player_id = psb.player_id
-                LEFT JOIN teams t ON t.team_id = psb.team_code
-                WHERE LOWER(pb.name) LIKE LOWER(%s)
-                  AND psb.season = %s
-                ORDER BY psb.plate_appearances DESC
-                LIMIT 1
-            """
-            await cursor.execute(target_query, (f"%{player_name}%", year))
-            target_row = await cursor.fetchone()
+            player_stats = await self.get_player_season_stats(
+                player_name, year, position="batting"
+            )
+            result["season_data_available"] = player_stats.get("season_data_available")
+            if player_stats.get("error"):
+                for key in (
+                    "error",
+                    "message",
+                    "manual_data_required",
+                    "identity_candidates",
+                ):
+                    if key in player_stats:
+                        result[key] = player_stats[key]
+                return result
+
+            target_row = player_stats.get("batting_stats")
             if not target_row:
                 result["error"] = (
                     f"선수 '{player_name}'의 {year}년 타격 기록을 찾을 수 없습니다."
@@ -5546,6 +6538,9 @@ class DatabaseQueryTool:
 
             target = dict(target_row)
             result["player_name"] = target.get("player_name") or player_name
+
+            await self._ensure_team_mappings_loaded()
+            cursor = self.connection.cursor(row_factory=dict_row)
 
             position_query = """
                 SELECT position_id, games, innings
@@ -5567,6 +6562,75 @@ class DatabaseQueryTool:
             position_id = str(position_row["position_id"] or "").strip()
             result["position_id"] = position_id
             result["position_name"] = position_names.get(position_id, position_id)
+
+            min_plate_appearances = max(0, int(min_plate_appearances or 0))
+            duplicate_rows_query = """
+                WITH primary_positions AS (
+                    SELECT
+                        player_id,
+                        position_id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY player_id
+                            ORDER BY COALESCE(games, 0) DESC,
+                                COALESCE(innings, 0) DESC
+                        ) AS rn
+                    FROM player_season_fielding
+                    WHERE year = %s
+                )
+                SELECT psb.player_id, COUNT(*) AS row_count
+                FROM player_season_batting psb
+                JOIN primary_positions pp
+                  ON pp.player_id = psb.player_id
+                 AND pp.rn = 1
+                WHERE psb.season = %s
+                  AND psb.league = %s
+                  AND psb.level = %s
+                  AND pp.position_id = %s
+                  AND psb.plate_appearances >= %s
+                GROUP BY psb.player_id
+                HAVING COUNT(*) > 1
+                ORDER BY psb.player_id
+            """
+            await cursor.execute(
+                duplicate_rows_query,
+                (
+                    year,
+                    year,
+                    _PLAYER_SEASON_REGULAR_LEAGUE,
+                    _PLAYER_SEASON_KBO1_LEVEL,
+                    position_id,
+                    min_plate_appearances,
+                ),
+            )
+            duplicate_player_rows = await cursor.fetchall()
+            if duplicate_player_rows:
+                ambiguous_rows = [
+                    {
+                        "player_id": self.safe_int(row.get("player_id")),
+                        "row_count": self.safe_int(row.get("row_count")),
+                    }
+                    for row in duplicate_player_rows
+                ]
+                result["target"] = target
+                result["error"] = "MANUAL_BASEBALL_DATA_REQUIRED"
+                result["message"] = (
+                    "MANUAL_BASEBALL_DATA_REQUIRED: 정규시즌 KBO1 포지션 평균의 "
+                    "표본 선수 중 복수 팀 기록이 확인되어 정확한 선수별 시즌 "
+                    "집계를 확정할 수 없습니다. 신뢰된 내부 DB 또는 승인된 "
+                    "내부 동기화 경로에서 선수별 기록을 확인해 주세요."
+                )
+                result["manual_data_required"] = {
+                    "year": year,
+                    "position_id": position_id,
+                    "required_data": "포지션별 선수당 단일 정규시즌 KBO1 타격 기록",
+                    "required_fields": (
+                        "player_id, team_code, season, league, level, "
+                        "plate_appearances, position_id"
+                    ),
+                    "ambiguous_player_rows": ambiguous_rows,
+                    "expected_source": "trusted_internal_database_or_approved_internal_sync",
+                }
+                return result
 
             average_query = """
                 WITH primary_positions AS (
@@ -5596,11 +6660,20 @@ class DatabaseQueryTool:
                  AND pp.rn = 1
                 WHERE psb.season = %s
                   AND pp.position_id = %s
+                  AND psb.league = %s
+                  AND psb.level = %s
                   AND psb.plate_appearances >= %s
             """
             await cursor.execute(
                 average_query,
-                (year, year, position_id, max(0, int(min_plate_appearances or 0))),
+                (
+                    year,
+                    year,
+                    position_id,
+                    _PLAYER_SEASON_REGULAR_LEAGUE,
+                    _PLAYER_SEASON_KBO1_LEVEL,
+                    min_plate_appearances,
+                ),
             )
             average_row = await cursor.fetchone()
             if not average_row or self.safe_int(average_row.get("sample_size")) == 0:
@@ -5651,7 +6724,8 @@ class DatabaseQueryTool:
             result["found"] = True
         except Exception as e:
             logger.error(
-                "[DatabaseQuery] Error querying position average comparison: %s", e
+                "[DatabaseQuery] Error querying position average comparison: %s",
+                type(e).__name__,
             )
             result["error"] = str(e)
         finally:

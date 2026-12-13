@@ -9,6 +9,7 @@ import pytest
 from app.agents import baseball_agent as agent_module
 from app.agents.baseball_agent import BaseballAgentRuntime, BaseballStatisticsAgent
 from app.agents.tool_caller import ToolCall
+from app.tools.game_query import GameQueryTool
 
 
 class _FakeTool:
@@ -30,6 +31,50 @@ class _FakeDbTool(_FakeTool):
 async def _fake_llm_generator(messages, max_tokens=None):
     if False:
         yield messages, max_tokens
+
+
+def test_player_performance_returns_manual_data_contract_instead_of_fabricated_stats():
+    result = GameQueryTool.get_player_game_performance(
+        object.__new__(GameQueryTool),
+        "안현민",
+        date="2025-10-01",
+        recent_games=8,
+    )
+
+    assert result["error"] == "MANUAL_BASEBALL_DATA_REQUIRED"
+    assert result["found"] is False
+    assert result["total_games"] == 0
+    assert result["performances"] == []
+    assert result["is_in_lineup_today"] is None
+    assert result["recent_games"] == 8
+    assert "MANUAL_BASEBALL_DATA_REQUIRED" in result["message"]
+    assert "경기 ID" in result["message"]
+
+
+def test_player_performance_wrapper_preserves_manual_data_contract():
+    tool_result = {
+        "player_name": "안현민",
+        "date_filter": None,
+        "recent_games": 8,
+        "is_in_lineup_today": None,
+        "performances": [],
+        "found": False,
+        "total_games": 0,
+        "error": "MANUAL_BASEBALL_DATA_REQUIRED",
+        "message": "MANUAL_BASEBALL_DATA_REQUIRED: 운영자 데이터가 필요합니다.",
+    }
+    agent = SimpleNamespace(
+        game_query_tool=SimpleNamespace(
+            get_player_game_performance=lambda *_args: tool_result
+        )
+    )
+
+    result = BaseballStatisticsAgent._tool_get_player_game_performance(agent, "안현민")
+
+    assert result.success is False
+    assert result.data["error"] == "MANUAL_BASEBALL_DATA_REQUIRED"
+    assert result.data["recent_games"] == 8
+    assert result.message == tool_result["message"]
 
 
 def test_runtime_reuses_shared_agent_and_rebinds_request_context(monkeypatch):
@@ -82,12 +127,11 @@ def test_runtime_reuses_shared_agent_and_rebinds_request_context(monkeypatch):
     assert document_query_two.connection is conn_two
 
 
-def test_request_context_routes_game_query_tool_to_the_baseball_connection(
+def test_request_context_routes_baseball_query_tools_to_the_baseball_connection(
     monkeypatch,
 ):
-    """GameQueryTool alone gets the baseball-pool connection when one is
-    supplied (see AgentRequestContext.create) — every other tool keeps using
-    the shared general connection, matching RAGPipeline's rag_pool pattern."""
+    """Baseball statistics and game tools use the baseball pool; unrelated
+    tools stay on the shared general connection."""
     monkeypatch.setattr(agent_module, "DatabaseQueryTool", _FakeTool)
     monkeypatch.setattr(agent_module, "RegulationQueryTool", _FakeTool)
     monkeypatch.setattr(agent_module, "GameQueryTool", _FakeTool)
@@ -103,12 +147,15 @@ def test_request_context_routes_game_query_tool_to_the_baseball_connection(
     with runtime.request_context(general_conn, baseball_connection=baseball_conn):
         shared_agent = runtime.shared_agent
         assert shared_agent.connection is general_conn
-        assert shared_agent.db_query_tool.connection is general_conn
+        assert shared_agent.db_query_tool.connection is baseball_conn
+        assert shared_agent.regulation_query_tool.connection is general_conn
+        assert shared_agent.document_query_tool.connection is general_conn
         assert shared_agent.game_query_tool.connection is baseball_conn
 
-    # No baseball_connection supplied -> GameQueryTool falls back to the
-    # shared connection, matching pre-split behavior exactly.
+    # No baseball_connection supplied -> baseball tools preserve the existing
+    # shared-connection fallback.
     with runtime.request_context(general_conn):
+        assert runtime.shared_agent.db_query_tool.connection is general_conn
         assert runtime.shared_agent.game_query_tool.connection is general_conn
 
 

@@ -259,6 +259,73 @@ def test_required_pool_startup_preserves_open_error_when_pool_close_fails(
     assert rag_pool.close_calls == 1
 
 
+@pytest.mark.asyncio
+async def test_lifespan_retries_pool_close_after_startup_cleanup_failure(
+    monkeypatch,
+) -> None:
+    class _LifecyclePool:
+        def __init__(self, *, open_error=None, fail_close_once=False):
+            self.open_error = open_error
+            self.fail_close_once = fail_close_once
+            self.open_calls = 0
+            self.close_calls = 0
+
+        async def open(self, *, wait, timeout):
+            self.open_calls += 1
+            assert wait is True
+            assert timeout == 10.0
+            if self.open_error is not None:
+                raise self.open_error
+
+        async def close(self):
+            self.close_calls += 1
+            if self.fail_close_once and self.close_calls == 1:
+                raise RuntimeError("synthetic close failure")
+
+        def get_stats(self):
+            return {"pool_available": 0}
+
+    general_pool = _LifecyclePool()
+    ingest_pool = _LifecyclePool()
+    baseball_pool = _LifecyclePool(open_error=RuntimeError("baseball open failed"))
+    rag_pool = _LifecyclePool(fail_close_once=True)
+    settings = SimpleNamespace(
+        ai_db_schema_mode="managed",
+        coach_failed_recovery_enabled=False,
+        ingest_worker_enabled=False,
+    )
+
+    monkeypatch.setattr(deps, "get_settings", lambda: settings)
+    monkeypatch.setattr(deps, "load_clf", lambda: None)
+    monkeypatch.setattr(deps, "get_connection_pool", lambda: general_pool)
+    monkeypatch.setattr(deps, "get_ingest_connection_pool", lambda: ingest_pool)
+    monkeypatch.setattr(deps, "get_baseball_connection_pool", lambda: baseball_pool)
+    monkeypatch.setattr(deps, "get_rag_connection_pool", lambda: rag_pool)
+    monkeypatch.setattr(deps, "_connection_pool", general_pool)
+    monkeypatch.setattr(deps, "_ingest_connection_pool", ingest_pool)
+    monkeypatch.setattr(deps, "_baseball_connection_pool", baseball_pool)
+    monkeypatch.setattr(deps, "_rag_connection_pool", rag_pool)
+    monkeypatch.setattr(deps, "_prepare_schema", AsyncMock())
+    monkeypatch.setattr(deps, "close_shared_httpx_clients", AsyncMock())
+
+    from app.routers import coach
+
+    monkeypatch.setattr(coach, "cancel_auto_brief_background_tasks", AsyncMock())
+
+    with pytest.raises(RuntimeError, match="baseball open failed"):
+        async with deps.lifespan(None):
+            pytest.fail("startup failure must prevent entering the lifespan")
+
+    assert [
+        pool.close_calls
+        for pool in (general_pool, ingest_pool, baseball_pool, rag_pool)
+    ] == [1, 1, 1, 2]
+    assert deps._connection_pool is None
+    assert deps._ingest_connection_pool is None
+    assert deps._baseball_connection_pool is None
+    assert deps._rag_connection_pool is None
+
+
 def test_close_ingest_pool_is_idempotent(monkeypatch) -> None:
     class _ClosablePool:
         def __init__(self):
@@ -275,6 +342,45 @@ def test_close_ingest_pool_is_idempotent(monkeypatch) -> None:
 
     assert pool.close_calls == 1
     assert deps._ingest_connection_pool is None
+
+
+@pytest.mark.parametrize(
+    ("pool_attribute", "closer_name"),
+    [
+        ("_connection_pool", "close_connection_pool"),
+        ("_ingest_connection_pool", "close_ingest_connection_pool"),
+        ("_rag_connection_pool", "close_rag_connection_pool"),
+        ("_baseball_connection_pool", "close_baseball_connection_pool"),
+    ],
+)
+def test_pool_close_failure_keeps_pool_available_for_retry(
+    monkeypatch, pool_attribute, closer_name
+) -> None:
+    class _CloseFailsOnce:
+        def __init__(self):
+            self.close_calls = 0
+
+        async def close(self):
+            self.close_calls += 1
+            if self.close_calls == 1:
+                raise RuntimeError("synthetic close failure")
+
+    pool = _CloseFailsOnce()
+    monkeypatch.setattr(deps, pool_attribute, pool)
+    close_pool = getattr(deps, closer_name)
+
+    async def run_test() -> None:
+        with pytest.raises(RuntimeError, match="synthetic close failure"):
+            await close_pool()
+
+        assert getattr(deps, pool_attribute) is pool
+
+        await close_pool()
+
+    asyncio.run(run_test())
+
+    assert pool.close_calls == 2
+    assert getattr(deps, pool_attribute) is None
 
 
 def test_ingest_heartbeat_does_not_acquire_busy_general_pool(monkeypatch) -> None:
@@ -357,7 +463,7 @@ def test_get_db_connection_logs_pool_stats_on_pool_timeout(monkeypatch, caplog) 
         asyncio.run(deps.get_db_connection().__anext__())
 
     assert excinfo.value.status_code == 503
-    assert "Pool timeout while acquiring connection" in caplog.text
+    assert "Connection unavailable error_type=PoolTimeout" in caplog.text
     assert "pool_stats=" in caplog.text
     assert '"requests_waiting": 3' in caplog.text
 
@@ -372,6 +478,6 @@ def test_get_db_connection_logs_pool_stats_on_operational_error(
         asyncio.run(deps.get_db_connection().__anext__())
 
     assert excinfo.value.status_code == 503
-    assert "Operational error while acquiring connection" in caplog.text
+    assert "Connection unavailable error_type=OperationalError" in caplog.text
     assert "pool_stats=" in caplog.text
     assert '"requests_waiting": 2' in caplog.text

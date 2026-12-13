@@ -33,6 +33,7 @@ class EntityFilter:
     stat_leader: Optional[Dict[str, str]] = (
         None  # 통계 리더 정보 (예: {"stat_name": "home_runs", "position": "batting"})
     )
+    invalid_season_year: Optional[int] = None  # 명시됐지만 지원 범위를 벗어난 연도
 
 
 # KBO 팀명 매핑 테이블 (사용자 입력 → 실제 DB team_id)
@@ -407,32 +408,48 @@ MOVEMENT_MAPPING = {
 }
 
 
+def _extract_explicit_year_tokens(query: str) -> List[int]:
+    """명시된 4자리 이상 연도 토큰을 범위 판정 전 그대로 추출합니다."""
+    pattern = (
+        r"(?<!\d)(\d{4,})(?=년|년도|시즌|\s|$|[-~～–—]\s*\d{4}|"
+        r"[,，.。:：!?](?=\s|$|[가-힣A-Za-z]))"
+    )
+    return [int(match.group(1)) for match in re.finditer(pattern, query)]
+
+
+def is_supported_season_year(year: int) -> bool:
+    return 1982 <= year <= kst_today().year + 5
+
+
+def build_invalid_season_year_message(year: int) -> str:
+    """명시된 시즌 연도가 지원 범위를 벗어났을 때 표시할 안내입니다."""
+    min_year = 1982
+    max_year = kst_today().year + 5
+    return (
+        f"요청하신 {year}년은 KBO 시즌 조회 가능 범위 "
+        f"({min_year}~{max_year}년)에 포함되지 않습니다. "
+        "조회할 연도를 확인해 다시 질문해 주세요."
+    )
+
+
 def extract_year(query: str) -> Optional[int]:
     """질문에서 연도를 추출합니다. (4자리 및 2자리 연도 지원)"""
-    import datetime as dt
-
     current_year = kst_today().year
 
-    # 1. 4자리 연도 패턴 ("2024년", "1999시즌" 등)
-    full_year_patterns = [
-        r"(19[8-9][0-9]|20[0-9][0-9])년",  # 1980~2099년
-        r"(19[8-9][0-9]|20[0-9][0-9])시즌",
-        r"(19[8-9][0-9]|20[0-9][0-9])년도",
-        r"(19[8-9][0-9]|20[0-9][0-9])(?=\s)",
-        r"(?<=\s)(19[8-9][0-9]|20[0-9][0-9])",
-        r"^(19[8-9][0-9]|20[0-9][0-9])",
-        r"(19[8-9][0-9]|20[0-9][0-9])$",
-    ]
-
-    for pattern in full_year_patterns:
-        match = re.search(pattern, query)
-        if match:
-            year = int(match.group(1))
-            if 1982 <= year <= current_year + 5:  # KBO 원년(1982)부터
-                return year
+    # 명시된 4자리 연도는 범위 밖이어도 2자리 연도로 다시 해석하지 않습니다.
+    explicit_years = _extract_explicit_year_tokens(query)
+    if explicit_years:
+        return next(
+            (year for year in explicit_years if is_supported_season_year(year)),
+            None,
+        )
 
     # 2. 2자리 연도 패턴 ("25년", "99시즌")
-    short_year_patterns = [r"(\d{2})년", r"(\d{2})시즌", r"(\d{2})년도"]
+    short_year_patterns = [
+        r"(?<!\d)(\d{2})(?!\d)년",
+        r"(?<!\d)(\d{2})(?!\d)시즌",
+        r"(?<!\d)(\d{2})(?!\d)년도",
+    ]
 
     for pattern in short_year_patterns:
         match = re.search(pattern, query)
@@ -446,12 +463,12 @@ def extract_year(query: str) -> Optional[int]:
             # 그 외(예: "50년")는 나이 등일 수 있으므로 무시
 
     # 3. 상대적 연도 표현
-    if re.search(r"(작년|지난해)", query):
+    if re.search(r"재작년", query):
+        return current_year - 2
+    elif re.search(r"(작년|지난해)", query):
         return current_year - 1
     elif re.search(r"(올해|금년|이번해|이번\s*시즌|올\s*시즌)", query):
         return current_year
-    elif re.search(r"재작년", query):
-        return current_year - 2
     elif re.search(r"내년", query):
         return current_year + 1
 
@@ -510,6 +527,13 @@ def extract_position_code(query: str) -> Optional[str]:
             return POSITION_NAME_TO_CODE[name]
 
     for abbr in POS_ABBR_TO_NAME.keys():
+        if len(abbr) == 1 and "가" <= abbr <= "힣":
+            explicit_abbreviation = re.search(
+                rf"(?:포지션|수비 위치|선수 포지션)\s*[:은는이가]?\s*{re.escape(abbr)}(?![가-힣])",
+                query,
+            )
+            if not explicit_abbreviation:
+                continue
         if abbr in query:
             name = POS_ABBR_TO_NAME[abbr]
             return POSITION_NAME_TO_CODE.get(name)
@@ -624,8 +648,10 @@ def extract_stat_leader(query: str) -> Optional[Dict[str, str]]:
 
 def extract_movement_type(query: str) -> Optional[str]:
     """질문에서 선수 이동/이적 유형을 추출합니다."""
+    movement_query = re.sub(r"1차\s*지명\s*타자", "1차지명", query)
+    movement_query = re.sub(r"지명\s*타자", "", movement_query)
     for movement_variant, standard_movement in MOVEMENT_MAPPING.items():
-        if movement_variant in query:
+        if movement_variant in movement_query:
             return standard_movement
 
     # 이적 관련 키워드 추가 탐지
@@ -751,8 +777,8 @@ _KOREAN_PARTICLES = [
     "과",
 ]
 _PLAYER_NAME_PATTERNS = [
-    r"([가-힣]{2,4})(?:의|가|은|는|을|를|이|에|에서|로|으로|와|과)",
-    r"([가-힣]{2,4})(?=\s|$|[^가-힣])",
+    r"(?<![\w])([가-힣]{2,4}?)(?:에서|으로|의|가|은|는|을|를|이|에|로|와|과)",
+    r"(?<![\w])([가-힣]{2,4})(?=\s|$|[^가-힣])",
 ]
 _PLAYER_NAME_COMMON_TERMS = {
     "선수",
@@ -761,23 +787,141 @@ _PLAYER_NAME_COMMON_TERMS = {
     "순위",
     "랭킹",
     "기록",
+    "기록돼",
+    "기록법",
     "성적",
+    "끝내기",
+    "출전",
+    "집계",
+    "무실점",
+    "자동",
+    "보크",
+    "여부",
+    "낫아웃",
+    "인필드",
+    "희생번트",
+    "제외돼",
+    "콜드게임",
+    "퀄리티",
+    "스타트",
+    "계산법",
+    "주루방해",
+    "타격방해",
+    "홀드",
+    "성립",
+    "처리해",
+    "지명",
     "경기",
     "시즌",
+    "시즌별",
     "이닝",
+    "이닝별",
     "타율",
+    "자책점",
+    "비자책점",
+    "처리",
+    "처리돼",
+    "산식",
+    "블로킹",
+    "관련",
+    "승리투수",
+    "요건",
+    "폭투",
+    "포일",
+    "취소되",
+    "진루",
+    "대타",
+    "대주자",
+    "퓨처스",
+    "인정",
+    "출루",
+    "기준",
+    "실책",
+    "출루율",
     "방어율",
+    "파울",
+    "점수",
+    "타순",
+    "타순별",
+    "구장",
+    "구장별",
+    "경기장",
+    "비디오",
+    "판독",
+    "시프트",
     "최고",
     "최저",
     "가장",
     "제일",
     "상위",
     "하위",
+    "전체",
     "리그",
     "야구",
+    "야구장",
+    "야구장별",
     "올해",
     "작년",
     "금년",
+    "내년",
+    "내후년",
+    "지난",
+    "이번",
+    "다음",
+    "이번주",
+    "다음주",
+    "지난주",
+    "이번달",
+    "다음달",
+    "지난달",
+    "이번주말",
+    "다음주말",
+    "금주",
+    "모레",
+    "주말",
+    "주중",
+    "평일",
+    "월요일",
+    "화요일",
+    "수요일",
+    "목요일",
+    "금요일",
+    "토요일",
+    "일요일",
+    "연휴",
+    "남은",
+    "프로야구",
+    "요즘",
+    "직전",
+    "전반기",
+    "후반기",
+    "상반기",
+    "하반기",
+    "정규",
+    "포스트",
+    "가을야구",
+    "개막전",
+    "올스타전",
+    "오늘자",
+    "내일자",
+    "팀별",
+    "한국",
+    "상대팀",
+    "많이",
+    "이긴",
+    "우천",
+    "선발",
+    "많은",
+    "예정된",
+    "예측",
+    "지표",
+    "리그별",
+    "횟수",
+    "전적",
+    "로테",
+    "로테이션",
+    "마무리",
+    "후반부",
     "월드",
     "베이스",
     "볼넷",
@@ -793,6 +937,9 @@ _PLAYER_NAME_COMMON_TERMS = {
     "대표내년",
     "재작년",
     "지난해",
+    "역대",
+    "연도별",
+    "월별",
     "어제",
     "오늘",
     "내일",
@@ -866,6 +1013,9 @@ _PLAYER_NAME_COMMON_TERMS = {
     "연기",
     "어디",
     "누구",
+    "누가",
+    "뭐야",
+    "어디야",
     "언제",
     "어떻게",
     "왜",
@@ -874,6 +1024,34 @@ _PLAYER_NAME_COMMON_TERMS = {
     "몇",
     "어떤",
     "무슨",
+    "정해",
+    "잘했어",
+    "해야",
+    "낮은",
+    "팀",
+    "팀은",
+    "팀이",
+    "팀들",
+    "강해",
+    "이겼어",
+    "이길",
+    "이름",
+    "용어",
+    "나와",
+    "뭐가",
+    "개야",
+    "경기야",
+    "홈런왕",
+    "좋은",
+    "중요해",
+    "계산",
+    "설명",
+    "이길까",
+    "가능성",
+    "던지려면",
+    "찾는",
+    "많은지",
+    "투수들",
     "포수",
     "내야수",
     "외야수",
@@ -884,6 +1062,7 @@ _PLAYER_NAME_COMMON_TERMS = {
     "올스타",
     "신인왕",
     "골든글러브",
+    "외국인",
     "베스트",
     "엠브이피",
     "타이틀",
@@ -920,6 +1099,7 @@ _PLAYER_NAME_COMMON_TERMS = {
     "그려줘",
     "표",
     "상대",
+    "원정",
     "특정",
     "승부",
     "위가",
@@ -928,14 +1108,123 @@ _PLAYER_NAME_COMMON_TERMS = {
     "같은",
     "같이",
     "보면",
+    "비교",
     "유형",
     "포지션",
     "비교하면",
     "데이터",
     "기준",
     "기준으",
+    "통계",
+    "중에",
+    "있을",
+    "주자",
+    "좋아",
+    "상황별",
+    "수비",
+    "흐름",
+    "실책",
+    "타격",
+    "타격별",
+    "생산성",
+    "공격",
+    "주루",
+    "실수",
+    "불펜",
+    "던진",
+    "홈경기",
+    "계산해",
+    "득점권",
+    "지금",
+    "일정",
+    "교체",
+    "초반",
+    "역할",
+    "차이",
+    "더블플레",
+    "어느",
+    "쪽이",
+    "중요한",
+    "지명타자",
+    "스트라",
+    "존을",
+    "승차",
+    "진행돼",
+    "초보",
+    "보기",
+    "쉽게",
+    "미치",
+    "영향",
+    "병살",
+    "병살타",
+    "고의사구",
+    "경우",
+    "경우별",
+    "크기",
+    "따라",
+    "폭에",
+    "리드",
+    "수의",
+    "관계",
+    "달라",
+    "달라져",
+    "정하고",
+    "비교해",
+    "희생플라",
+    "인정돼",
+    "남아",
+    "반영되",
+    "구분",
+    "다른",
+    "막으려면",
+    "순연",
+    "위치별",
+    "자세",
+    "바꾸",
+    "연장전",
+    "승부치기",
+    "신인",
+    "엔트리",
+    "타이",
+    "브레",
+    "브레이커",
+    "타이밍",
+    "하나",
+    "수가",
+    "외야",
+    "위치",
+    "사구",
+    "후보",
+    "나왔",
+    "번트",
+    "성공률",
+    "연속",
+    "진출",
+    "선발투수",
+    "휴식일",
+    "기록지",
+    "순서",
+    "의미",
+    "클러치",
+    "견제",
+    "내야",
+    "플라",
+    "플라이",
+    "선언",
+    "행동",
+    "등급",
+    "판정",
+    "운영",
+    "드래프트",
+    "절차",
+    "국가대표",
+    "잔여",
+    "어린",
+    "심판",
+    "수신호",
+    "조절법",
 }
-_PLAYER_NAME_INVALID_SUFFIXES = ("해줘", "해주세요", "해봐", "일까", "인가")
+_PLAYER_NAME_INVALID_SUFFIXES = ("해줘", "해주세요", "해봐", "일까", "인가", "하면")
 
 
 def _strip_player_name_particle(candidate: str) -> str:
@@ -957,10 +1246,12 @@ def extract_player_names(query: str, limit: int = 4) -> List[str]:
         query_normalized = query_normalized.replace(particle, "")
 
     ordered_matches: List[Tuple[int, str]] = []
+    foreign_player_spans: List[Tuple[int, int]] = []
     for player in _FOREIGN_PLAYERS_SORTED:
-        query_index = query.find(player)
-        if query_index >= 0:
-            ordered_matches.append((query_index, player))
+        query_matches = list(re.finditer(re.escape(player), query))
+        if query_matches:
+            ordered_matches.append((query_matches[0].start(), player))
+            foreign_player_spans.extend(match.span() for match in query_matches)
             continue
         normalized_index = query_normalized.find(player)
         if normalized_index >= 0:
@@ -968,6 +1259,12 @@ def extract_player_names(query: str, limit: int = 4) -> List[str]:
 
     for pattern in _PLAYER_NAME_PATTERNS:
         for match in re.finditer(pattern, query):
+            candidate_start, candidate_end = match.span(1)
+            if any(
+                candidate_start < foreign_end and candidate_end > foreign_start
+                for foreign_start, foreign_end in foreign_player_spans
+            ):
+                continue
             ordered_matches.append((match.start(1), match.group(1)))
 
     ordered_matches.sort(key=lambda item: item[0])
@@ -1120,7 +1417,8 @@ def extract_player_name_with_fuzzy_matching(
     if similar_players:
         best_match, similarity = similar_players[0]
         logger.info(
-            f"[PlayerNameMatcher] '{extracted_name}' -> '{best_match}' (similarity: {similarity:.3f})"
+            "[PlayerNameMatcher] similar player match found similarity=%.3f",
+            similarity,
         )
         return best_match
 
@@ -1200,12 +1498,17 @@ def extract_ranking_count(query: str) -> Optional[int]:
 
 def extract_entities_from_query(query: str) -> EntityFilter:
     """질문에서 모든 엔티티를 추출하여 EntityFilter 객체로 반환합니다."""
-    logger.info(f"[EntityExtractor] Extracting entities from: {query}")
+    logger.info("[EntityExtractor] Extracting entities query_chars=%d", len(query))
 
     entity_filter = EntityFilter()
 
     # 각 엔티티 추출
+    explicit_years = _extract_explicit_year_tokens(query)
     entity_filter.season_year = extract_year(query)
+    entity_filter.invalid_season_year = next(
+        (year for year in explicit_years if not is_supported_season_year(year)),
+        None,
+    )
     entity_filter.team_id = extract_team(query)
     entity_filter.player_name = extract_player_name(query)
     entity_filter.stat_type = extract_stat_type(query)
@@ -1221,18 +1524,19 @@ def extract_entities_from_query(query: str) -> EntityFilter:
 
     # 로깅
     logger.info(
-        f"[EntityExtractor] Extracted entities: "
-        f"year={entity_filter.season_year}, "
-        f"team={entity_filter.team_id}, "
-        f"player={entity_filter.player_name}, "
-        f"stat={entity_filter.stat_type}, "
-        f"position={entity_filter.position_type}, "
-        f"league={entity_filter.league_type}, "
-        f"award={entity_filter.award_type}, "
-        f"stat_leader={entity_filter.stat_leader}, "
-        f"movement={entity_filter.movement_type}, "
-        f"game_date={entity_filter.game_date}, "
-        f"position_code={entity_filter.position_code}"
+        "[EntityExtractor] Extracted entity fields year=%s team=%s player=%s stat=%s "
+        "position=%s league=%s award=%s stat_leader=%s movement=%s game_date=%s position_code=%s",
+        entity_filter.season_year is not None,
+        entity_filter.team_id is not None,
+        entity_filter.player_name is not None,
+        entity_filter.stat_type is not None,
+        entity_filter.position_type is not None,
+        entity_filter.league_type is not None,
+        entity_filter.award_type is not None,
+        entity_filter.stat_leader is not None,
+        entity_filter.movement_type is not None,
+        entity_filter.game_date is not None,
+        entity_filter.position_code is not None,
     )
 
     return entity_filter
@@ -1293,7 +1597,8 @@ def enhance_search_strategy(query: str) -> Dict[str, Any]:
     # 규정 관련 질문이면 특정 테이블 및 메타데이터 필터링 해제 (문서 검색 허용)
     if is_regulation_query(query):
         logger.info(
-            f"[EntityExtractor] Regulation query detected, unsetting restrictive filters: {query}"
+            "[EntityExtractor] Regulation query detected; unsetting restrictive filters query_chars=%d",
+            len(query),
         )
         db_filters.pop("source_table", None)
         db_filters.pop("meta.movement_type", None)
@@ -1315,6 +1620,11 @@ def enhance_search_strategy(query: str) -> Dict[str, Any]:
     if entity_filter.player_name:
         strategy["search_limit"] = 10
 
-    logger.info(f"[EntityExtractor] Search strategy: {strategy}")
+    logger.info(
+        "[EntityExtractor] Search strategy prepared ranking=%s search_limit=%d filter_keys=%s",
+        strategy["is_ranking_query"],
+        strategy["search_limit"],
+        sorted(strategy["db_filters"]),
+    )
 
     return strategy

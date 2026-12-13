@@ -29,7 +29,10 @@ class WPACalculator:
                 with open(self.matrix_path, "r", encoding="utf-8") as f:
                     return json.load(f)
         except Exception as e:
-            logger.warning("Failed to load WE Matrix: %s", e)
+            logger.warning(
+                "Failed to load WE Matrix (error_type=%s)",
+                type(e).__name__,
+            )
         return None
 
     def _initialize_base_matrix(self):

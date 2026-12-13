@@ -3,7 +3,7 @@
 from typing import Any, Dict, Optional, List
 import time
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from ..deps import (
@@ -11,7 +11,11 @@ from ..deps import (
     require_ai_internal_token,
     require_rag_read_ready,
 )
-from ..core.entity_extractor import enhance_search_strategy
+from ..core.entity_extractor import (
+    build_invalid_season_year_message,
+    enhance_search_strategy,
+    is_supported_season_year,
+)
 from ..core.rag_runtime import RagDependencyUnavailable
 from ..core.ratelimit import rate_limit_debug_dependency
 
@@ -37,6 +41,25 @@ def _raise_search_dependency_error(
         raise RagDependencyUnavailable("RAG_EMBEDDING_NOT_READY")
     if retrieval_state.get("db_error") is not None:
         raise RagDependencyUnavailable("RAG_STORAGE_UNAVAILABLE")
+
+
+def _reject_invalid_explicit_season_year(
+    entity_filter: Any, requested_year: Optional[int] = None
+) -> None:
+    year = getattr(entity_filter, "invalid_season_year", None)
+    if year is None and requested_year is not None:
+        if not is_supported_season_year(requested_year):
+            year = requested_year
+    if year is None:
+        return
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "code": "INVALID_EXPLICIT_SEASON_YEAR",
+            "year": year,
+            "message": build_invalid_season_year_message(year),
+        },
+    )
 
 
 class SearchAnalysisResponse(BaseModel):
@@ -76,6 +99,7 @@ async def debug_search(
     # 1. 엔티티 추출 및 검색 전략 분석
     search_strategy = enhance_search_strategy(q)
     entity_filter = search_strategy["entity_filter"]
+    _reject_invalid_explicit_season_year(entity_filter, year)
     effective_limit = max(limit, int(search_strategy.get("search_limit") or limit))
 
     # 사용자 제공 필터 적용
@@ -113,7 +137,7 @@ async def debug_search(
 
     # 결과 품질 분석
     similarity_scores = [
-        doc.get("similarity", 0) for doc in docs if doc.get("similarity")
+        doc.get("similarity", 0) for doc in docs if doc.get("similarity") is not None
     ]
     avg_similarity = (
         sum(similarity_scores) / len(similarity_scores) if similarity_scores else 0
@@ -133,6 +157,7 @@ async def debug_search(
         execution_time_ms=round(execution_time, 2),
         entity_analysis={
             "extracted_year": entity_filter.season_year,
+            "invalid_season_year": getattr(entity_filter, "invalid_season_year", None),
             "extracted_team": entity_filter.team_id,
             "extracted_player": entity_filter.player_name,
             "extracted_stat": entity_filter.stat_type,
@@ -180,6 +205,7 @@ async def test_entity_extraction(
         "query": q,
         "extracted_entities": {
             "season_year": entity_filter.season_year,
+            "invalid_season_year": getattr(entity_filter, "invalid_season_year", None),
             "team_id": entity_filter.team_id,
             "player_name": entity_filter.player_name,
             "stat_type": entity_filter.stat_type,
@@ -209,6 +235,7 @@ async def compare_search_methods(
     """
     search_strategy = enhance_search_strategy(q)
     entity_filter = search_strategy["entity_filter"]
+    _reject_invalid_explicit_season_year(entity_filter)
     filters = search_strategy["db_filters"]
     effective_limit = max(limit, int(search_strategy.get("search_limit") or limit))
 
@@ -238,8 +265,10 @@ async def compare_search_methods(
     time_multi = (time.time() - start_multi) * 1000
 
     # 결과 비교 분석
-    single_similarities = [doc.get("similarity", 0) for doc in docs_single]
-    multi_similarities = [doc.get("similarity", 0) for doc in docs_multi[:limit]]
+    single_compared = docs_single[:limit]
+    multi_compared = docs_multi[:limit]
+    single_similarities = [doc.get("similarity", 0) for doc in single_compared]
+    multi_similarities = [doc.get("similarity", 0) for doc in multi_compared]
 
     return {
         "query": q,
@@ -247,6 +276,7 @@ async def compare_search_methods(
             "single_query": {
                 "execution_time_ms": round(time_single, 2),
                 "results_count": len(docs_single),
+                "compared_count": len(single_compared),
                 "avg_similarity": round(
                     (
                         sum(single_similarities) / len(single_similarities)
@@ -263,6 +293,7 @@ async def compare_search_methods(
             "multi_query": {
                 "execution_time_ms": round(time_multi, 2),
                 "results_count": len(docs_multi),
+                "compared_count": len(multi_compared),
                 "avg_similarity": round(
                     (
                         sum(multi_similarities) / len(multi_similarities)

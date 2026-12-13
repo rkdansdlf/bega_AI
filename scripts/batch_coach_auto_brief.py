@@ -30,15 +30,12 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import sys
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List
 
 import httpx
-
-os.environ.setdefault("BEGA_SKIP_APP_INIT", "1")
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -59,6 +56,7 @@ from scripts.batch_coach_matchup_cache import (
     _fetch_cache_rows,
     _normalize_cache_state_label,
     _normalize_recovered_pending_result,
+    _preload_workspace_env,
     call_analyze_with_retries,
     collect_cache_verification_results,
     force_rebuild_delete,
@@ -678,6 +676,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     try:
+        _preload_workspace_env(WORKSPACE_ROOT)
         args = parse_args()
         return asyncio.run(async_main(args))
     except Exception as exc:

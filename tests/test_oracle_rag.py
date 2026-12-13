@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import gc
+import logging
+import time
+import weakref
 from types import SimpleNamespace
 
 import pytest
 
+import app.core.oracle_rag as oracle_rag_module
 from app.core.oracle_rag import (
     OracleRagConnection,
+    OracleRagPool,
     _bind_filter_clauses,
     _fuse_oracle_results,
     _oracle_connect_args,
@@ -52,6 +59,137 @@ class _Connection:
 
     async def rollback(self) -> None:
         return None
+
+
+class _ConnectionHandle:
+    def __init__(self) -> None:
+        self.closed = asyncio.Event()
+
+    async def close(self) -> None:
+        self.closed.set()
+
+
+class _InitializedPool:
+    def __init__(self) -> None:
+        self.closed = asyncio.Event()
+        self.close_calls = 0
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.closed.set()
+
+
+class _FailOnceInitializedPool(_InitializedPool):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_close_attempt = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.first_close_attempt.set()
+        if self.close_calls == 1:
+            raise RuntimeError("synthetic transient close failure")
+        self.closed.set()
+
+
+class _DelayedAcquirePool:
+    def __init__(self) -> None:
+        self.connection = _ConnectionHandle()
+        self.acquire_started = asyncio.Event()
+        self.allow_acquire_to_finish = asyncio.Event()
+        self.release_completed = asyncio.Event()
+        self.closed = asyncio.Event()
+        self.forced = False
+        self.released: list[object] = []
+
+    async def acquire(self) -> object:
+        self.acquire_started.set()
+        try:
+            await self.allow_acquire_to_finish.wait()
+        except asyncio.CancelledError:
+            # Model a driver operation that returns after the caller's
+            # deadline/cancellation has already fired.
+            await self.allow_acquire_to_finish.wait()
+        return self.connection
+
+    def release(self, connection: object) -> None:
+        self.released.append(connection)
+        self.release_completed.set()
+
+    async def close(self, *, force: bool = False) -> None:
+        self.forced = force
+        self.closed.set()
+
+
+class _DelayedReleasePool(_DelayedAcquirePool):
+    def __init__(self) -> None:
+        super().__init__()
+        self.release_started = asyncio.Event()
+        self.allow_release_to_finish = asyncio.Event()
+
+    async def release(self, connection: object) -> None:
+        self.released.append(connection)
+        self.release_started.set()
+        await self.allow_release_to_finish.wait()
+        self.release_completed.set()
+
+
+class _DelayedClosePool(_DelayedAcquirePool):
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_started = asyncio.Event()
+        self.allow_close_to_finish = asyncio.Event()
+        self.close_calls = 0
+
+    async def close(self, *, force: bool = False) -> None:
+        self.forced = force
+        self.close_calls += 1
+        self.close_started.set()
+        await self.allow_close_to_finish.wait()
+        self.closed.set()
+
+
+class _CompletedAcquirePool:
+    def __init__(self) -> None:
+        self.connection = object()
+        self.release_completed = asyncio.Event()
+        self.released: list[object] = []
+        self.acquire_calls = 0
+
+    def acquire(self) -> asyncio.Future[object]:
+        self.acquire_calls += 1
+        completed = asyncio.get_running_loop().create_future()
+        completed.set_result(self.connection)
+        return completed
+
+    def release(self, connection: object) -> None:
+        self.released.append(connection)
+        self.release_completed.set()
+
+
+class _StallingAcquirePool(_CompletedAcquirePool):
+    async def acquire(self) -> object:
+        asyncio.get_running_loop().call_soon(time.sleep, 0.05)
+        return self.connection
+
+
+class _LifecycleLockAcquirePool(_CompletedAcquirePool):
+    def __init__(self, owner: OracleRagPool) -> None:
+        super().__init__()
+        self.owner = owner
+        self.lock_acquired = asyncio.Event()
+        self.release_lock = asyncio.Event()
+
+    async def acquire(self) -> object:
+        asyncio.get_running_loop().call_soon(
+            asyncio.create_task, self._hold_lifecycle_lock()
+        )
+        return self.connection
+
+    async def _hold_lifecycle_lock(self) -> None:
+        async with self.owner._pool_lifecycle_lock:
+            self.lock_acquired.set()
+            await self.release_lock.wait()
 
 
 def test_oracle_url_is_translated_without_logging_credentials() -> None:
@@ -195,13 +333,15 @@ def test_oracle_sparse_tokens_and_rrf_fusion_preserve_shared_identity() -> None:
 @pytest.mark.asyncio
 async def test_oracle_readiness_uses_native_dimension_function() -> None:
     cursor = _Cursor(
-        [(10, 10, 0, 10, 1)],
+        [(10, 10, 0, 10, 1, 10, 10)],
         [
             "TOTAL_ROWS",
             "VECTOR_ROWS",
             "MISSING_ROWS",
             "MATCHING_DIM_ROWS",
             "VALID_INDEX_ROWS",
+            "RETRIEVABLE_ROWS",
+            "ACTIVE_GENERATION_ROWS",
         ],
     )
     connection = OracleRagConnection(_Connection(cursor))
@@ -335,3 +475,659 @@ async def test_oracle_exact_document_search_parses_meta_json() -> None:
     }
     assert rows[0]["metadata"] == rows[0]["meta"]
     assert "DBMS_LOB.INSTR" in cursor.executed[0][0]
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_open_timeout_closes_late_async_initialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    created_pool = _InitializedPool()
+    factory_started = asyncio.Event()
+    factory_cancelled = asyncio.Event()
+    allow_factory_to_finish = asyncio.Event()
+
+    async def create_pool_async(**_kwargs):  # noqa: ANN003
+        factory_started.set()
+        try:
+            await allow_factory_to_finish.wait()
+        except asyncio.CancelledError:
+            factory_cancelled.set()
+            await allow_factory_to_finish.wait()
+        return created_pool
+
+    monkeypatch.setattr(
+        oracle_rag_module,
+        "oracledb",
+        SimpleNamespace(create_pool_async=create_pool_async),
+    )
+
+    timeout = 0.01
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    opening = asyncio.create_task(pool.open(timeout=timeout))
+    try:
+        await asyncio.wait_for(factory_started.wait(), timeout=1)
+        await asyncio.wait_for(factory_cancelled.wait(), timeout=1)
+        completed, _ = await asyncio.wait({opening}, timeout=0.05)
+        returned_promptly = opening in completed
+        return_latency = loop.time() - started_at
+    finally:
+        allow_factory_to_finish.set()
+        result = await asyncio.gather(opening, return_exceptions=True)
+
+    assert returned_promptly, "pool open waited for a cancellation-resistant factory"
+    assert return_latency < timeout + 0.05
+    assert isinstance(result[0], TimeoutError)
+    assert pool._pool is None
+    await asyncio.wait_for(created_pool.closed.wait(), timeout=1)
+    assert created_pool.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_open_cancellation_closes_late_async_initialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    created_pool = _InitializedPool()
+    factory_started = asyncio.Event()
+    factory_cancelled = asyncio.Event()
+    allow_factory_to_finish = asyncio.Event()
+
+    async def create_pool_async(**_kwargs):  # noqa: ANN003
+        factory_started.set()
+        try:
+            await allow_factory_to_finish.wait()
+        except asyncio.CancelledError:
+            factory_cancelled.set()
+            await allow_factory_to_finish.wait()
+        return created_pool
+
+    monkeypatch.setattr(
+        oracle_rag_module,
+        "oracledb",
+        SimpleNamespace(create_pool_async=create_pool_async),
+    )
+
+    opening = asyncio.create_task(pool.open(timeout=1))
+    try:
+        await asyncio.wait_for(factory_started.wait(), timeout=1)
+        opening.cancel()
+        await asyncio.wait_for(factory_cancelled.wait(), timeout=1)
+        completed, _ = await asyncio.wait({opening}, timeout=0.05)
+        cancelled_promptly = opening in completed
+    finally:
+        allow_factory_to_finish.set()
+        result = await asyncio.gather(opening, return_exceptions=True)
+
+    assert cancelled_promptly, "cancelled pool open waited for its factory"
+    assert isinstance(result[0], asyncio.CancelledError)
+    assert pool._pool is None
+    await asyncio.wait_for(created_pool.closed.wait(), timeout=1)
+    assert created_pool.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_open_rejects_sync_pool_created_after_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    created_pool = _InitializedPool()
+
+    def create_pool_async(**_kwargs):  # noqa: ANN003
+        time.sleep(0.03)
+        return created_pool
+
+    monkeypatch.setattr(
+        oracle_rag_module,
+        "oracledb",
+        SimpleNamespace(create_pool_async=create_pool_async),
+    )
+
+    with pytest.raises(TimeoutError):
+        await pool.open(timeout=0.005)
+
+    assert pool._pool is None
+    await asyncio.wait_for(created_pool.closed.wait(), timeout=1)
+    assert created_pool.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_open_rechecks_deadline_after_lifecycle_lock_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    created_pool = _InitializedPool()
+    factory_returned = asyncio.Event()
+
+    def create_pool_async(**_kwargs):  # noqa: ANN003
+        factory_returned.set()
+        return created_pool
+
+    monkeypatch.setattr(
+        oracle_rag_module,
+        "oracledb",
+        SimpleNamespace(create_pool_async=create_pool_async),
+    )
+    await pool._pool_lifecycle_lock.acquire()
+    opening = asyncio.create_task(pool.open(timeout=0.01))
+    try:
+        await asyncio.wait_for(factory_returned.wait(), timeout=1)
+        await asyncio.sleep(0.02)
+    finally:
+        pool._pool_lifecycle_lock.release()
+
+    with pytest.raises(TimeoutError):
+        await opening
+    assert pool._pool is None
+    await asyncio.wait_for(created_pool.closed.wait(), timeout=1)
+    assert created_pool.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_close_drains_and_retries_late_initialization_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    created_pool = _FailOnceInitializedPool()
+    factory_started = asyncio.Event()
+    factory_cancelled = asyncio.Event()
+    allow_factory_to_finish = asyncio.Event()
+
+    async def create_pool_async(**_kwargs):  # noqa: ANN003
+        factory_started.set()
+        try:
+            await allow_factory_to_finish.wait()
+        except asyncio.CancelledError:
+            factory_cancelled.set()
+            await allow_factory_to_finish.wait()
+        return created_pool
+
+    monkeypatch.setattr(
+        oracle_rag_module,
+        "oracledb",
+        SimpleNamespace(create_pool_async=create_pool_async),
+    )
+
+    opening = asyncio.create_task(pool.open(timeout=0.01))
+    await asyncio.wait_for(factory_started.wait(), timeout=1)
+    await asyncio.wait_for(factory_cancelled.wait(), timeout=1)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(opening, timeout=0.1)
+
+    closing = asyncio.create_task(pool.close(timeout=1))
+    try:
+        await asyncio.sleep(0)
+        assert not closing.done()
+        allow_factory_to_finish.set()
+        await asyncio.wait_for(closing, timeout=1)
+    finally:
+        allow_factory_to_finish.set()
+        if not closing.done():
+            await asyncio.gather(closing, return_exceptions=True)
+
+    assert pool._pool is None
+    assert created_pool.closed.is_set()
+    assert created_pool.close_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_checkout_deadline_releases_a_late_connection() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    delayed_pool = _DelayedAcquirePool()
+    pool._pool = delayed_pool
+    entered = asyncio.Event()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=0.01):
+            entered.set()
+
+    checkout = asyncio.create_task(_borrow())
+    await asyncio.wait_for(delayed_pool.acquire_started.wait(), timeout=1)
+    try:
+        completed, _ = await asyncio.wait({checkout}, timeout=1)
+        assert checkout in completed, "checkout exceeded its configured deadline"
+        with pytest.raises(TimeoutError):
+            await checkout
+        assert not entered.is_set()
+        assert delayed_pool.released == []
+    finally:
+        delayed_pool.allow_acquire_to_finish.set()
+        if not checkout.done():
+            await asyncio.gather(checkout, return_exceptions=True)
+
+    await asyncio.wait_for(delayed_pool.release_completed.wait(), timeout=1)
+    assert delayed_pool.released == [delayed_pool.connection]
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_checkout_cancellation_releases_a_late_connection() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    delayed_pool = _DelayedAcquirePool()
+    pool._pool = delayed_pool
+    entered = asyncio.Event()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=1):
+            entered.set()
+
+    checkout = asyncio.create_task(_borrow())
+    await asyncio.wait_for(delayed_pool.acquire_started.wait(), timeout=1)
+    checkout.cancel()
+    try:
+        completed, _ = await asyncio.wait({checkout}, timeout=1)
+        assert checkout in completed, "cancelled checkout did not stop promptly"
+        with pytest.raises(asyncio.CancelledError):
+            await checkout
+        assert not entered.is_set()
+        assert delayed_pool.released == []
+    finally:
+        delayed_pool.allow_acquire_to_finish.set()
+        if not checkout.done():
+            await asyncio.gather(checkout, return_exceptions=True)
+
+    await asyncio.wait_for(delayed_pool.release_completed.wait(), timeout=1)
+    assert delayed_pool.released == [delayed_pool.connection]
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_checkout_deadline_does_not_start_after_expiry() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    completed_pool = _CompletedAcquirePool()
+    pool._pool = completed_pool
+    entered = asyncio.Event()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=0):
+            entered.set()
+
+    with pytest.raises(TimeoutError):
+        await _borrow()
+
+    assert not entered.is_set()
+    assert completed_pool.acquire_calls == 0
+    assert completed_pool.released == []
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_checkout_deadline_rejects_result_after_loop_stall() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    stalling_pool = _StallingAcquirePool()
+    pool._pool = stalling_pool
+    entered = asyncio.Event()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=0.01):
+            entered.set()
+
+    with pytest.raises(TimeoutError):
+        await _borrow()
+
+    assert not entered.is_set()
+    await asyncio.wait_for(stalling_pool.release_completed.wait(), timeout=1)
+    assert stalling_pool.released == [stalling_pool.connection]
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_checkout_deadline_includes_open_lock_wait() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    await pool._open_lock.acquire()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=0.01):
+            pytest.fail("checkout must not pass a timed-out open lock")
+
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(_borrow(), timeout=1)
+        assert pool._pool is None
+    finally:
+        pool._open_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_checkout_deadline_includes_lifecycle_lock_wait() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    blocking_pool = _LifecycleLockAcquirePool(pool)
+    pool._pool = blocking_pool
+    entered = asyncio.Event()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=0.02):
+            entered.set()
+
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(_borrow(), timeout=1)
+        assert not entered.is_set()
+        await asyncio.wait_for(blocking_pool.lock_acquired.wait(), timeout=1)
+    finally:
+        blocking_pool.release_lock.set()
+
+    await asyncio.wait_for(blocking_pool.release_completed.wait(), timeout=1)
+    assert blocking_pool.released == [blocking_pool.connection]
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_checkout_cancellation_during_lifecycle_lock_wait_releases() -> (
+    None
+):
+    pool = OracleRagPool("oracle://user:password@service")
+    blocking_pool = _LifecycleLockAcquirePool(pool)
+    pool._pool = blocking_pool
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=1):
+            pytest.fail("cancelled checkout must not enter its context")
+
+    checkout = asyncio.create_task(_borrow())
+    await asyncio.wait_for(blocking_pool.lock_acquired.wait(), timeout=1)
+    checkout.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(checkout, timeout=1)
+    finally:
+        blocking_pool.release_lock.set()
+
+    await asyncio.wait_for(blocking_pool.release_completed.wait(), timeout=1)
+    assert blocking_pool.released == [blocking_pool.connection]
+    assert pool._acquire_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_close_defers_until_late_acquire_is_released() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    delayed_pool = _DelayedReleasePool()
+    pool._pool = delayed_pool
+
+    async def _borrow(target_pool: OracleRagPool) -> None:
+        async with target_pool.connection(timeout=0.01):
+            pytest.fail("timed-out checkout must not enter its context")
+
+    checkout = asyncio.create_task(_borrow(pool))
+    await asyncio.wait_for(delayed_pool.acquire_started.wait(), timeout=1)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(checkout, timeout=1)
+
+    close_task = asyncio.create_task(pool.close(timeout=1))
+    try:
+        await asyncio.sleep(0)
+        assert not delayed_pool.closed.is_set()
+        delayed_pool.allow_acquire_to_finish.set()
+        await asyncio.wait_for(delayed_pool.release_started.wait(), timeout=1)
+        assert not delayed_pool.closed.is_set()
+        delayed_pool.allow_release_to_finish.set()
+        await asyncio.wait_for(close_task, timeout=1)
+    finally:
+        delayed_pool.allow_acquire_to_finish.set()
+        delayed_pool.allow_release_to_finish.set()
+        if not close_task.done():
+            await asyncio.gather(close_task, return_exceptions=True)
+
+    await asyncio.wait_for(delayed_pool.release_completed.wait(), timeout=1)
+    await asyncio.wait_for(delayed_pool.closed.wait(), timeout=1)
+    assert delayed_pool.released == [delayed_pool.connection]
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_close_forces_shutdown_after_cleanup_deadline() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    pool_ref = weakref.ref(pool)
+    delayed_pool = _DelayedAcquirePool()
+    pool._pool = delayed_pool
+
+    async def _borrow(target_pool: OracleRagPool) -> None:
+        async with target_pool.connection(timeout=0.01):
+            pytest.fail("timed-out checkout must not enter its context")
+
+    checkout = asyncio.create_task(_borrow(pool))
+    await asyncio.wait_for(delayed_pool.acquire_started.wait(), timeout=1)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(checkout, timeout=1)
+
+    try:
+        await asyncio.wait_for(pool.close(timeout=0.01), timeout=1)
+        assert delayed_pool.closed.is_set()
+        assert delayed_pool.forced
+        assert pool._acquire_tasks == {}
+        assert pool._late_acquire_tasks == {}
+    finally:
+        delayed_pool.allow_acquire_to_finish.set()
+
+    await asyncio.wait_for(delayed_pool.connection.closed.wait(), timeout=1)
+    assert delayed_pool.released == []
+    del checkout
+    del pool
+    gc.collect()
+    assert pool_ref() is None
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_close_waits_for_active_checkout_release() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    delayed_pool = _DelayedReleasePool()
+    delayed_pool.allow_acquire_to_finish.set()
+    pool._pool = delayed_pool
+    entered = asyncio.Event()
+    allow_checkout_to_finish = asyncio.Event()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=1):
+            entered.set()
+            await allow_checkout_to_finish.wait()
+
+    checkout = asyncio.create_task(_borrow())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    close_task = asyncio.create_task(pool.close(timeout=1))
+    try:
+        await asyncio.sleep(0)
+        assert not delayed_pool.closed.is_set()
+        assert not close_task.done()
+        allow_checkout_to_finish.set()
+        await asyncio.wait_for(delayed_pool.release_started.wait(), timeout=1)
+        assert not delayed_pool.closed.is_set()
+        delayed_pool.allow_release_to_finish.set()
+        await asyncio.wait_for(asyncio.gather(checkout, close_task), timeout=1)
+    finally:
+        allow_checkout_to_finish.set()
+        delayed_pool.allow_release_to_finish.set()
+        if not checkout.done() or not close_task.done():
+            await asyncio.gather(checkout, close_task, return_exceptions=True)
+
+    await asyncio.wait_for(delayed_pool.closed.wait(), timeout=1)
+    assert delayed_pool.released == [delayed_pool.connection]
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_close_cancellation_keeps_pool_retryable() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    delayed_pool = _DelayedReleasePool()
+    delayed_pool.allow_acquire_to_finish.set()
+    pool._pool = delayed_pool
+    entered = asyncio.Event()
+    allow_checkout_to_finish = asyncio.Event()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=1):
+            entered.set()
+            await allow_checkout_to_finish.wait()
+
+    checkout = asyncio.create_task(_borrow())
+    close_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        close_task = asyncio.create_task(pool.close(timeout=1))
+        deadline = asyncio.get_running_loop().time() + 1
+        while pool._pool is not None and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0)
+
+        assert pool._pool is None
+        assert not close_task.done()
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(close_task, timeout=1)
+        assert pool._pool is delayed_pool
+    finally:
+        allow_checkout_to_finish.set()
+        delayed_pool.allow_release_to_finish.set()
+        if close_task is not None and not close_task.done():
+            close_task.cancel()
+            await asyncio.gather(close_task, return_exceptions=True)
+        if not checkout.done():
+            await asyncio.gather(checkout, return_exceptions=True)
+
+    await pool.close(timeout=1)
+    await asyncio.wait_for(delayed_pool.closed.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_close_cancellation_during_pool_close_is_retryable() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    delayed_pool = _DelayedClosePool()
+    pool._pool = delayed_pool
+
+    close_task = asyncio.create_task(pool.close(timeout=1))
+    try:
+        await asyncio.wait_for(delayed_pool.close_started.wait(), timeout=1)
+        assert pool._pool is None
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(close_task, timeout=1)
+        assert pool._pool is delayed_pool
+    finally:
+        delayed_pool.allow_close_to_finish.set()
+        if not close_task.done():
+            close_task.cancel()
+            await asyncio.gather(close_task, return_exceptions=True)
+
+    await pool.close(timeout=1)
+    assert delayed_pool.close_calls == 2
+    await asyncio.wait_for(delayed_pool.closed.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_force_close_cancellation_keeps_pool_retryable() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    delayed_pool = _DelayedClosePool()
+    delayed_pool.allow_acquire_to_finish.set()
+    pool._pool = delayed_pool
+    entered = asyncio.Event()
+    allow_checkout_to_finish = asyncio.Event()
+
+    async def _borrow() -> None:
+        async with pool.connection(timeout=1):
+            entered.set()
+            await allow_checkout_to_finish.wait()
+
+    checkout = asyncio.create_task(_borrow())
+    close_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        close_task = asyncio.create_task(pool.close(timeout=0.01))
+        await asyncio.wait_for(delayed_pool.close_started.wait(), timeout=1)
+        assert delayed_pool.forced
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(close_task, timeout=1)
+        assert pool._pool is delayed_pool
+    finally:
+        allow_checkout_to_finish.set()
+        delayed_pool.allow_close_to_finish.set()
+        if close_task is not None and not close_task.done():
+            close_task.cancel()
+            await asyncio.gather(close_task, return_exceptions=True)
+        if not checkout.done():
+            await asyncio.gather(checkout, return_exceptions=True)
+
+    await pool.close(timeout=1)
+    assert delayed_pool.close_calls == 2
+    await asyncio.wait_for(delayed_pool.closed.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_oracle_pool_checkout_deadline_is_not_blocked_by_async_release() -> None:
+    pool = OracleRagPool("oracle://user:password@service")
+    delayed_pool = _DelayedReleasePool()
+    delayed_pool.allow_acquire_to_finish.set()
+    pool._pool = delayed_pool
+
+    async def _borrow_once() -> None:
+        async with pool.connection(timeout=1):
+            pass
+
+    first_checkout = asyncio.create_task(_borrow_once())
+    await asyncio.wait_for(delayed_pool.release_started.wait(), timeout=1)
+    second_entered = asyncio.Event()
+
+    async def _borrow_again() -> None:
+        async with pool.connection(timeout=0.25):
+            second_entered.set()
+
+    second_checkout = asyncio.create_task(_borrow_again())
+    try:
+        await asyncio.wait_for(second_entered.wait(), timeout=1)
+        assert not first_checkout.done()
+    finally:
+        delayed_pool.allow_release_to_finish.set()
+
+    await asyncio.wait_for(asyncio.gather(first_checkout, second_checkout), timeout=1)
+    assert len(delayed_pool.released) == 2
+
+
+@pytest.mark.asyncio
+async def test_oracle_dense_failure_does_not_log_exception_text(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    sentinel = "synthetic private Oracle connection detail"
+
+    async def fail_acquire(_connection):
+        raise RuntimeError(sentinel)
+
+    monkeypatch.setattr(oracle_rag_module, "acquire_cursor", fail_acquire)
+
+    with caplog.at_level(logging.ERROR, logger="app.core.oracle_rag"):
+        with pytest.raises(oracle_rag_module.DBRetrievalError):
+            await oracle_rag_module._oracle_dense_similarity_search(
+                None,
+                [0.1, 0.2, 0.3],
+                result_limit=1,
+            )
+
+    assert "RuntimeError" in caplog.text
+    assert sentinel not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_oracle_sparse_failure_keeps_dense_results_without_logging_error(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    sentinel = "synthetic private sparse query detail"
+    dense_rows = [{"id": 1, "content": "synthetic dense result"}]
+
+    async def dense_results(*_args, **_kwargs):
+        return dense_rows
+
+    async def fail_sparse(*_args, **_kwargs):
+        raise RuntimeError(sentinel)
+
+    monkeypatch.setattr(
+        oracle_rag_module, "_oracle_dense_similarity_search", dense_results
+    )
+    monkeypatch.setattr(oracle_rag_module, "_oracle_sparse_search", fail_sparse)
+
+    with caplog.at_level(logging.WARNING, logger="app.core.oracle_rag"):
+        rows = await oracle_rag_module._oracle_similarity_search_rows(
+            None,
+            [0.1, 0.2, 0.3],
+            limit=1,
+            filters=None,
+            keyword="synthetic query",
+            document_type=None,
+            game_date=None,
+            intent="",
+            active_index_version=None,
+        )
+
+    assert rows == dense_rows
+    assert "RuntimeError" in caplog.text
+    assert sentinel not in caplog.text

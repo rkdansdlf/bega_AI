@@ -1,5 +1,14 @@
 import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
 
 import pytest
 
@@ -31,6 +40,109 @@ from scripts.batch_coach_matchup_cache import (
     parse_target_order,
     summarize_matchup_results,
 )
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "scripts.batch_coach_matchup_cache",
+        "scripts.batch_coach_auto_brief",
+        "scripts.smoke_coach_auto_brief_ops",
+        "scripts.coach_grounding_audit",
+    ],
+)
+@pytest.mark.parametrize("skip_app_init", [None, "caller-value"])
+def test_import_does_not_mutate_process_environment(
+    module_name: str,
+    skip_app_init: str | None,
+) -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    script_modules = (
+        "batch_coach_matchup_cache",
+        "batch_coach_auto_brief",
+        "smoke_coach_auto_brief_ops",
+        "coach_grounding_audit",
+    )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        isolated_root = Path(temp_dir)
+        isolated_scripts = isolated_root / "scripts"
+        isolated_scripts.mkdir()
+        for script_module in script_modules:
+            shutil.copy2(
+                project_root / "scripts" / f"{script_module}.py",
+                isolated_scripts / f"{script_module}.py",
+            )
+        (isolated_root / ".env.prod").write_text(
+            "IMPORT_ENV_LEAK_SENTINEL=present\n",
+            encoding="utf-8",
+        )
+
+        child_env = {
+            key: os.environ[key]
+            for key in ("PATH", "HOME", "TMPDIR", "LANG", "LC_CTYPE")
+            if key in os.environ
+        }
+        child_env["PYTHONPATH"] = os.pathsep.join(
+            (str(isolated_root), str(project_root))
+        )
+        child_env["PYTHONNOUSERSITE"] = "1"
+        if skip_app_init is not None:
+            child_env["BEGA_SKIP_APP_INIT"] = skip_app_init
+        child_code = (
+            "import importlib, json, os; before = dict(os.environ); "
+            f"importlib.import_module({module_name!r}); "
+            "tracked = ('IMPORT_ENV_LEAK_SENTINEL', 'BEGA_SKIP_APP_INIT'); "
+            "changed = sorted(key for key in tracked if os.environ.get(key) != before.get(key)); "
+            "print(json.dumps(changed))"
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=isolated_root,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == []
+
+
+def test_main_preloads_workspace_env_before_argument_parsing(monkeypatch) -> None:
+    events: list[tuple[str, object]] = []
+    args = object()
+
+    monkeypatch.setattr(
+        batch_module,
+        "_preload_workspace_env",
+        lambda root: events.append(("preload", root)),
+    )
+    monkeypatch.setattr(
+        batch_module,
+        "parse_args",
+        lambda: events.append(("parse", args)) or args,
+    )
+    monkeypatch.setattr(
+        batch_module,
+        "async_main",
+        lambda parsed_args: events.append(("async_main", parsed_args)) or object(),
+    )
+    monkeypatch.setattr(
+        batch_module.asyncio,
+        "run",
+        lambda coroutine: events.append(("run", coroutine)) or 0,
+    )
+
+    assert batch_module.main() == 0
+    assert [event[0] for event in events] == [
+        "preload",
+        "parse",
+        "async_main",
+        "run",
+    ]
+    assert events[0][1] == batch_module.WORKSPACE_ROOT
 
 
 def test_extract_error_message_reads_error_field() -> None:

@@ -9,7 +9,6 @@ from typing import Any, Optional
 
 import httpx
 from tenacity import (
-    before_sleep_log,
     retry,
     retry_if_exception,
     stop_after_attempt,
@@ -131,8 +130,11 @@ def _notify_usage_observer(
         return
     try:
         messages_snapshot = deepcopy(messages)
-    except BaseException:  # noqa: BLE001
-        logger.exception("[LLM] Usage observer message snapshot failed")
+    except BaseException as exc:  # noqa: BLE001
+        logger.error(
+            "[LLM] Usage observer message snapshot failed (error_type=%s)",
+            type(exc).__name__,
+        )
         messages_snapshot = []
 
     try:
@@ -143,12 +145,28 @@ def _notify_usage_observer(
             output_text=output_text,
             outcome=outcome,
         )
-    except BaseException:  # noqa: BLE001
-        logger.exception("[LLM] Usage observer failed")
+    except BaseException as exc:  # noqa: BLE001
+        logger.error(
+            "[LLM] Usage observer failed (error_type=%s)",
+            type(exc).__name__,
+        )
 
 
 def build_baseball_llm_generator(settings: Any):
     llm_logger = logging.getLogger("BaseballAgent")
+
+    def log_openrouter_retry(retry_state) -> None:
+        outcome = retry_state.outcome
+        exception = outcome.exception() if outcome is not None else None
+        next_action = retry_state.next_action
+        sleep_seconds = next_action.sleep if next_action is not None else 0.0
+        error_type = type(exception).__name__ if exception is not None else "unknown"
+        llm_logger.warning(
+            "[LLM Retry] attempt=%d sleep_sec=%.3f error_type=%s",
+            retry_state.attempt_number,
+            sleep_seconds,
+            error_type,
+        )
 
     def is_server_error(exception: Exception) -> bool:
         return (
@@ -160,7 +178,7 @@ def build_baseball_llm_generator(settings: Any):
         stop=stop_after_attempt(2),
         wait=wait_exponential(multiplier=1, min=1, max=5),
         retry=retry_if_exception(is_server_error),
-        before_sleep=before_sleep_log(llm_logger, logging.WARNING),
+        before_sleep=log_openrouter_retry,
     )
     async def fetch_completion_stream(payload, headers):
         client = get_shared_httpx_client(
@@ -175,11 +193,9 @@ def build_baseball_llm_generator(settings: Any):
             headers=headers,
         ) as response:
             if 400 <= response.status_code < 500:
-                error_body = await response.aread()
                 llm_logger.error(
-                    "[OpenRouter 4xx] Status: %s, Body: %s",
+                    "[OpenRouter 4xx] Status: %s",
                     response.status_code,
-                    error_body.decode("utf-8", errors="replace"),
                 )
             response.raise_for_status()
             async for line in response.aiter_lines():
@@ -334,7 +350,11 @@ def build_baseball_llm_generator(settings: Any):
                         outcome="failed",
                     )
                     attempt_observed = True
-                    llm_logger.error("[LLM] Model %s failed: %s", model, exc)
+                    llm_logger.error(
+                        "[LLM] Model %s failed (error_type=%s)",
+                        model,
+                        type(exc).__name__,
+                    )
                     last_exception = exc
                     break
                 finally:
@@ -348,10 +368,13 @@ def build_baseball_llm_generator(settings: Any):
                             outcome="failed",
                         )
 
+        last_error_type = (
+            type(last_exception).__name__ if last_exception is not None else "unknown"
+        )
         llm_logger.error(
-            "[LLM] All %d models failed. Last error: %s",
+            "[LLM] All %d models failed. Last error type: %s",
             len(models_to_try),
-            last_exception,
+            last_error_type,
         )
         raise last_exception or RuntimeError("All models failed")
 
@@ -417,7 +440,10 @@ def build_baseball_llm_generator(settings: Any):
                 outcome="failed",
             )
             attempt_observed = True
-            llm_logger.error("Gemini generation failed: %s", exc)
+            llm_logger.error(
+                "Gemini generation failed (error_type=%s)",
+                type(exc).__name__,
+            )
             raise
         else:
             _notify_usage_observer(
@@ -433,8 +459,11 @@ def build_baseball_llm_generator(settings: Any):
             if sdk_client is not None:
                 try:
                     sdk_client.close()
-                except Exception:  # noqa: BLE001
-                    llm_logger.exception("Gemini client close failed")
+                except Exception as exc:  # noqa: BLE001
+                    llm_logger.error(
+                        "Gemini client close failed (error_type=%s)",
+                        type(exc).__name__,
+                    )
             if not attempt_observed:
                 _notify_usage_observer(
                     usage_observer,

@@ -5,8 +5,11 @@ import asyncio
 from datetime import date
 from typing import Any, Mapping
 
+import pytest
+
 from app.tools.operator_data_query import (
     PARTIAL_NOTICE,
+    get_operator_data_query_domain,
     try_build_operator_fast_path_result,
 )
 
@@ -67,6 +70,31 @@ class BrokenConnection:
     def cursor(self, *args, **kwargs) -> BrokenCursor:
         del args, kwargs
         return BrokenCursor()
+
+
+def test_operator_fast_path_query_domain_routes_lineups_to_baseball() -> None:
+    assert get_operator_data_query_domain("LG 오늘 선발 라인업 알려줘.") == "baseball"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "오늘 KBO 경기 일정 알려줘.",
+        "2026년 LG 부상자 명단 알려줘.",
+        "2026년 올스타 일정 알려줘.",
+    ],
+)
+def test_operator_fast_path_query_domain_keeps_operator_tables_general(
+    query: str,
+) -> None:
+    assert get_operator_data_query_domain(query) == "operator"
+
+
+def test_operator_fast_path_query_domain_rejects_cross_domain_queries() -> None:
+    assert (
+        get_operator_data_query_domain("2026-06-05 LG 라인업과 부상자 명단 알려줘.")
+        is None
+    )
 
 
 def test_schedule_fast_path_returns_partial_operator_answer() -> None:

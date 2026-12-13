@@ -102,6 +102,11 @@ def test_contract_document_contains_named_requests_and_event_union() -> None:
     assert "CoachAnalyzeRequest" in schemas
     assert "AiStreamV2Event" in schemas
     assert "AiStreamHttpError" in schemas
+    filters_schema = schemas["ChatStreamRequest"]["properties"]["filters"]
+    assert [item.get("type") for item in filters_schema["anyOf"]] == [
+        "object",
+        "null",
+    ]
     http_error = schemas["AiStreamHttpError"]
     assert set(http_error["required"]) == {"code", "message", "retryable"}
     assert http_error["additionalProperties"] is False

@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 import sys
 import types
@@ -35,16 +36,21 @@ from app.config import get_settings
 
 def _make_pool(fetchone_result):
     conn = MagicMock()
-    execute_result = MagicMock()
-    execute_result.fetchone = AsyncMock(return_value=fetchone_result)
-    conn.execute = AsyncMock(return_value=execute_result)
+    cursor = MagicMock()
+    cursor.execute = AsyncMock()
+    cursor.fetchone = AsyncMock(return_value=fetchone_result)
 
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=conn)
-    context.__aexit__ = AsyncMock(return_value=False)
+    cursor_context = MagicMock()
+    cursor_context.__aenter__ = AsyncMock(return_value=cursor)
+    cursor_context.__aexit__ = AsyncMock(return_value=False)
+    conn.cursor.return_value = cursor_context
+
+    connection_context = MagicMock()
+    connection_context.__aenter__ = AsyncMock(return_value=conn)
+    connection_context.__aexit__ = AsyncMock(return_value=False)
 
     pool = MagicMock()
-    pool.connection.return_value = context
+    pool.connection.return_value = connection_context
     return pool, conn
 
 
@@ -63,7 +69,7 @@ def test_resolve_target_year_prefers_season_year():
 
 
 def test_resolve_target_year_from_season_id_lookup():
-    pool, conn = _make_pool((2022,))
+    pool, conn = _make_pool({"season_year": 2022})
     payload = AnalyzeRequest(
         home_team_id="SSG",
         league_context={"season": 20225},
@@ -74,7 +80,8 @@ def test_resolve_target_year_from_season_id_lookup():
     assert year == 2022
     assert source == "league_context.season->kbo_seasons"
     assert pool.connection.call_count == 1
-    conn.execute.assert_called_once()
+    conn.cursor.assert_called_once()
+    conn.cursor.return_value.__aenter__.return_value.execute.assert_called_once()
 
 
 def test_resolve_target_year_falls_back_to_game_date_context():
@@ -91,7 +98,7 @@ def test_resolve_target_year_falls_back_to_game_date_context():
 
 
 def test_resolve_target_year_falls_back_to_game_id_lookup():
-    pool, _ = _make_pool((date(2020, 4, 1),))
+    pool, _ = _make_pool({"season_year": 2020})
     payload = AnalyzeRequest(
         home_team_id="SSG",
         league_context={"season": "invalid"},
@@ -168,6 +175,56 @@ def test_analyze_team_masks_internal_exception_with_fixed_error_code(monkeypatch
 
     assert exc.value.status_code == 500
     assert exc.value.detail == COACH_INTERNAL_ERROR_CODE
+
+
+@pytest.mark.parametrize(
+    "failure,expected_status,expected_detail",
+    [
+        (TimeoutError("synthetic driver detail"), 503, None),
+        (RuntimeError("synthetic SQL detail"), 500, COACH_INTERNAL_ERROR_CODE),
+        (
+            HTTPException(status_code=503, detail="safe dependency response"),
+            503,
+            "safe dependency response",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "league_context",
+    [
+        {"season_year": 2025},
+        {"season": "synthetic-season"},
+        {},
+    ],
+)
+def test_analyze_team_preserves_baseball_database_failure_contract(
+    monkeypatch, failure, expected_status, expected_detail, league_context
+):
+    class FailingPool:
+        @asynccontextmanager
+        async def connection(self):
+            raise failure
+            yield None
+
+    payload = AnalyzeRequest(
+        home_team_id="SSG",
+        game_id="synthetic-game",
+        league_context=league_context,
+    )
+    agent = MagicMock()
+    agent._convert_team_id_to_name.return_value = "SSG"
+    monkeypatch.setattr("app.routers.coach.get_connection_pool", lambda: MagicMock())
+    monkeypatch.setattr(
+        "app.routers.coach.get_baseball_connection_pool", lambda: FailingPool()
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(analyze_team(payload, agent=agent, _=None))
+
+    assert exc.value.status_code == expected_status
+    if expected_detail is not None:
+        assert exc.value.detail == expected_detail
+    assert "synthetic" not in str(exc.value.detail)
 
 
 def test_analyze_team_configures_sse_ping(monkeypatch):

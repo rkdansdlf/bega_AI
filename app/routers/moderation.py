@@ -20,6 +20,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/moderation", tags=["moderation"])
 
 URL_PATTERN = re.compile(r"https?://\S+|www\.\S+")
+MODEL_CATEGORIES = {"SAFE", "INAPPROPRIATE", "SPAM", "SPOILER"}
+
+
+class InvalidModerationModelResponse(ValueError):
+    """The model returned a response that cannot be trusted as a decision."""
 
 
 class ModerationResult(TypedDict):
@@ -67,9 +72,19 @@ async def safety_check(
         final_result = _merge_rule_and_model(rule_result, model_result)
         _log_result(final_result)
         return final_result
-    except Exception:
-        logger.exception(
-            "모델 기반 moderation 실패. RULE 기반 FALLBACK으로 전환합니다."
+    except InvalidModerationModelResponse:
+        logger.warning(
+            "모델 moderation 응답을 검증할 수 없어 RULE 기반 FALLBACK으로 전환합니다."
+        )
+        fallback_result = _fallback_from_rule(rule_result)
+        _log_result(fallback_result)
+        return fallback_result
+    except Exception as exc:
+        logger.error(
+            "모델 기반 moderation 실패 (provider=%s, error_type=%s). "
+            "RULE 기반 FALLBACK으로 전환합니다.",
+            provider,
+            type(exc).__name__,
         )
         fallback_result = _fallback_from_rule(rule_result)
         _log_result(fallback_result)
@@ -152,15 +167,38 @@ def _build_moderation_prompt(content: str) -> str:
 
 
 def _model_result_from_text(response_text: str) -> ModerationResult:
-    parsed = _parse_json_payload(response_text)
+    try:
+        parsed = json.loads(response_text, object_pairs_hook=_reject_duplicate_keys)
+        if not isinstance(parsed, dict):
+            raise InvalidModerationModelResponse(
+                "Moderation model response is not a JSON object"
+            )
+    except InvalidModerationModelResponse:
+        raise
+    except (TypeError, ValueError) as exception:
+        raise InvalidModerationModelResponse(
+            "Moderation model response is not valid JSON"
+        ) from exception
 
-    action = _normalize_action(str(parsed.get("action", "ALLOW")))
-    risk_level = _normalize_risk_level(str(parsed.get("riskLevel", "LOW")), action)
-    category = str(parsed.get("category", "SAFE")).strip().upper()
-    reason = str(parsed.get("reason", "")).strip()
+    raw_action = _required_model_string(parsed, "action")
+    if raw_action.upper() not in {"ALLOW", "BLOCK"}:
+        raise InvalidModerationModelResponse("Unknown moderation model action")
+    action = _normalize_action(raw_action)
+    raw_risk_level = _required_model_string(parsed, "riskLevel")
+    if raw_risk_level.upper() not in {"LOW", "MEDIUM", "HIGH"}:
+        raise InvalidModerationModelResponse("Unknown moderation model risk level")
+    risk_level = _normalize_risk_level(raw_risk_level, action)
+    category = _required_model_string(parsed, "category").upper()
+    if category not in MODEL_CATEGORIES:
+        raise InvalidModerationModelResponse("Unknown moderation model category")
+    reason = _required_model_string(parsed, "reason", allow_empty=True)
+    if (
+        action == "ALLOW" and (category == "INAPPROPRIATE" or risk_level == "HIGH")
+    ) or (category == "SAFE" and action == "BLOCK"):
+        raise InvalidModerationModelResponse("Contradictory moderation model decision")
 
     return _build_result(
-        category=category or "SAFE",
+        category=category,
         reason=reason,
         action=action,
         decision_source="MODEL",
@@ -199,10 +237,31 @@ async def _evaluate_openrouter_model(
         },
     )
     response.raise_for_status()
-    payload = response.json()
-    response_text = payload["choices"][0]["message"]["content"]
+    try:
+        payload = response.json()
+    except (TypeError, ValueError) as exception:
+        raise InvalidModerationModelResponse(
+            "OpenRouter moderation response is not valid JSON"
+        ) from exception
+    if not isinstance(payload, dict):
+        raise InvalidModerationModelResponse(
+            "OpenRouter moderation response is not an object"
+        )
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise InvalidModerationModelResponse(
+            "OpenRouter moderation response has no decision"
+        )
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise InvalidModerationModelResponse(
+            "OpenRouter moderation response has no message"
+        )
+    response_text = message.get("content")
     if not isinstance(response_text, str) or not response_text.strip():
-        raise RuntimeError("OpenRouter moderation response content is empty")
+        raise InvalidModerationModelResponse(
+            "OpenRouter moderation response content is empty"
+        )
     return _model_result_from_text(response_text)
 
 
@@ -309,7 +368,7 @@ def _parse_json_payload(payload: str) -> Dict[str, Any]:
         raise ValueError("Empty moderation payload")
 
     try:
-        parsed = json.loads(payload)
+        parsed = json.loads(payload, object_pairs_hook=_reject_duplicate_keys)
         if not isinstance(parsed, dict):
             raise ValueError("Moderation payload is not an object")
         return parsed
@@ -318,7 +377,9 @@ def _parse_json_payload(payload: str) -> Dict[str, Any]:
         end = payload.rfind("}")
         if start == -1 or end == -1 or end <= start:
             raise
-        parsed = json.loads(payload[start : end + 1])
+        parsed = json.loads(
+            payload[start : end + 1], object_pairs_hook=_reject_duplicate_keys
+        )
         if not isinstance(parsed, dict):
             raise ValueError("Moderation payload is not an object")
         return parsed
@@ -335,6 +396,26 @@ def _normalize_risk_level(
     if normalized in {"LOW", "MEDIUM", "HIGH"}:
         return normalized  # type: ignore[return-value]
     return "HIGH" if action == "BLOCK" else "LOW"
+
+
+def _required_model_string(
+    parsed: Dict[str, Any], field: str, *, allow_empty: bool = False
+) -> str:
+    value = parsed.get(field)
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        raise InvalidModerationModelResponse(
+            f"Missing or invalid moderation model field: {field}"
+        )
+    return value.strip()
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise InvalidModerationModelResponse("Duplicate moderation model field")
+        result[key] = value
+    return result
 
 
 def _contains_any(content: str, keywords: list[str]) -> bool:

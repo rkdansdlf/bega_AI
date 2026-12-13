@@ -1,12 +1,16 @@
 import asyncio
+import heapq
 import ipaddress
-import time
+import math
 import os
-from collections import defaultdict, deque
-from typing import Deque, DefaultDict
+import time
+from collections import deque
+from typing import Callable, Deque
 from .security_metrics import record_security_event
 
 from fastapi import HTTPException, Request
+
+MAX_CLIENT_KEYS_PER_LIMITER = 10_000
 
 TRUST_X_FORWARDED_FOR_FOR_RATE_LIMIT = os.getenv(
     "AI_TRUST_X_FORWARDED_FOR", "false"
@@ -37,82 +41,109 @@ EMERGENCY_SWEEP_MIN_INTERVAL_SECONDS = 1.0
 
 class InMemoryRateLimiter:
     """
-    InMemoryRateLimiter는 API 서버의 과부하를 방지하기 위한 인메모리 속도 제한(Rate Limiter) 장치입니다.
-    지정된 시간(window_seconds) 내에 특정 키(예: 클라이언트 IP)에 대한 요청 수를 제한합니다.
-
-    메모리 보호:
-    - 윈도우 안에 더 이상 요청이 없는 만료 키는 주기적으로 제거합니다.
-    - 서로 다른 키가 max_keys 를 넘으면 새 키는 공유 overflow 버킷으로 합쳐져 같은
-      제한을 받습니다(키를 바꿔 제한을 피하거나 메모리를 늘리는 것을 막음).
+    인메모리 속도 제한. 만료 키를 힙으로 정리하고, 키가 설정 상한을 넘으면
+    공유 overflow 버킷으로 묶어 메모리 증가와 키 회전 우회를 막습니다.
     """
 
     def __init__(
         self,
         max_requests: int,
         window_seconds: int,
-        max_keys: int = DEFAULT_MAX_TRACKED_KEYS,
+        max_keys: int = MAX_CLIENT_KEYS_PER_LIMITER,
+        *,
+        clock: Callable[[], float] | None = None,
     ) -> None:
+        if max_keys < 1:
+            raise ValueError("max_keys must be positive")
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self.max_keys = max_keys
-        self._hits: DefaultDict[str, Deque[float]] = defaultdict(deque)
+        self._clock = clock or time.monotonic
+        self._hits: dict[str, Deque[float]] = {}
+        self._expiry_heap: list[tuple[float, str, int]] = []
+        self._expiry_versions: dict[str, int] = {}
+        self._next_expiry_version = 0
         self._lock = asyncio.Lock()
-        self._next_sweep_at = 0.0
-        self._last_emergency_sweep_at = 0.0
 
     @property
     def tracked_keys(self) -> int:
-        """현재 추적 중인 서로 다른 키의 수."""
         return len(self._hits)
 
-    def _sweep_expired(self, now: float) -> None:
-        """윈도우 안에 요청이 없는 키(가장 최근 요청도 만료)를 제거한다."""
-        expired = [
-            key
-            for key, bucket in self._hits.items()
-            if not bucket or now - bucket[-1] > self.window_seconds
-        ]
-        for key in expired:
-            del self._hits[key]
+    def _schedule_expiry(self, key: str, bucket: Deque[float]) -> None:
+        self._next_expiry_version += 1
+        version = self._next_expiry_version
+        self._expiry_versions[key] = version
+        heapq.heappush(
+            self._expiry_heap,
+            (bucket[-1] + self.window_seconds, key, version),
+        )
 
-    def _resolve_key(self, key: str, now: float) -> str:
-        """정리와 키 수 상한을 적용해 실제로 사용할 키를 돌려준다."""
-        if now >= self._next_sweep_at:
-            self._sweep_expired(now)
-            self._next_sweep_at = now + self.window_seconds
+    def _cleanup_expired_buckets(self, now: float) -> None:
+        while self._expiry_heap and now > self._expiry_heap[0][0]:
+            _, key, version = heapq.heappop(self._expiry_heap)
+            if self._expiry_versions.get(key) != version:
+                continue
 
+            bucket = self._hits.get(key)
+            if bucket is None:
+                self._expiry_versions.pop(key, None)
+                continue
+
+            while bucket and now - bucket[0] > self.window_seconds:
+                bucket.popleft()
+            if bucket:
+                self._schedule_expiry(key, bucket)
+            else:
+                del self._hits[key]
+                self._expiry_versions.pop(key, None)
+
+    def _resolve_key(self, key: str) -> str | None:
         if key in self._hits or len(self._hits) < self.max_keys:
             return key
-
-        if now - self._last_emergency_sweep_at >= EMERGENCY_SWEEP_MIN_INTERVAL_SECONDS:
-            self._sweep_expired(now)
-            self._last_emergency_sweep_at = now
-            if len(self._hits) < self.max_keys:
-                return key
-
-        return OVERFLOW_KEY
+        # A one-key limiter has no spare overflow slot; larger limiters share one
+        # bounded extra bucket so client-controlled key rotation cannot bypass limits.
+        return OVERFLOW_KEY if self.max_keys > 1 else None
 
     async def check(self, key: str) -> None:
         """
-        주어진 키(key)에 대해 속도 제한을 확인하고 적용합니다.
-        요청이 허용된도를 초과하면 HTTPException(429 Too Many Requests)을 발생시킵니다.
+        요청 키의 윈도우 제한을 적용하고, 초과하면 429를 반환합니다.
         """
-        now = time.time()
         async with self._lock:
-            key = self._resolve_key(key, now)
-            bucket = self._hits[key]
+            now = self._clock()
+            self._cleanup_expired_buckets(now)
+            resolved_key = self._resolve_key(key)
+            if resolved_key is None:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limiter is at client capacity. Please retry later.",
+                    headers={"Retry-After": str(math.ceil(self.window_seconds))},
+                )
+
+            bucket = self._hits.get(resolved_key)
+            needs_expiry_schedule = bucket is None
+            if bucket is None:
+                bucket = deque()
+                self._hits[resolved_key] = bucket
+
             while bucket and now - bucket[0] > self.window_seconds:
                 bucket.popleft()
+            if not bucket:
+                self._expiry_versions.pop(resolved_key, None)
+                bucket = deque()
+                self._hits[resolved_key] = bucket
+                needs_expiry_schedule = True
 
             if len(bucket) >= self.max_requests:
                 retry_after = max(0, self.window_seconds - (now - bucket[0]))
                 raise HTTPException(
                     status_code=429,
                     detail="Rate limit exceeded. Please wait before retrying.",
-                    headers={"Retry-After": f"{int(retry_after)}"},
+                    headers={"Retry-After": str(math.floor(retry_after) + 1)},
                 )
 
             bucket.append(now)
+            if needs_expiry_schedule:
+                self._schedule_expiry(resolved_key, bucket)
 
 
 CHAT_RATE_LIMITER = InMemoryRateLimiter(max_requests=1000, window_seconds=60)
@@ -182,6 +213,16 @@ def _dependency_factory(
     name: str,
 ):
     async def _dependency(request: Request) -> None:
+        request_scope = getattr(request, "scope", None)
+        request_state = (
+            request_scope.get("state") if isinstance(request_scope, dict) else None
+        )
+        if (
+            limiter is CHAT_RATE_LIMITER
+            and isinstance(request_state, dict)
+            and request_state.get("_ai_chat_admission_checked") is True
+        ):
+            return
         client_key = _extract_client_key(
             request,
             trust_x_forwarded_for=trust_x_forwarded_for,

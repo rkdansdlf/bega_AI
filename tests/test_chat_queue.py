@@ -122,6 +122,62 @@ async def test_cancelled_waiter_is_removed_from_queue() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelling_reservation_twice_records_one_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = InMemoryChatQueue(
+        rpm_limit=1,
+        window_seconds=60,
+        max_size=10,
+        max_wait_seconds=180,
+        status_interval_seconds=1,
+    )
+    reservation = await queue.reserve()
+    recorded_events: list[str] = []
+    record_event = queue._record_event_locked
+
+    def record_event_once(event: str, amount: int = 1) -> None:
+        recorded_events.extend([event] * amount)
+        record_event(event, amount)
+
+    monkeypatch.setattr(queue, "_record_event_locked", record_event_once)
+
+    await reservation.cancel()
+    await reservation.cancel()
+
+    assert recorded_events.count("cancelled") == 1
+    assert reservation.admitted is False
+
+
+@pytest.mark.asyncio
+async def test_releasing_reservation_twice_records_one_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = InMemoryChatQueue(
+        rpm_limit=1,
+        window_seconds=60,
+        max_size=10,
+        max_wait_seconds=180,
+        status_interval_seconds=1,
+    )
+    reservation = await queue.reserve()
+    recorded_events: list[str] = []
+    record_event = queue._record_event_locked
+
+    def record_event_once(event: str, amount: int = 1) -> None:
+        recorded_events.extend([event] * amount)
+        record_event(event, amount)
+
+    monkeypatch.setattr(queue, "_record_event_locked", record_event_once)
+
+    await reservation.release()
+    await reservation.release()
+
+    assert recorded_events.count("released") == 1
+    assert reservation.admitted is False
+
+
+@pytest.mark.asyncio
 async def test_cancelled_waiter_reports_terminal_status() -> None:
     clock = FakeClock()
     queue = InMemoryChatQueue(

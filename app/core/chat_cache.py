@@ -272,7 +272,11 @@ async def get_cached_response(conn, cache_key: str) -> Optional[Dict[str, Any]]:
     try:
         result = await _get_sync(conn, cache_key)
     except Exception as exc:
-        logger.warning("[ChatCache] get failed for key %.8s: %s", cache_key, exc)
+        logger.warning(
+            "[ChatCache] get failed for key %.8s (error_type=%s)",
+            cache_key,
+            type(exc).__name__,
+        )
         _record_response_cache("lookup", "error")
         return None  # 캐시 미스로 처리 — 챗봇 응답 흐름은 정상 진행
     _record_response_cache("lookup", "hit" if result is not None else "miss")
@@ -309,7 +313,11 @@ async def save_to_cache(
         )
     except Exception as exc:
         # 키 앞 8자만 로깅 (전체 해시 노출 방지)
-        logger.warning("[ChatCache] save failed for key %.8s: %s", cache_key, exc)
+        logger.warning(
+            "[ChatCache] save failed for key %.8s (error_type=%s)",
+            cache_key,
+            type(exc).__name__,
+        )
         _record_response_cache("store", "error")
         return
     _record_response_cache("store", "ok")
@@ -324,7 +332,10 @@ async def update_hit_count(conn, cache_key: str) -> None:
     try:
         await _update_hit_count_sync(conn, cache_key)
     except Exception as exc:
-        logger.warning("[ChatCache] hit_count update failed: %s", exc)
+        logger.warning(
+            "[ChatCache] hit_count update failed (error_type=%s)",
+            type(exc).__name__,
+        )
 
 
 async def cleanup_expired(conn) -> int:

@@ -17,6 +17,41 @@ from scripts import smoke_coach_auto_brief_ops as smoke
 from scripts.batch_coach_matchup_cache import MatchupTarget
 
 
+def test_main_preloads_workspace_env_before_argument_parsing(monkeypatch) -> None:
+    events: list[tuple[str, object]] = []
+    args = object()
+
+    monkeypatch.setattr(
+        smoke,
+        "_preload_workspace_env",
+        lambda root: events.append(("preload", root)),
+    )
+    monkeypatch.setattr(
+        smoke,
+        "parse_args",
+        lambda: events.append(("parse", args)) or args,
+    )
+    monkeypatch.setattr(
+        smoke,
+        "async_main",
+        lambda parsed_args: events.append(("async_main", parsed_args)) or object(),
+    )
+    monkeypatch.setattr(
+        smoke.asyncio,
+        "run",
+        lambda coroutine: events.append(("run", coroutine)) or 0,
+    )
+
+    assert smoke.main() == 0
+    assert [event[0] for event in events] == [
+        "preload",
+        "parse",
+        "async_main",
+        "run",
+    ]
+    assert events[0][1] == smoke.WORKSPACE_ROOT
+
+
 def _build_target(*, cache_key: str, game_date: str) -> MatchupTarget:
     return MatchupTarget(
         cache_key=cache_key,

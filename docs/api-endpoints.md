@@ -136,10 +136,10 @@ Successful Response
 - Schema: `{}`
 
 ### Response `422`
-Validation Error
+Invalid request body or filters.
 
 #### Media type: `application/json`
-- Schema: [HTTPValidationError](api-schemas.md#httpvalidationerror)
+- Schema: `{   "anyOf": [     {       "$ref": "#/components/schemas/HTTPValidationError"     },     {       "properties": {         "detail": {           "type": "string"         }       },       "required": [         "detail"       ],       "type": "object"     }   ] }`
 
 ### POST `/ai/chat/feedback`
 Submit Feedback
@@ -240,10 +240,10 @@ Successful Response
 - Schema: `{}`
 
 ### Response `422`
-Validation Error
+Invalid request body or filters.
 
 #### Media type: `application/json`
-- Schema: [HTTPValidationError](api-schemas.md#httpvalidationerror)
+- Schema: `{   "anyOf": [     {       "$ref": "#/components/schemas/HTTPValidationError"     },     {       "properties": {         "detail": {           "type": "string"         }       },       "required": [         "detail"       ],       "type": "object"     }   ] }`
 
 ### POST `/ai/chat/voice`
 Transcribe Audio

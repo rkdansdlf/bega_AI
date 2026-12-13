@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 import httpx
 import pytest
@@ -79,18 +80,25 @@ def _circuit(clock, **kw):
     )
 
 
+def _record_failure(circuit, error):
+    permit = circuit.acquire_request()
+    assert permit is not None
+    circuit.record_failure(permit, error)
+
+
 def test_circuit_opens_on_failure_rate_then_half_open_then_closes():
     clock = FakeClock()
     c = _circuit(clock)
     for _ in range(4):
-        c.record_failure(_status_error(503))
+        _record_failure(c, _status_error(503))
     assert c.state is CircuitState.OPEN
-    assert c.allow_request() is False
+    assert c.acquire_request() is None
     clock.t = 31
     assert c.state is CircuitState.HALF_OPEN
-    assert c.allow_request() is True  # single probe
-    assert c.allow_request() is False
-    c.record_success()
+    permit = c.acquire_request()
+    assert permit is not None  # single probe
+    assert c.acquire_request() is None
+    c.record_success(permit)
     assert c.state is CircuitState.CLOSED
 
 
@@ -98,29 +106,271 @@ def test_half_open_failure_reopens():
     clock = FakeClock()
     c = _circuit(clock)
     for _ in range(4):
-        c.record_failure(_status_error(429))
+        _record_failure(c, _status_error(429))
     clock.t = 31
-    assert c.allow_request()
-    c.record_failure(_status_error(500))
+    permit = c.acquire_request()
+    assert permit is not None
+    c.record_failure(permit, _status_error(500))
     assert c.state is CircuitState.OPEN
 
 
 def test_client_errors_do_not_trip_circuit():
     c = _circuit(FakeClock())
     for _ in range(10):
-        c.record_failure(_status_error(401))
+        _record_failure(c, _status_error(401))
     assert c.state is CircuitState.CLOSED
     assert is_availability_failure(httpx.ReadTimeout("t"))
     assert not is_availability_failure(ValueError("x"))
+
+
+def test_half_open_client_error_releases_probe_slot():
+    clock = FakeClock()
+    c = _circuit(clock)
+    for _ in range(4):
+        _record_failure(c, _status_error(503))
+
+    clock.t = 31
+    permit = c.acquire_request()
+    assert permit is not None
+    c.record_failure(permit, _status_error(401))
+
+    assert c.state is CircuitState.HALF_OPEN
+    next_permit = c.acquire_request()
+    assert next_permit is not None
+    c.release_probe(next_permit)
+
+
+def test_stale_closed_request_cannot_affect_half_open_probe():
+    clock = FakeClock()
+    c = _circuit(clock)
+    stale_permit = c.acquire_request()
+    assert stale_permit is not None
+    for _ in range(4):
+        _record_failure(c, _status_error(503))
+    assert c.state is CircuitState.OPEN
+
+    clock.t = 31
+    probe_permit = c.acquire_request()
+    assert probe_permit is not None
+    c.record_success(stale_permit)
+    c.record_failure(stale_permit, _status_error(401))
+
+    assert c.state is CircuitState.HALF_OPEN
+    assert c.acquire_request() is None
+    c.release_probe(probe_permit)
+    next_permit = c.acquire_request()
+    assert next_permit is not None
+    c.record_success(next_permit)
+    assert c.state is CircuitState.CLOSED
+
+
+def test_router_does_not_reserve_unused_fallback_probe():
+    clock = FakeClock()
+    fallback_circuit = _circuit(clock)
+    for _ in range(4):
+        _record_failure(fallback_circuit, _status_error(503))
+    clock.t = 31
+
+    router = ProviderRouter(
+        [FakeProvider("gemini"), FakeProvider("openrouter")],
+        {
+            "gemini": ProviderCircuit("gemini", clock=clock),
+            "openrouter": fallback_circuit,
+        },
+    )
+    assert _run(router.complete([])).provider == "gemini"
+
+    assert fallback_circuit.state is CircuitState.HALF_OPEN
+    permit = fallback_circuit.acquire_request()
+    assert permit is not None
+    fallback_circuit.release_probe(permit)
+
+
+def test_router_stream_does_not_reserve_unused_fallback_probe():
+    clock = FakeClock()
+    fallback_circuit = _circuit(clock)
+    for _ in range(4):
+        _record_failure(fallback_circuit, _status_error(503))
+    clock.t = 31
+    router = ProviderRouter(
+        [FakeProvider("gemini"), FakeProvider("openrouter")],
+        {
+            "gemini": ProviderCircuit("gemini", clock=clock),
+            "openrouter": fallback_circuit,
+        },
+    )
+
+    async def collect():
+        return [chunk async for chunk in router.stream([])]
+
+    assert _run(collect()) == ["a", "b"]
+    assert fallback_circuit.state is CircuitState.HALF_OPEN
+    permit = fallback_circuit.acquire_request()
+    assert permit is not None
+    fallback_circuit.release_probe(permit)
+
+
+def test_cancelled_half_open_attempt_releases_probe_slot():
+    clock = FakeClock()
+    circuit = _circuit(clock)
+    for _ in range(4):
+        _record_failure(circuit, _status_error(503))
+    clock.t = 31
+    started = asyncio.Event()
+
+    class BlockingProvider(FakeProvider):
+        async def complete(self, messages):
+            self.calls += 1
+            started.set()
+            await asyncio.Event().wait()
+
+    async def cancel_request():
+        router = ProviderRouter([BlockingProvider("gemini")], {"gemini": circuit})
+        request = asyncio.create_task(router.complete([]))
+        await started.wait()
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+    _run(cancel_request())
+
+    assert circuit.state is CircuitState.HALF_OPEN
+    permit = circuit.acquire_request()
+    assert permit is not None
+    circuit.release_probe(permit)
+
+
+@pytest.mark.parametrize("cleanup_error_type", [RuntimeError, asyncio.CancelledError])
+def test_cancelled_half_open_stream_releases_probe_slot(cleanup_error_type):
+    clock = FakeClock()
+    circuit = _circuit(clock)
+    for _ in range(4):
+        _record_failure(circuit, _status_error(503))
+    clock.t = 31
+    started = asyncio.Event()
+
+    class BlockingStreamIterator:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            raise cleanup_error_type("synthetic stream cleanup failure")
+
+    class BlockingStreamProvider(FakeProvider):
+        def stream(self, messages, sink=None):
+            self.calls += 1
+            return BlockingStreamIterator()
+
+    async def cancel_request():
+        router = ProviderRouter([BlockingStreamProvider("gemini")], {"gemini": circuit})
+
+        async def consume():
+            async for _ in router.stream([]):
+                pass
+
+        request = asyncio.create_task(consume())
+        await started.wait()
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+    _run(cancel_request())
+
+    assert circuit.state is CircuitState.HALF_OPEN
+    permit = circuit.acquire_request()
+    assert permit is not None
+    circuit.release_probe(permit)
+
+
+def test_closing_half_open_stream_closes_upstream_iterator():
+    clock = FakeClock()
+    circuit = _circuit(clock)
+    for _ in range(4):
+        _record_failure(circuit, _status_error(503))
+    clock.t = 31
+    upstream_closed = asyncio.Event()
+
+    class TrackedStreamProvider(FakeProvider):
+        async def stream(self, messages, sink=None):
+            try:
+                yield "first"
+                await asyncio.Event().wait()
+            finally:
+                upstream_closed.set()
+
+    async def close_after_first_chunk():
+        router = ProviderRouter([TrackedStreamProvider("gemini")], {"gemini": circuit})
+        response_stream = router.stream([])
+        assert await anext(response_stream) == "first"
+        await response_stream.aclose()
+        assert upstream_closed.is_set()
+
+    _run(close_after_first_chunk())
+
+    assert circuit.state is CircuitState.HALF_OPEN
+    permit = circuit.acquire_request()
+    assert permit is not None
+    circuit.release_probe(permit)
+
+
+@pytest.mark.parametrize("cleanup_error_type", [RuntimeError, asyncio.CancelledError])
+def test_stream_cleanup_error_preserves_fallback_and_releases_probe(
+    cleanup_error_type,
+):
+    clock = FakeClock()
+    primary_circuit = _circuit(clock)
+    for _ in range(4):
+        _record_failure(primary_circuit, _status_error(503))
+    clock.t = 31
+
+    class FailingClosableIterator:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise _status_error(401)
+
+        async def aclose(self):
+            raise cleanup_error_type("synthetic stream cleanup failure")
+
+    class FailingClosableProvider(FakeProvider):
+        def stream(self, messages, sink=None):
+            self.calls += 1
+            return FailingClosableIterator()
+
+    primary = FailingClosableProvider("gemini")
+    fallback = FakeProvider("openrouter")
+    router = ProviderRouter(
+        [primary, fallback],
+        {
+            "gemini": primary_circuit,
+            "openrouter": ProviderCircuit("openrouter", clock=clock),
+        },
+    )
+
+    async def collect():
+        return [chunk async for chunk in router.stream([])]
+
+    assert _run(collect()) == ["a", "b"]
+    assert primary.calls == 1
+    assert fallback.calls == 1
+    assert primary_circuit.state is CircuitState.HALF_OPEN
+    permit = primary_circuit.acquire_request()
+    assert permit is not None
+    primary_circuit.release_probe(permit)
 
 
 def test_old_failures_age_out_of_window():
     clock = FakeClock()
     c = _circuit(clock)
     for _ in range(3):
-        c.record_failure(_status_error(503))
+        _record_failure(c, _status_error(503))
     clock.t = 120
-    c.record_failure(_status_error(503))
+    _record_failure(c, _status_error(503))
     assert c.state is CircuitState.CLOSED  # only 1 event left in window
 
 
@@ -153,6 +403,30 @@ def test_router_skips_unconfigured_and_open_circuit_providers():
     unconfigured = ProviderRouter([FakeProvider("gemini", configured=False)])
     with pytest.raises(AllProvidersFailed):
         _run(unconfigured.complete([]))
+
+
+def test_router_opens_circuit_after_repeated_http_request_timeouts():
+    clock = FakeClock()
+    primary = FakeProvider("gemini", error=_status_error(408))
+    fallback = FakeProvider("openrouter", text="from-fallback")
+    primary_circuit = ProviderCircuit(
+        "gemini", clock=clock, min_requests=2, cooldown_seconds=30
+    )
+    router = ProviderRouter(
+        [primary, fallback],
+        {
+            "gemini": primary_circuit,
+            "openrouter": ProviderCircuit("openrouter", clock=clock),
+        },
+    )
+
+    for _ in range(2):
+        assert _run(router.complete([])).text == "from-fallback"
+
+    assert primary.calls == 2
+    assert primary_circuit.state is CircuitState.OPEN
+    assert _run(router.complete([])).text == "from-fallback"
+    assert primary.calls == 2
 
 
 def test_router_stream_fails_over_before_first_chunk_only():
@@ -447,3 +721,29 @@ def test_rag_stream_accounting_uses_actual_provider_after_fallback():
     assert captured["result"].model == "or-deepseek"
     assert attribution["actual_provider"] == "openrouter"
     assert attribution["requested_provider"] == "gemini"
+
+
+@pytest.mark.parametrize("mode", ["complete", "stream"])
+def test_provider_router_failure_logs_type_without_exception_text(caplog, mode):
+    sensitive_exception_text = "synthetic private provider response detail"
+    primary = FakeProvider(
+        "gemini",
+        error=RuntimeError(sensitive_exception_text),
+    )
+    fallback = FakeProvider("openrouter", text="from-fallback")
+    router = ProviderRouter([primary, fallback])
+
+    async def collect_stream():
+        return [chunk async for chunk in router.stream([])]
+
+    with caplog.at_level(logging.ERROR, logger="app.core.llm_provider"):
+        result = (
+            _run(router.complete([])) if mode == "complete" else _run(collect_stream())
+        )
+
+    if mode == "complete":
+        assert result.text == "from-fallback"
+    else:
+        assert result == ["a", "b"]
+    assert "RuntimeError" in caplog.text
+    assert sensitive_exception_text not in caplog.text

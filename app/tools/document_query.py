@@ -15,12 +15,15 @@ from psycopg.rows import dict_row
 from ..config import Settings
 from ..core.embeddings import async_embed_query
 from ..core.exceptions import DBRetrievalError
+from ..core.embedding_generations import STORE_GENERATIONS, generation_filter_sql
 from ..core.oracle_rag import is_oracle_rag_connection, oracle_exact_document_search
 from ..core.retrieval import (
     execute_with_index_status_fallback,
     rag_chunks_has_index_status,
+    resolve_retrieval_generation,
     similarity_search_with_fallback,
 )
+from ..core.retrieval_contract import RetrievalContractViolation
 from ..core.retrieval_policy import (
     active_chunk_visibility_clauses,
     filter_retrievable_chunks,
@@ -254,32 +257,79 @@ class DocumentQueryTool:
                 source_tables=DOCUMENT_SOURCE_TABLES,
             )
 
+        physical_store = (
+            str(getattr(self.settings, "rag_embedding_store", "inline"))
+            == STORE_GENERATIONS
+        )
+        generation = await resolve_retrieval_generation(conn, self.settings)
+        table_prefix = "r." if physical_store else ""
         clauses: list[str] = []
-        params: list[Any] = [list(DOCUMENT_SOURCE_TABLES)]
+        params: list[Any] = []
+        generation_filter = ""
+        if physical_store:
+            if generation is None:
+                raise RetrievalContractViolation(
+                    "Active generation is required for physical RAG document search"
+                )
+            params.append(generation.generation_id)
+            params.append(list(DOCUMENT_SOURCE_TABLES))
+            from_clause = """
+            rag_chunks r
+            JOIN rag_chunk_embeddings e
+              ON e.chunk_id = r.id
+             AND e.generation_id = %s
+             AND e.content_hash IS NOT DISTINCT FROM r.content_hash
+            """
+        else:
+            params.append(list(DOCUMENT_SOURCE_TABLES))
+            from_clause = "rag_chunks"
+            if generation is not None:
+                generation_filter, generation_params = generation_filter_sql(generation)
+                if not generation_filter:
+                    raise RetrievalContractViolation(
+                        "Active generation has no inline signature filter"
+                    )
+                generation_filter = f"AND {generation_filter}"
+                params.extend(generation_params)
+
         for term in focus_terms[:4]:
             like_value = f"%{term}%"
             clauses.append(
-                "(lower(title) LIKE %s OR lower(content) LIKE %s OR lower(source_row_id) LIKE %s)"
+                f"(lower({table_prefix}title) LIKE %s OR "
+                f"lower({table_prefix}content) LIKE %s OR "
+                f"lower({table_prefix}source_row_id) LIKE %s)"
             )
             params.extend([like_value, like_value, like_value])
         params.append(limit)
 
         index_status_filtered = await rag_chunks_has_index_status(conn)
+        table_alias = table_prefix.rstrip(".") or None
         visibility_sql = " AND ".join(
-            active_chunk_visibility_clauses(include_index_status=index_status_filtered)
+            active_chunk_visibility_clauses(
+                include_index_status=index_status_filtered,
+                table_alias=table_alias,
+            )
         )
+
+        selected_columns = [
+            f"{table_prefix}id",
+            f"{table_prefix}title",
+            f"{table_prefix}content",
+            f"{table_prefix}source_table",
+            f"{table_prefix}source_row_id",
+            f"{table_prefix}meta",
+        ]
+        if physical_store:
+            selected_columns.append("e.generation_id AS index_generation")
+
         sql = f"""
         SELECT
-            id,
-            title,
-            content,
-            source_table,
-            source_row_id,
-            meta,
+            {', '.join(selected_columns)},
             1.0 AS similarity,
             1.0 AS combined_score
-        FROM rag_chunks
-        WHERE source_table = ANY(%s)
+        FROM {from_clause}
+        WHERE {table_prefix}source_table = ANY(%s)
+          {generation_filter}
           AND ({' OR '.join(clauses)})
           AND {visibility_sql}
         LIMIT %s
@@ -407,8 +457,8 @@ class DocumentQueryTool:
             if not self._is_similarity_timeout(exc):
                 raise
             logger.warning(
-                "[DocumentQuery] similarity search timed out; query=%s hybrid=%s",
-                query,
+                "[DocumentQuery] similarity search timed out; query_chars=%d hybrid=%s",
+                len(query),
                 bool(keyword),
             )
             return []
@@ -484,6 +534,7 @@ class DocumentQueryTool:
                 retry_warning_message=self._retry_warning_message(
                     ACTION_SEARCH_DOCUMENTS
                 ),
+                domain="rag",
             )
 
             if deduped:

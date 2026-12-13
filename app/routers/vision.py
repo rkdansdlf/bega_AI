@@ -196,9 +196,10 @@ async def _request_openrouter_vision_json(
             if index >= len(candidates) - 1:
                 break
             logger.warning(
-                "OpenRouter vision model failed; trying fallback: model=%s next_model=%s error=%s",
+                "OpenRouter vision model failed; trying fallback: model=%s next_model=%s error_type=%s error=%s",
                 model_id,
                 candidates[index + 1],
+                type(exc).__name__,
                 _describe_upstream_error(exc),
             )
 
@@ -374,14 +375,17 @@ async def analyze_ticket_image(
         raise HTTPException(
             status_code=500, detail=f"OpenRouter API error: {e.response.status_code}"
         )
-    except (json.JSONDecodeError, ValidationError) as e:
+    except (json.JSONDecodeError, ValidationError) as exc:
         logger.error(
-            "Vision model returned an unusable response: %s",
-            _describe_upstream_error(e),
+            "Vision model returned an unusable response (error_type=%s)",
+            type(exc).__name__,
         )
         raise HTTPException(status_code=500, detail="Failed to analyze ticket image")
-    except Exception:
-        logger.exception("Error processing ticket image")
+    except Exception as exc:
+        logger.error(
+            "Error processing ticket image (error_type=%s)",
+            type(exc).__name__,
+        )
         raise HTTPException(status_code=500, detail="Failed to analyze ticket image")
 
 
@@ -455,16 +459,19 @@ async def classify_seat_view_image(
         raise HTTPException(
             status_code=500, detail=f"OpenRouter API error: {e.response.status_code}"
         )
-    except (json.JSONDecodeError, ValidationError) as e:
+    except (json.JSONDecodeError, ValidationError) as exc:
         logger.error(
-            "Vision model returned an unusable response: %s",
-            _describe_upstream_error(e),
+            "Vision model returned an unusable response (error_type=%s)",
+            type(exc).__name__,
         )
         raise HTTPException(
             status_code=500, detail="Failed to classify seat-view image"
         )
-    except Exception:
-        logger.exception("Error classifying seat-view image")
+    except Exception as exc:
+        logger.error(
+            "Error classifying seat-view image (error_type=%s)",
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=500, detail="Failed to classify seat-view image"
         )

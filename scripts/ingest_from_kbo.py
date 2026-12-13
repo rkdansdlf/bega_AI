@@ -45,7 +45,18 @@ import random
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 from pathlib import Path
 import sys
 
@@ -70,6 +81,7 @@ from datetime import datetime, timezone
 from app.core.chunking import smart_chunks
 from app.core.embeddings import embed_texts
 from app.core.ingest_runs import IngestLeaseLostError, IngestTableResult
+from app.core.time import kst_today
 from app.core.ingest_sources import (
     TRUSTED_INGEST_SOURCE_TABLES,
     normalize_ingest_source_table,
@@ -261,7 +273,9 @@ class ManualBaseballDataRequiredError(RuntimeError):
 
     def __init__(self, contract: Mapping[str, Any]) -> None:
         self.contract = dict(contract)
-        super().__init__(str(self.contract.get("operator_message") or self.contract["code"]))
+        super().__init__(
+            str(self.contract.get("operator_message") or self.contract["code"])
+        )
 
 
 REQUIRED_SOURCE_COLUMNS: Mapping[str, frozenset[str]] = {
@@ -384,9 +398,7 @@ def build_ingest_lease_guard(
                     (run_id,),
                 )
                 if cursor.fetchone() is None:
-                    raise IngestLeaseLostError(
-                        "ingest run lease is no longer owned"
-                    )
+                    raise IngestLeaseLostError("ingest run lease is no longer owned")
             cursor.execute(
                 """
                 SELECT 1
@@ -436,7 +448,9 @@ def _cursor_column_names(cursor: Any) -> Set[str]:
     return names
 
 
-def _row_updated_at(row: Mapping[str, Any], profile: Mapping[str, Any]) -> datetime | None:
+def _row_updated_at(
+    row: Mapping[str, Any], profile: Mapping[str, Any]
+) -> datetime | None:
     if "watermark_fields" in profile:
         configured = profile.get("watermark_fields")
         if isinstance(configured, str):
@@ -1610,9 +1624,11 @@ def _postgres_type_to_cursor_type(pg_type: str) -> CursorScalarType:
         return "datetime_naive"
     if normalized == "uuid":
         return "uuid"
-    if normalized in {"text", "character", "character varying"} or normalized.startswith(
-        ("character(", "character varying(")
-    ):
+    if normalized in {
+        "text",
+        "character",
+        "character varying",
+    } or normalized.startswith(("character(", "character varying(")):
         return "text"
     if normalized == "boolean":
         return "boolean"
@@ -2178,8 +2194,7 @@ def _find_top_level_keyword_positions(sql_text: str, keyword: str) -> List[int]:
             continue
 
         if char == "$" and (
-            idx == 0
-            or re.fullmatch(r"[A-Za-z0-9_$]", sql_text[idx - 1]) is None
+            idx == 0 or re.fullmatch(r"[A-Za-z0-9_$]", sql_text[idx - 1]) is None
         ):
             delimiter_match = re.match(
                 r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql_text[idx:]
@@ -2338,9 +2353,7 @@ def build_select_query(
             query = f"WITH checkpoint_source AS (\n{base_sql}\n)\nSELECT * FROM checkpoint_source"
             if resume_cursor is not None:
                 placeholders = ", ".join("%s" for _ in checkpoint_order.fields)
-                query = (
-                    f"{query}\nWHERE ROW({quoted_fields}) > ROW({placeholders})"
-                )
+                query = f"{query}\nWHERE ROW({quoted_fields}) > ROW({placeholders})"
                 params.extend(resume_cursor.values)
             ascending_order = ", ".join(
                 f'"{field.name}" ASC' for field in checkpoint_order.fields
@@ -2381,9 +2394,7 @@ def build_select_query(
                 )
             )
         else:
-            where_parts.append(
-                sql.SQL("{} <= %s").format(sql.Identifier(column_name))
-            )
+            where_parts.append(sql.SQL("{} <= %s").format(sql.Identifier(column_name)))
         params.append(source_updated_before)
     if date_to_exclusive is not None and date_to_exclusive_filter_column:
         column_name = str(date_to_exclusive_filter_column).split(".")[-1]
@@ -3039,7 +3050,7 @@ def ingest_table(
     processed_chunks = 0
     fetched_rows = 0
     max_updated_at: Optional[datetime] = None
-    today_str = datetime.utcnow().strftime("%Y-%m-%d")
+    today_str = kst_today().isoformat()
     effective_parallel_engine = parallel_engine
 
     # upsert 작업이 오래 걸려 타임아웃이 발생하지 않도록 statement_timeout을 방지

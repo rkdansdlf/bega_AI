@@ -146,8 +146,10 @@ acceptance ownership remains in the AI artifacts listed here.
   multipart rows become `DELETED`.
 - PostgreSQL readiness expects the configured HNSW form
   (`idx_rag_chunks_embedding_halfvec_hnsw` or
-  `idx_rag_chunks_embedding_hnsw`). Oracle expects
-  `IDX_RAG_CHUNKS_EMBEDDING_HNSW` over native vectors.
+  `idx_rag_chunks_embedding_hnsw`) on the resolved `rag_chunks.embedding`
+  key with its configured cosine operator class. Oracle expects
+  `IDX_RAG_CHUNKS_EMBEDDING_HNSW` to be a visible, valid HNSW vector index on
+  `RAG_CHUNKS.EMBEDDING_VECTOR`.
 
 ## Cleanup and promotion
 
@@ -164,8 +166,9 @@ PostgreSQL-to-Oracle promotion or dual-write path was found.
 
 - `/health`: process liveness only, HTTP 200 with `{"status":"UP"}`.
 - `/ready`: only the selected RAG backend plus embedding configuration.
-  Missing storage/schema/vector/index/model returns HTTP 503 with secret-safe
-  component codes.
+  Missing storage/schema/vector/index/model, or no currently searchable
+  embedded document in the selected corpus, returns HTTP 503 with secret-safe
+  component codes (`RAG_CORPUS_EMPTY` for an empty searchable corpus).
 - `/ai/ingest/`: validation remains 422, missing or wrong internal token is
   401, expected RAG dependency failures are structured 503, and unexpected
   implementation defects remain 500.

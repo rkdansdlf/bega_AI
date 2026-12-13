@@ -14,13 +14,15 @@ from __future__ import annotations
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import math
 import os
 import re
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
@@ -58,10 +60,18 @@ def _get_hf_model(model_name: str):
 
 
 _QUERY_WHITESPACE_RE = re.compile(r"\s+")
+_OPENAI_NON_RETRYABLE_QUOTA_RE = re.compile(
+    r"insufficient_quota|exceeded your current quota",
+    re.IGNORECASE,
+)
 
 
 class EmbeddingError(RuntimeError):
     """임베딩 생성 과정에서 오류가 발생했을 때 사용하는 예외 클래스."""
+
+
+class InvalidEmbeddingResponseError(EmbeddingError):
+    """A provider returned an invalid embedding vector or batch."""
 
 
 def _is_non_retryable_openai_error(exc: Exception) -> bool:
@@ -69,6 +79,70 @@ def _is_non_retryable_openai_error(exc: Exception) -> bool:
         return False
     message = str(exc).lower()
     return "insufficient_quota" in message or "exceeded your current quota" in message
+
+
+def _openai_non_retryable_error_code(response_text: str) -> Optional[str]:
+    """Extract a known non-retryable quota marker without retaining the body."""
+    if _OPENAI_NON_RETRYABLE_QUOTA_RE.search(response_text):
+        return "insufficient_quota"
+    return None
+
+
+def _convert_provider_embedding(values: Sequence[Any], provider: str) -> List[float]:
+    try:
+        vector = list(map(float, values))
+    except (TypeError, ValueError, OverflowError):
+        raise InvalidEmbeddingResponseError(
+            f"{provider}가 유효하지 않은 임베딩 벡터를 반환했습니다."
+        ) from None
+    if not all(math.isfinite(value) for value in vector):
+        raise InvalidEmbeddingResponseError(
+            f"{provider}가 유한하지 않은 임베딩 값을 반환했습니다."
+        ) from None
+    return vector
+
+
+def _extract_indexed_provider_embeddings(
+    data: Any,
+    expected_count: int,
+    provider: str,
+) -> List[List[float]]:
+    if not isinstance(data, dict):
+        raise InvalidEmbeddingResponseError(
+            f"{provider}가 잘못된 임베딩 응답 형식을 반환했습니다."
+        ) from None
+    items = data.get("data", [])
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise InvalidEmbeddingResponseError(
+            f"{provider}가 잘못된 임베딩 응답 형식을 반환했습니다."
+        ) from None
+
+    indexed: List[Optional[List[float]]] = [None] * expected_count
+    for item in items:
+        index = item.get("index")
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or index < 0
+            or index >= expected_count
+            or indexed[index] is not None
+        ):
+            raise InvalidEmbeddingResponseError(
+                f"{provider} 임베딩 응답 인덱스가 유효하지 않습니다."
+            ) from None
+
+        values = item.get("embedding")
+        if not values:
+            raise InvalidEmbeddingResponseError(
+                f"{provider} 임베딩 응답에 벡터가 없습니다."
+            ) from None
+        indexed[index] = _convert_provider_embedding(values, provider)
+
+    if any(vector is None for vector in indexed):
+        raise InvalidEmbeddingResponseError(
+            f"{provider} 임베딩 응답 수가 입력 수와 일치하지 않습니다."
+        ) from None
+    return [vector for vector in indexed if vector is not None]
 
 
 def _normalize_query(text: str) -> str:
@@ -109,19 +183,60 @@ def _embed_signature(settings: Settings) -> str:
             "hf_embed_model",
             None,
         )
-        return f"{provider}:{model}"
+        return f"{provider}:{model}:{embed_dim}"
     if provider == "local":
-        return f"{provider}:local"
+        return f"{provider}:local:{embed_dim}"
 
     model = getattr(settings, "embed_model", None) or ""
     return f"{provider}:{model}:{embed_dim}"
 
 
-async def _get_cached_query_embedding(cache_key: str) -> Optional[List[float]]:
+def _query_embedding_cache_key(
+    normalized_query: str, settings: Settings
+) -> Optional[str]:
+    """Return a stable, non-plaintext key for a normalized query when configured."""
+    key_secret = str(
+        getattr(settings, "resolved_ai_internal_token", None) or ""
+    ).strip()
+    if not key_secret:
+        return None
+    digest = hmac.new(
+        key_secret.encode("utf-8"),
+        normalized_query.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{_embed_signature(settings)}:qv1:{digest}"
+
+
+def _expected_embedding_dimension(settings: Settings) -> Optional[int]:
+    if settings.embed_provider == "local":
+        return max(1, int(settings.embed_dim))
+    return int(settings.embed_dim) if settings.embed_dim else None
+
+
+async def _get_cached_query_embedding(
+    cache_key: str,
+    *,
+    expected_dim: Optional[int] = None,
+) -> Optional[List[float]]:
     from .embedding_cache import get_backend
 
     backend = await get_backend()
-    return await backend.get(cache_key)
+    embedding = await backend.get(cache_key)
+    if embedding is None:
+        return None
+    if not isinstance(embedding, list) or (
+        expected_dim is not None and len(embedding) != expected_dim
+    ):
+        actual_dim = len(embedding) if isinstance(embedding, list) else "invalid"
+        logger.warning(
+            "[Embeddings] Cached query vector has invalid dimension; treating as miss "
+            "expected=%s actual=%s",
+            expected_dim,
+            actual_dim,
+        )
+        return None
+    return embedding
 
 
 async def _set_cached_query_embedding(
@@ -163,14 +278,19 @@ def _fit_embedding_dimensions(
     """Return vectors at the expected dimension, raising before DB writes on mismatch."""
     if not vectors:
         return []
-    if not expected:
-        return [list(map(float, vec)) for vec in vectors]
 
     fitted: List[List[float]] = []
     mismatched: set[int] = set()
     truncated = 0
     for vec in vectors:
         vector = list(map(float, vec))
+        if not all(math.isfinite(value) for value in vector):
+            raise InvalidEmbeddingResponseError(
+                "임베딩 벡터에 유한하지 않은 값이 포함되어 있습니다."
+            ) from None
+        if not expected:
+            fitted.append(vector)
+            continue
         actual = len(vector)
         if actual == expected:
             fitted.append(vector)
@@ -271,7 +391,6 @@ async def _embed_gemini(
     url = (
         f"https://generativelanguage.googleapis.com/v1/{model_path}:batchEmbedContents"
     )
-    params = {"key": settings.gemini_api_key}
     headers = {
         "Content-Type": "application/json",
         "X-Goog-Api-Key": settings.gemini_api_key,
@@ -313,19 +432,19 @@ async def _embed_gemini(
         }
         response = await client.post(
             url,
-            params=params,
             headers=headers,
             content=json.dumps(payload, ensure_ascii=False),
         )
         try:
             response.raise_for_status()
             data = response.json()
-        except Exception as exc:
-            snippet = response.text[:200]
-            raise EmbeddingError(f"Gemini 응답 파싱 실패: {snippet}") from exc
+        except Exception:
+            raise EmbeddingError(
+                f"Gemini 응답 파싱 실패 (HTTP {response.status_code})"
+            ) from None
 
         if "error" in data:
-            raise EmbeddingError(f"Gemini 오류: {data['error']}")
+            raise EmbeddingError("Gemini API가 오류 응답을 반환했습니다.")
 
         embeddings: List[List[float]] = []
         # API 응답에서 임베딩 값을 추출합니다.
@@ -333,15 +452,15 @@ async def _embed_gemini(
             for item in data.get("responses", []):
                 values = item.get("embedding", {}).get("values")
                 if values:
-                    embeddings.append(list(map(float, values)))
+                    embeddings.append(_convert_provider_embedding(values, "Gemini"))
         if "embeddings" in data:
             for item in data.get("embeddings", []):
                 values = item.get("values") or item.get("embedding", {}).get("values")
                 if values:
-                    embeddings.append(list(map(float, values)))
+                    embeddings.append(_convert_provider_embedding(values, "Gemini"))
 
         if not embeddings:
-            raise EmbeddingError(f"Gemini가 임베딩을 반환하지 않았습니다: {data}")
+            raise EmbeddingError("Gemini가 임베딩을 반환하지 않았습니다.")
         return embeddings
 
     # 전체 텍스트를 배치 크기만큼 나누어 처리합니다.
@@ -364,23 +483,25 @@ async def _embed_gemini(
                     chunk_vectors = await post_chunk(chunk, client)
                     results_map[idx] = chunk_vectors
                     break
+                except InvalidEmbeddingResponseError:
+                    raise
                 except (EmbeddingError, httpx.HTTPError) as exc:
                     attempt += 1
                     if attempt >= max_retries:
                         logger.error(
-                            "Gemini batch %d failed after %d retries: %s",
+                            "Gemini batch %d failed after %d retries (error_type=%s)",
                             idx,
                             max_retries,
-                            exc,
+                            type(exc).__name__,
                         )
                         raise
                     sleep_for = backoff + (0.1 * attempt)
                     logger.warning(
-                        "Gemini batch %d retry %d/%d. Cause: %s. %.1fs delay.",
+                        "Gemini batch %d retry %d/%d (error_type=%s). %.1fs delay.",
                         idx,
                         attempt,
                         max_retries,
-                        exc,
+                        type(exc).__name__,
                         sleep_for,
                     )
                     await asyncio.sleep(sleep_for)
@@ -448,25 +569,16 @@ async def _embed_openai(
         response = await client.post(url, json=payload, headers=headers)
 
         if response.status_code != 200:
-            snippet = (response.text or "")[:300]
-            raise EmbeddingError(f"OpenAI API 오류 {response.status_code}: {snippet}")
+            error_code = _openai_non_retryable_error_code(response.text or "")
+            suffix = f": {error_code}" if error_code else ""
+            raise EmbeddingError(f"OpenAI API 오류 {response.status_code}{suffix}")
 
         try:
             data = response.json()
-        except Exception as exc:
-            snippet = (response.text or "")[:300]
-            raise EmbeddingError(f"OpenAI JSON 파싱 실패: {snippet}") from exc
+        except Exception:
+            raise EmbeddingError("OpenAI JSON 파싱 실패") from None
 
-        embeddings: List[List[float]] = []
-        for item in data.get("data", []):
-            vec = item.get("embedding")
-            if vec:
-                embeddings.append(list(map(float, vec)))
-
-        if not embeddings:
-            raise EmbeddingError(f"OpenAI가 임베딩을 반환하지 않았습니다: {data}")
-
-        return embeddings
+        return _extract_indexed_provider_embeddings(data, len(chunk), "OpenAI")
 
     batches = [
         list(texts[i : i + batch_size]) for i in range(0, len(texts), batch_size)
@@ -485,30 +597,32 @@ async def _embed_openai(
                     chunk_vectors = await post_chunk(chunk, client)
                     results_map[idx] = chunk_vectors
                     break
+                except InvalidEmbeddingResponseError:
+                    raise
                 except (EmbeddingError, httpx.HTTPError) as exc:
                     attempt += 1
                     if _is_non_retryable_openai_error(exc):
                         logger.error(
-                            "OpenAI batch %d failed without retry: %s",
+                            "OpenAI batch %d failed without retry (error_type=%s)",
                             idx,
-                            exc,
+                            type(exc).__name__,
                         )
                         raise
                     if attempt >= max_retries:
                         logger.error(
-                            "OpenAI batch %d failed after %d retries: %s",
+                            "OpenAI batch %d failed after %d retries (error_type=%s)",
                             idx,
                             max_retries,
-                            exc,
+                            type(exc).__name__,
                         )
                         raise
                     sleep_for = backoff + (0.1 * attempt)
                     logger.warning(
-                        "OpenAI batch %d retry %d/%d. Cause: %s. %.1fs delay.",
+                        "OpenAI batch %d retry %d/%d (error_type=%s). %.1fs delay.",
                         idx,
                         attempt,
                         max_retries,
-                        exc,
+                        type(exc).__name__,
                         sleep_for,
                     )
                     await asyncio.sleep(sleep_for)
@@ -592,39 +706,27 @@ async def _embed_openrouter(
             "input": list(chunk),
         }
         if expected_dim and (
-            _is_text_embedding_3_model(model)
-            or model == DEFAULT_OPENROUTER_EMBED_MODEL
+            _is_text_embedding_3_model(model) or model == DEFAULT_OPENROUTER_EMBED_MODEL
         ):
             payload["dimensions"] = expected_dim
         response = await client.post(url, json=payload, headers=headers)
 
         content_type = response.headers.get("content-type", "")
         if response.status_code != 200:
-            snippet = (response.text or "")[:300]
-            raise EmbeddingError(
-                f"OpenRouter 오류 {response.status_code} ({content_type}): {snippet}"
-            )
+            raise EmbeddingError(f"OpenRouter 오류 {response.status_code}")
         if "application/json" not in content_type:
-            snippet = (response.text or "")[:300]
             raise EmbeddingError(
-                f"OpenRouter가 JSON이 아닌 응답을 반환했습니다: {content_type}: {snippet}"
+                f"OpenRouter가 JSON이 아닌 응답을 반환했습니다 (HTTP {response.status_code})."
             )
 
         try:
             data = response.json()
-        except Exception as exc:
-            snippet = (response.text or "")[:300]
-            raise EmbeddingError(f"OpenRouter JSON 파싱 실패: {snippet}") from exc
+        except Exception:
+            raise EmbeddingError(
+                f"OpenRouter JSON 파싱 실패 (HTTP {response.status_code})"
+            ) from None
 
-        embeddings: List[List[float]] = []
-        for item in data.get("data", []):
-            vec = item.get("embedding")
-            if vec:
-                embeddings.append(list(map(float, vec)))
-
-        if not embeddings:
-            raise EmbeddingError(f"OpenRouter가 임베딩을 반환하지 않았습니다: {data}")
-        return embeddings
+        return _extract_indexed_provider_embeddings(data, len(chunk), "OpenRouter")
 
     async def post_with_limit(
         idx: int, chunk: Sequence[str], client: httpx.AsyncClient
@@ -636,23 +738,25 @@ async def _embed_openrouter(
                 try:
                     results_map[idx] = await post_chunk(chunk, client)
                     break
+                except InvalidEmbeddingResponseError:
+                    raise
                 except (EmbeddingError, httpx.HTTPError) as exc:
                     attempt += 1
                     if attempt >= max_retries:
                         logger.error(
-                            "OpenRouter batch %d failed after %d retries: %s",
+                            "OpenRouter batch %d failed after %d retries (error_type=%s)",
                             idx,
                             max_retries,
-                            exc,
+                            type(exc).__name__,
                         )
                         raise
                     sleep_for = backoff + (0.1 * attempt)
                     logger.warning(
-                        "OpenRouter batch %d retry %d/%d. Cause: %s. %.1fs delay.",
+                        "OpenRouter batch %d retry %d/%d (error_type=%s). %.1fs delay.",
                         idx,
                         attempt,
                         max_retries,
-                        exc,
+                        type(exc).__name__,
                         sleep_for,
                     )
                     await asyncio.sleep(sleep_for)
@@ -709,12 +813,18 @@ async def async_embed_query(
     if not query:
         return []
     normalized = _normalize_query(query)
-    cache_key = f"{_embed_signature(settings)}:{normalized}"
+    cache_key = _query_embedding_cache_key(normalized, settings)
 
-    cached = await _get_cached_query_embedding(cache_key)
-    if cached is not None:
-        logger.debug("[Embeddings] Cache HIT for query (len=%d)", len(query))
-        return cached
+    if cache_key is not None:
+        cached = await _get_cached_query_embedding(
+            cache_key,
+            expected_dim=_expected_embedding_dimension(settings),
+        )
+        if cached is not None:
+            logger.debug("[Embeddings] Cache HIT for query (len=%d)", len(query))
+            return cached
+    else:
+        logger.debug("[Embeddings] Query cache bypassed: no stable key secret")
 
     start_time = time.perf_counter()
     vectors = await async_embed_texts(
@@ -729,7 +839,8 @@ async def async_embed_query(
         return []
 
     embedding = vectors[0]
-    await _set_cached_query_embedding(cache_key, embedding, query=query)
+    if cache_key is not None:
+        await _set_cached_query_embedding(cache_key, embedding, query=query)
     return embedding
 
 
@@ -746,12 +857,26 @@ async def async_embed_queries_batch(
     if not queries:
         return []
 
-    sig = _embed_signature(settings)
     normalized = [_normalize_query(q) for q in queries]
-    cache_keys = [f"{sig}:{n}" for n in normalized]
+    cache_keys = [
+        _query_embedding_cache_key(normalized_query, settings)
+        for normalized_query in normalized
+    ]
+    if any(cache_key is None for cache_key in cache_keys):
+        logger.debug("[Embeddings] Batch query cache bypassed: no stable key secret")
+        return await async_embed_texts(
+            queries, settings, max_concurrency=max_concurrency
+        )
+    cache_keys = [cache_key for cache_key in cache_keys if cache_key is not None]
+    expected_dim = _expected_embedding_dimension(settings)
 
     cached_results: List[Optional[List[float]]] = list(
-        await asyncio.gather(*[_get_cached_query_embedding(k) for k in cache_keys])
+        await asyncio.gather(
+            *[
+                _get_cached_query_embedding(k, expected_dim=expected_dim)
+                for k in cache_keys
+            ]
+        )
     )
 
     miss_indices = [i for i, c in enumerate(cached_results) if c is None]

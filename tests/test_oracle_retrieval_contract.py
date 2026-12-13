@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core import rag_readiness
+from app.core import rag_readiness, retrieval
 from app.core.oracle_rag import (
     OracleRagConnection,
     _bind_filter_clauses,
@@ -376,6 +376,7 @@ def test_probe_is_down_when_generation_coverage_is_partial(monkeypatch):
             "vector_rows": 10,
             "matching_dim_rows": 10,
             "missing_rows": 0,
+            "retrievable_rows": 10,
             "index_valid": True,
             "generation_ok": False,
             "contract": oracle_capabilities(kw.get("active_index_version")),
@@ -409,6 +410,7 @@ def test_probe_is_up_when_contract_and_generation_hold(monkeypatch):
             "vector_rows": 10,
             "matching_dim_rows": 10,
             "missing_rows": 0,
+            "retrievable_rows": 10,
             "index_valid": True,
             "generation_ok": True,
             "contract": oracle_capabilities(kw.get("active_index_version")),
@@ -418,3 +420,52 @@ def test_probe_is_up_when_contract_and_generation_hold(monkeypatch):
     settings = SimpleNamespace(rag_generation_gate_enabled=False, embed_dim=1536)
     out = _run(rag_readiness._probe_oracle(_Pool(), settings))
     assert all(c["status"] == "UP" for c in out.values())
+
+
+def test_shared_similarity_search_dispatches_oracle_marked_connection(monkeypatch):
+    calls = []
+
+    async def fake_oracle_similarity_search(
+        connection, embedding, *, limit, filters=None, keyword=None, intent=""
+    ):
+        calls.append(
+            {
+                "connection": connection,
+                "embedding": embedding,
+                "limit": limit,
+                "filters": filters,
+                "keyword": keyword,
+                "intent": intent,
+            }
+        )
+        return [{"source_table": "synthetic_oracle_result"}]
+
+    monkeypatch.setattr(
+        "app.core.oracle_rag.oracle_similarity_search",
+        fake_oracle_similarity_search,
+    )
+    connection = OracleRagConnection(object())
+    filters = {"team_id": "SYNTHETIC"}
+
+    result = _run(
+        retrieval.similarity_search(
+            connection,
+            [0.1, 0.2],
+            limit=4,
+            filters=filters,
+            keyword="synthetic keyword",
+            intent="team_summary",
+        )
+    )
+
+    assert result == [{"source_table": "synthetic_oracle_result"}]
+    assert calls == [
+        {
+            "connection": connection,
+            "embedding": [0.1, 0.2],
+            "limit": 4,
+            "filters": filters,
+            "keyword": "synthetic keyword",
+            "intent": "team_summary",
+        }
+    ]

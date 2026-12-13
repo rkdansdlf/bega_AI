@@ -43,13 +43,18 @@ from .reranker import build_reranker
 from .retrieval_policy import annotate_relaxation, protected_filter_keys
 from .oracle_rag import oracle_similarity_search
 from . import kbo_metrics
-from .entity_extractor import enhance_search_strategy
+from .entity_extractor import (
+    build_invalid_season_year_message,
+    enhance_search_strategy,
+    extract_entities_from_query,
+)
 from .query_normalizer import full_normalize
 from .query_transformer import QueryTransformer, multi_query_retrieval
 from .context_formatter import ContextFormatter
 from ..agents.baseball_agent import BaseballAgentRuntime
 from ..agents.shared_runtime import initialize_shared_baseball_agent_runtime
 from ..tools.operator_data_query import (
+    get_operator_data_query_domain,
     is_operator_data_query,
     try_build_operator_fast_path_result,
 )
@@ -881,6 +886,24 @@ def _build_static_kbo_result(
             "planner_mode": "fast_path",
             "model": "static",
         },
+    }
+
+
+def _build_invalid_season_year_result(year: int) -> Dict[str, Any]:
+    answer = build_invalid_season_year_message(year)
+    return {
+        "answer": answer,
+        "citations": [],
+        "claim_grounding": build_runtime_grounding(answer, []),
+        "llm_attribution": _attribution_dict(),
+        "intent": "season_year_clarification",
+        "retrieved": [],
+        "strategy": "invalid_explicit_season_year",
+        "verified": False,
+        "tool_calls": [],
+        "tool_results": [],
+        "data_sources": [],
+        "fallback_reason": "invalid_explicit_season_year",
     }
 
 
@@ -2616,14 +2639,28 @@ class RAGPipeline:
         self, query: str
     ) -> Optional[Dict[str, Any]]:
         if bool(getattr(self.settings, "operator_data_fast_path_enabled", False)):
-            try:
-                async with self._checkout_conn() as conn:
-                    result = await try_build_operator_fast_path_result(conn, query)
-                if result is not None:
-                    logger.info("[RAG] Operator data fast-path: %s", query)
-                    return result
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("[RAG] Operator data fast-path skipped: %s", exc)
+            domain = get_operator_data_query_domain(query)
+            if domain is not None:
+                checkout = (
+                    self._checkout_baseball_conn
+                    if domain == "baseball"
+                    else self._checkout_conn
+                )
+                try:
+                    async with checkout() as conn:
+                        result = await try_build_operator_fast_path_result(
+                            conn, query, domain=domain
+                        )
+                    if result is not None:
+                        logger.info(
+                            "[RAG] Operator data fast-path query_chars=%d", len(query)
+                        )
+                        return result
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[RAG] Operator data fast-path skipped error_type=%s",
+                        type(exc).__name__,
+                    )
         static_result = _build_static_kbo_faq_result(query)
         if static_result is not None:
             return static_result
@@ -2766,8 +2803,9 @@ class RAGPipeline:
         try:
             embedding = await async_embed_query(search_query, self.settings)
         except Exception as exc:  # noqa: BLE001
-            logger.exception(
-                "[RAG] Query embedding failed; returning zero retrieval results"
+            logger.error(
+                "[RAG] Query embedding failed; returning zero retrieval results error_type=%s",
+                type(exc).__name__,
             )
             _record_retrieval_state_error(
                 retrieval_state,
@@ -2792,9 +2830,9 @@ class RAGPipeline:
 
         keyword = _build_rrf_keyword(query, entity_filter)
         logger.debug(
-            "[RAG] RRF keyword built='%s' from query='%s'",
-            _preview_text(keyword),
-            _preview_text(query),
+            "[RAG] RRF terms prepared keyword_chars=%d query_chars=%d",
+            len(keyword),
+            len(query),
         )
         _search_start = _rag_perf_counter()
         try:
@@ -2820,7 +2858,10 @@ class RAGPipeline:
                         settings=self.settings,
                     )
         except DBRetrievalError as exc:
-            logger.error("[RAG] DB retrieval error in retrieve(): %s", exc)
+            logger.error(
+                "[RAG] DB retrieval error in retrieve() error_type=%s",
+                type(exc).__name__,
+            )
             _record_retrieval_state_error(
                 retrieval_state,
                 error_type="db_unavailable",
@@ -2851,7 +2892,7 @@ class RAGPipeline:
         Multi-query retrieval을 사용하여 검색 품질을 향상시킵니다.
         여러 쿼리 변형으로 검색하고 결과를 결합합니다.
         """
-        logger.info(f"[RAG] Multi-query retrieval for: {query}")
+        logger.info("[RAG] Multi-query retrieval query_chars=%d", len(query))
 
         # 규칙 기반 쿼리 확장
         rule_variation_cap = max(
@@ -2876,7 +2917,10 @@ class RAGPipeline:
                 llm_variations = await self.query_transformer.llm_expand_query(query)
                 query_variations.extend(llm_variations)
             except Exception as e:
-                logger.warning(f"[RAG] LLM query expansion failed: {e}")
+                logger.warning(
+                    "[RAG] LLM query expansion failed error_type=%s",
+                    type(e).__name__,
+                )
 
         # Multi-query retrieval 수행
         effective_limit = max(1, int(limit or self.settings.default_search_limit))
@@ -3072,7 +3116,10 @@ class RAGPipeline:
                     settings=self.settings,
                 )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[RAG] Failed to record retrieval event: %s", exc)
+            logger.warning(
+                "[RAG] Failed to record retrieval event error_type=%s",
+                type(exc).__name__,
+            )
 
     def _llm_router(self) -> ProviderRouter:
         return build_router(self.settings)
@@ -3087,8 +3134,10 @@ class RAGPipeline:
             row = account_llm_usage(result, messages=messages, catalog=catalog)
             publish_circuit_states(provider_health()["circuits"])
             return row
-        except Exception:  # noqa: BLE001
-            logger.debug("[RAG] usage accounting failed", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "[RAG] usage accounting failed error_type=%s", type(exc).__name__
+            )
             return None
 
     async def _generate(self, messages: Sequence[Dict[str, str]]) -> str:
@@ -3097,7 +3146,10 @@ class RAGPipeline:
         try:
             result = await self._llm_router().complete(messages)
         except AllProvidersFailed as exc:
-            logger.error("[RAG] all LLM providers failed: %s", exc)
+            logger.error(
+                "[RAG] all LLM providers failed error_type=%s",
+                type(exc).__name__,
+            )
             raise RuntimeError(
                 f"모든 LLM 제공자가 실패했습니다. 주 제공자({self.settings.llm_provider}): {exc}"
             ) from exc
@@ -3137,12 +3189,16 @@ class RAGPipeline:
             )
         except Exception as e:
             logger.error(
-                f"[RAG] Stream generation failed ({type(e).__name__}): {e}. Falling back to completion."
+                "[RAG] Stream generation failed error_type=%s; falling back to completion",
+                type(e).__name__,
             )
             try:
                 yield await self._generate(messages)
             except Exception as fe:
-                logger.error(f"[RAG] Completion fallback also failed: {fe}")
+                logger.error(
+                    "[RAG] Completion fallback also failed error_type=%s",
+                    type(fe).__name__,
+                )
                 yield "죄송합니다. 답변 생성 중 오류가 발생했습니다."
 
     def _is_statistical_query(self, query: str, entity_filter) -> bool:
@@ -3184,14 +3240,14 @@ class RAGPipeline:
         # 디버깅용 로그는 DEBUG 레벨로 강등 (매 요청마다 평가되는 hot path).
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                "[RAG] _is_statistical_query debug: query=%r, "
+                "[RAG] _is_statistical_query debug: query_chars=%d, "
                 "has_stat_keywords=%s, has_specific_request=%s, "
-                "player_name=%r, stat_type=%r, result=%s",
-                query,
+                "has_player_name=%s, has_stat_type=%s, result=%s",
+                len(query),
                 has_stat_keywords,
                 has_specific_request,
-                entity_filter.player_name,
-                entity_filter.stat_type,
+                bool(entity_filter.player_name),
+                bool(entity_filter.stat_type),
                 result,
             )
         return result
@@ -3270,7 +3326,7 @@ class RAGPipeline:
         야구 에이전트를 우선 사용하여 통계 질문을 처리합니다.
         에이전트가 실패하면 기존 RAG 방식으로 폴백합니다.
         """
-        logger.info(f"[RAG] Attempting agent-first approach for: {query}")
+        logger.info("[RAG] Attempting agent-first approach query_chars=%d", len(query))
 
         try:
             # 야구 에이전트를 통한 처리 시도
@@ -3339,19 +3395,20 @@ class RAGPipeline:
                 }
             else:
                 logger.warning(
-                    f"[RAG] Agent failed or returned unverified data: {agent_result.get('error')}"
+                    "[RAG] Agent failed or returned unverified data error_present=%s",
+                    bool(agent_result.get("error")),
                 )
                 return None  # 폴백 신호
 
         except Exception as e:
-            logger.error(f"[RAG] Agent processing error: {e}")
+            logger.error("[RAG] Agent processing error error_type=%s", type(e).__name__)
             return None  # 폴백 신호
 
     async def _handle_general_conversation(self, query: str) -> Dict[str, Any]:
         """
         일반 대화를 처리합니다.
         """
-        logger.info(f"[RAG] Handling general conversation: {query}")
+        logger.info("[RAG] Handling general conversation query_chars=%d", len(query))
 
         # 야구 지식 관련 질문 처리
         knowledge_responses = {
@@ -3400,7 +3457,9 @@ class RAGPipeline:
                 }
 
         # 기본 응답 (아무 키워드도 매칭되지 않을 때만)
-        logger.info(f"[RAG] _handle_general_conversation fallback for query: {query}")
+        logger.info(
+            "[RAG] _handle_general_conversation fallback query_chars=%d", len(query)
+        )
         default_response = """안녕하세요! 저는 KBO 리그 데이터 분석가 'BEGA'입니다.
 
 KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니다:
@@ -3437,11 +3496,34 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
         """
         # 1. 전처리 및 검색 (run 메소드의 로직과 동일하게 진행하되 결과만 다르게 구성)
         query = full_normalize(query)
-        logger.info(f"[RAG] Processing query (stream): {query}")
+        logger.info("[RAG] Processing query (stream) query_chars=%d", len(query))
+        entity_filter = extract_entities_from_query(query)
+        if entity_filter.invalid_season_year is not None:
+            answer = build_invalid_season_year_message(
+                entity_filter.invalid_season_year
+            )
+            yield {
+                "type": "metadata",
+                "data": {
+                    "intent": "season_year_clarification",
+                    "strategy": "invalid_explicit_season_year",
+                    "fallback_reason": "invalid_explicit_season_year",
+                    "verified": False,
+                    "entity_filter": {
+                        "season_year": None,
+                        "invalid_season_year": entity_filter.invalid_season_year,
+                    },
+                },
+            }
+            yield {"type": "answer_chunk", "content": answer}
+            return
+
         retrieval_state = _new_retrieval_state()
         static_kbo_result = await self._build_operator_or_static_kbo_result(query)
         if static_kbo_result is not None:
-            logger.info("[RAG] Static KBO FAQ fast-path (stream): %s", query)
+            logger.info(
+                "[RAG] Static KBO FAQ fast-path (stream) query_chars=%d", len(query)
+            )
             yield {
                 "type": "metadata",
                 "data": {
@@ -3526,7 +3608,9 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
                                 yield event
                     return
                 except Exception as e:
-                    logger.error("[RAG] Agent stream error: %s", e)
+                    logger.error(
+                        "[RAG] Agent stream error error_type=%s", type(e).__name__
+                    )
 
         # 기존 RAG 방식으로 진행
         final_filters = {**extracted_filters, **(filters or {})}
@@ -3632,8 +3716,8 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
         # run()과 동일한 Baseball Data Policy 적용: DB 장애 시 LLM 스트림을 생성하지 않는다.
         if retrieval_state.get("db_error") is not None and not docs:
             logger.warning(
-                "[RAG] DB was unavailable during stream retrieval. cause=%s",
-                retrieval_state.get("db_error"),
+                "[RAG] DB was unavailable during stream retrieval error_type=%s",
+                type(retrieval_state.get("db_error")).__name__,
             )
             answer = (
                 DB_UNAVAILABLE_PREFIX
@@ -3718,11 +3802,15 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
     ) -> Dict[str, Any]:
         # 1. Enhanced Entity Extraction and Search Strategy
         query = full_normalize(query)  # 특수문자 제거, 한영 정규화, 공백 정리
-        logger.info(f"[RAG] Processing query: {query}")
+        logger.info("[RAG] Processing query query_chars=%d", len(query))
+        entity_filter = extract_entities_from_query(query)
+        if entity_filter.invalid_season_year is not None:
+            return _build_invalid_season_year_result(entity_filter.invalid_season_year)
+
         retrieval_state = _new_retrieval_state()
         static_kbo_result = await self._build_operator_or_static_kbo_result(query)
         if static_kbo_result is not None:
-            logger.info("[RAG] Static KBO FAQ fast-path: %s", query)
+            logger.info("[RAG] Static KBO FAQ fast-path query_chars=%d", len(query))
             return static_kbo_result
 
         # 의도가 지정되지 않았거나 freeform이면 예측 시도
@@ -3842,7 +3930,9 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
             or _resolve_default_season_year(self.settings)
         )
         logger.info(f"[RAG] Analysis year: {year}")
-        logger.info(f"[RAG] Final filters: {final_filters}")
+        logger.info(
+            "[RAG] Final filters prepared filter_keys=%s", sorted(final_filters)
+        )
 
         # 2. Intelligent Multi-Strategy Retrieval
         docs = []
@@ -3937,9 +4027,15 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
                     _results[1] if not isinstance(_results[1], BaseException) else []
                 )
                 if isinstance(_results[0], BaseException):
-                    logger.warning("[RAG] Pitcher multi-query failed: %s", _results[0])
+                    logger.warning(
+                        "[RAG] Pitcher multi-query failed error_type=%s",
+                        type(_results[0]).__name__,
+                    )
                 if isinstance(_results[1], BaseException):
-                    logger.warning("[RAG] Batter multi-query failed: %s", _results[1])
+                    logger.warning(
+                        "[RAG] Batter multi-query failed error_type=%s",
+                        type(_results[1]).__name__,
+                    )
 
                 docs = docs_pitchers + docs_batters
                 logger.info(
@@ -3964,8 +4060,7 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
             single_query_filters = dict(final_filters)
             if entity_filter.player_name:
                 logger.info(
-                    "[RAG] Player-specific strict-entity query: %s (single-query retrieval)",
-                    entity_filter.player_name,
+                    "[RAG] Player-specific strict-entity query detected (single-query retrieval)"
                 )
                 single_query_filters.pop("source_table", None)
             elif single_query_filters.get("source_table"):
@@ -4084,8 +4179,8 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
         # docs가 있으면 일부 검색이 성공한 것이므로 에러가 있어도 폴백하지 않음
         if retrieval_state.get("db_error") is not None and not docs:
             logger.warning(
-                "[RAG] DB was unavailable during retrieval. cause=%s",
-                retrieval_state.get("db_error"),
+                "[RAG] DB was unavailable during retrieval error_type=%s",
+                type(retrieval_state.get("db_error")).__name__,
             )
             db_unavailable_context = _build_db_unavailable_context(
                 query, entity_filter, year
@@ -4134,8 +4229,8 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
 
         if retrieval_state.get("embedding_error") is not None and not docs:
             logger.warning(
-                "[RAG] Query embedding failed during retrieval, using limited fallback. cause=%s",
-                retrieval_state.get("embedding_error"),
+                "[RAG] Query embedding failed during retrieval; using limited fallback error_type=%s",
+                type(retrieval_state.get("embedding_error")).__name__,
             )
             embedding_failed_context = _build_embedding_failed_context(
                 query, entity_filter, year
@@ -4260,9 +4355,12 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
         prompt = FOLLOWUP_PROMPT.format(question=query, context=formatted_context)
 
         # DEBUG: 컨텍스트 로깅
-        logger.info(f"[RAG_DEBUG] Question: {query}")
-        logger.info(f"[RAG_DEBUG] Formatted context length: {len(formatted_context)}")
-        logger.info(f"[RAG_DEBUG] Formatted context content: {formatted_context}")
+        logger.info(
+            "[RAG_DEBUG] Prompt inputs prepared query_chars=%d context_chars=%d history_attached=%s",
+            len(query),
+            len(formatted_context),
+            bool(history_block),
+        )
 
         messages = [
             {

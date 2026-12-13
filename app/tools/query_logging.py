@@ -20,10 +20,10 @@ def log_query_start(
     value: str,
 ) -> None:
     logger.info(
-        "[%s] event=query_start action=%s value=%s",
+        "[%s] event=query_start action=%s query_chars=%d",
         component,
         action,
-        value,
+        len(value),
     )
 
 
@@ -37,11 +37,10 @@ def log_query_success(
 ) -> None:
     if detail:
         logger.info(
-            "[%s] event=query_success action=%s count=%d detail=%s",
+            "[%s] event=query_success action=%s count=%d detail_present=true",
             component,
             action,
             count,
-            detail,
         )
         return
     logger.info(
@@ -60,10 +59,10 @@ def log_query_empty(
     value: str,
 ) -> None:
     logger.warning(
-        "[%s] event=query_empty action=%s value=%s",
+        "[%s] event=query_empty action=%s query_chars=%d",
         component,
         action,
-        value,
+        len(value),
     )
 
 
@@ -75,10 +74,10 @@ def log_query_retry(
     reason: str,
 ) -> None:
     logger.warning(
-        "[%s] event=query_retry action=%s reason=%s",
+        "[%s] event=query_retry action=%s reason_chars=%d",
         component,
         action,
-        reason,
+        len(reason),
     )
 
 
@@ -105,12 +104,12 @@ def log_query_error(
     error: str,
 ) -> None:
     logger.error(
-        "[%s] event=query_error action=%s error=%s",
+        "[%s] event=query_error action=%s error_chars=%d",
         component,
         action,
-        error,
+        len(error),
     )
 
 
 def build_retry_warning_message(component: str, action: str) -> str:
-    return f"[{component}] event=query_retry action={action} reason=%s"
+    return f"[{component}] event=query_retry action={action} error_type=%s"

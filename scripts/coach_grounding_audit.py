@@ -53,13 +53,15 @@ def _read_env_file_entries(path: Path) -> Dict[str, str]:
 
 
 def _preload_workspace_env(project_root: Path) -> None:
+    if explicit_env_only_enabled():
+        return
+
     for filename in (".env.prod", ".env"):
         for key, value in _read_env_file_entries(project_root / filename).items():
             os.environ.setdefault(key, value)
 
 
 WORKSPACE_ROOT = _detect_workspace_root(PROJECT_ROOT)
-_preload_workspace_env(WORKSPACE_ROOT)
 
 import httpx
 from psycopg.rows import dict_row
@@ -67,21 +69,30 @@ from psycopg.rows import dict_row
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.deps import close_connection_pool, get_connection_pool
-from app.core.coach_grounding import (
-    CoachFactSheet,
-    detect_unconfirmed_data_claims as detect_unconfirmed_data_claims_from_fact_sheet,
-)
-from app.routers.coach import (
-    COACH_EVIDENCE_ROOT_CAUSE_ORDER,
-    GameEvidence,
-    _fetch_series_state,
-    _normalize_game_status_bucket,
-    _normalize_stage_label,
-    _round_display_for_stage,
-    assess_game_evidence,
-)
-from app.tools.team_code_resolver import TeamCodeResolver
+_previous_skip_app_init = os.environ.get("BEGA_SKIP_APP_INIT")
+os.environ["BEGA_SKIP_APP_INIT"] = "1"
+try:
+    from app.config import explicit_env_only_enabled
+    from app.deps import close_connection_pool, get_connection_pool
+    from app.core.coach_grounding import (
+        CoachFactSheet,
+        detect_unconfirmed_data_claims as detect_unconfirmed_data_claims_from_fact_sheet,
+    )
+    from app.routers.coach import (
+        COACH_EVIDENCE_ROOT_CAUSE_ORDER,
+        GameEvidence,
+        _fetch_series_state,
+        _normalize_game_status_bucket,
+        _normalize_stage_label,
+        _round_display_for_stage,
+        assess_game_evidence,
+    )
+    from app.tools.team_code_resolver import TeamCodeResolver
+finally:
+    if _previous_skip_app_init is None:
+        os.environ.pop("BEGA_SKIP_APP_INIT", None)
+    else:
+        os.environ["BEGA_SKIP_APP_INIT"] = _previous_skip_app_init
 
 DEFAULT_BACKEND_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "reports" / "coach"
@@ -122,6 +133,9 @@ def resolve_default_internal_api_key(project_root: Path = WORKSPACE_ROOT) -> str
     env_value = (os.getenv("AI_INTERNAL_TOKEN", "") or "").strip()
     if env_value:
         return env_value
+    if explicit_env_only_enabled():
+        return ""
+
     for filename in LOCAL_TOKEN_ENV_FILES:
         token = _read_env_file_value(
             project_root / filename, "AI_INTERNAL_TOKEN"
@@ -1495,6 +1509,7 @@ def _build_options_dict(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 async def _async_main(argv: Optional[Sequence[str]] = None) -> int:
+    _preload_workspace_env(WORKSPACE_ROOT)
     args = parse_args(argv)
     options = _build_options_dict(args)
     output_dir = resolve_output_dir(args.output_dir)

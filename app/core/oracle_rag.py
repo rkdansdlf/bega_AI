@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Mapping, Sequence
@@ -38,8 +39,43 @@ from .retrieval_contract import (
 )
 
 logger = logging.getLogger(__name__)
+_ORACLE_POOL_CLOSE_TIMEOUT_SECONDS = 5.0
 _ORACLE_SCHEMES = ("oracle+oracledb://", "oracle://")
 _RETRIEVABLE_STATUSES = ("ACTIVE", "INDEXED")
+
+
+async def _close_oracle_connection(connection: Any) -> None:
+    close_connection = getattr(connection, "close", None)
+    if not callable(close_connection):
+        raise RuntimeError("Cannot close a late Oracle connection without its pool")
+    result = close_connection()
+    if inspect.isawaitable(result):
+        await result
+
+
+def _log_oracle_cleanup_failure(task: asyncio.Future[Any]) -> None:
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        logger.warning("Failed to clean up a late Oracle RAG resource", exc_info=True)
+
+
+def _close_completed_oracle_acquire(task: asyncio.Future[Any]) -> None:
+    if task.cancelled():
+        return
+    try:
+        connection = task.result()
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        return
+
+    close_task = asyncio.create_task(_close_oracle_connection(connection))
+    close_task.add_done_callback(_log_oracle_cleanup_failure)
+
+
 _ORACLE_RRF_K_BY_INTENT = {
     "player_profile": 30,
     "stats_lookup": 40,
@@ -205,15 +241,52 @@ class OracleRagPool:
         self.max_size = max(1, int(max_size))
         self._pool: Any = None
         self._open_lock = asyncio.Lock()
+        self._pool_lifecycle_lock = asyncio.Lock()
+        self._acquire_tasks: dict[asyncio.Future[Any], Any] = {}
+        self._late_acquire_tasks: dict[asyncio.Future[Any], Any] = {}
+        self._late_release_tasks: dict[asyncio.Task[None], Any] = {}
+        self._closed_pools: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._cleanup_registered_acquire_tasks: weakref.WeakSet[asyncio.Future[Any]] = (
+            weakref.WeakSet()
+        )
+        self._handled_acquire_tasks: weakref.WeakSet[asyncio.Future[Any]] = (
+            weakref.WeakSet()
+        )
+        self._active_connection_counts: dict[int, int] = {}
+        self._pool_idle_events: dict[int, asyncio.Event] = {}
+        self._late_pool_futures: set[asyncio.Future[Any]] = set()
+        self._late_pool_resources: list[Any] = []
+        self._late_pool_cleanup_lock = asyncio.Lock()
+        self._pool_cleanup_tasks: set[asyncio.Task[None]] = set()
 
     async def open(self, *, wait: bool = True, timeout: float | None = None) -> None:
         """Open the pool using the same lifecycle shape as psycopg pools."""
         del wait
+        loop = asyncio.get_running_loop()
+        deadline = (
+            loop.time() + max(0.0, float(timeout)) if timeout is not None else None
+        )
+        await self._open_until(deadline)
+
+    async def _open_until(self, deadline: float | None) -> None:
         if self._pool is not None:
             return
         if oracledb is None:
             raise RuntimeError("oracledb is required when AI_RAG_DB_URL uses Oracle")
-        async with self._open_lock:
+
+        loop = asyncio.get_running_loop()
+        lock_acquired = False
+        try:
+            if deadline is None:
+                await self._open_lock.acquire()
+            else:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError("Oracle RAG pool initialization timed out")
+                await asyncio.wait_for(self._open_lock.acquire(), timeout=remaining)
+            lock_acquired = True
+            if deadline is not None and loop.time() >= deadline:
+                raise TimeoutError("Oracle RAG pool initialization timed out")
             if self._pool is not None:
                 return
             # oracledb 4.x returns the AsyncConnectionPool synchronously; older
@@ -225,38 +298,412 @@ class OracleRagPool:
                 increment=1,
             )
             if inspect.isawaitable(created):
-                self._pool = (
-                    await asyncio.wait_for(created, timeout=timeout)
-                    if timeout is not None
-                    else await created
-                )
+                future = asyncio.ensure_future(created)
+                try:
+                    if deadline is None:
+                        created_pool = await asyncio.shield(future)
+                    else:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            self._schedule_late_pool_close(future)
+                            raise TimeoutError(
+                                "Oracle RAG pool initialization timed out"
+                            )
+                        completed, _ = await asyncio.wait({future}, timeout=remaining)
+                        if future not in completed:
+                            self._schedule_late_pool_close(future)
+                            raise TimeoutError(
+                                "Oracle RAG pool initialization timed out"
+                            )
+                        created_pool = future.result()
+                except asyncio.CancelledError:
+                    self._schedule_late_pool_close(future)
+                    raise
             else:
-                del timeout
-                self._pool = created
+                created_pool = created
+            if deadline is not None and loop.time() >= deadline:
+                self._schedule_pool_close(created_pool)
+                raise TimeoutError("Oracle RAG pool initialization timed out")
+            try:
+                async with self._pool_lifecycle_lock:
+                    if deadline is not None and loop.time() >= deadline:
+                        raise TimeoutError("Oracle RAG pool initialization timed out")
+                    self._pool = created_pool
+            except BaseException:
+                self._schedule_pool_close(created_pool)
+                raise
+        finally:
+            if lock_acquired:
+                self._open_lock.release()
+
+    def _track_pool_cleanup(self, task: asyncio.Task[None]) -> None:
+        self._pool_cleanup_tasks.add(task)
+
+        def on_done(completed: asyncio.Task[None]) -> None:
+            self._pool_cleanup_tasks.discard(completed)
+            _log_oracle_cleanup_failure(completed)
+
+        task.add_done_callback(on_done)
+
+    def _schedule_late_pool_close(self, future: asyncio.Future[Any]) -> None:
+        self._late_pool_futures.add(future)
+
+        async def cleanup(completed: asyncio.Future[Any]) -> None:
+            try:
+                try:
+                    pool = completed.result()
+                except BaseException:
+                    return
+                await self._close_late_pool(pool)
+            finally:
+                self._late_pool_futures.discard(completed)
+
+        future.add_done_callback(
+            lambda completed: self._track_pool_cleanup(
+                asyncio.create_task(cleanup(completed))
+            )
+        )
+        future.cancel()
+
+    def _schedule_pool_close(self, pool: Any) -> None:
+        self._track_pool_cleanup(asyncio.create_task(self._close_late_pool(pool)))
+
+    async def _close_late_pool(self, pool: Any) -> None:
+        async with self._late_pool_cleanup_lock:
+            if not any(candidate is pool for candidate in self._late_pool_resources):
+                self._late_pool_resources.append(pool)
+            await self._close_pool(pool)
+            self._late_pool_resources = [
+                candidate
+                for candidate in self._late_pool_resources
+                if candidate is not pool
+            ]
+
+    async def _wait_for_late_pool_cleanup(self, timeout: float) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(timeout))
+        while True:
+            pending = set(self._late_pool_futures) | set(self._pool_cleanup_tasks)
+            if pending:
+                unfinished = [task for task in pending if not task.done()]
+                if not unfinished:
+                    if loop.time() >= deadline:
+                        return
+                    # Let Future callbacks and task done callbacks update tracking.
+                    await asyncio.sleep(0)
+                    continue
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return
+                completed, _ = await asyncio.wait(
+                    unfinished,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not completed:
+                    return
+                continue
+
+            resources = tuple(self._late_pool_resources)
+            if not resources:
+                return
+            for pool in resources:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return
+                task = asyncio.create_task(self._close_late_pool(pool))
+                self._track_pool_cleanup(task)
+                completed, _ = await asyncio.wait({task}, timeout=remaining)
+                if task not in completed:
+                    return
+                task.result()
+
+    async def _acquire_lifecycle_lock(self, deadline: float | None) -> None:
+        loop = asyncio.get_running_loop()
+        if deadline is None:
+            await self._pool_lifecycle_lock.acquire()
+            return
+
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise TimeoutError("Oracle RAG connection acquisition timed out")
+        try:
+            await asyncio.wait_for(
+                self._pool_lifecycle_lock.acquire(), timeout=remaining
+            )
+        except TimeoutError as exc:
+            raise TimeoutError("Oracle RAG connection acquisition timed out") from exc
+        if loop.time() >= deadline:
+            self._pool_lifecycle_lock.release()
+            raise TimeoutError("Oracle RAG connection acquisition timed out")
 
     @asynccontextmanager
     async def connection(
         self, timeout: float | None = None
     ) -> AsyncIterator[OracleRagConnection]:
         """Borrow one Oracle connection and return it to the pool."""
+        loop = asyncio.get_running_loop()
+        deadline = (
+            loop.time() + max(0.0, float(timeout)) if timeout is not None else None
+        )
         if self._pool is None:
-            await self.open(timeout=timeout)
-        raw_connection = await self._pool.acquire()
+            await self._open_until(deadline)
+
+        await self._acquire_lifecycle_lock(deadline)
+        try:
+            pool = self._pool
+            if pool is None:
+                raise RuntimeError("Oracle RAG pool closed during checkout")
+            acquire_task = asyncio.ensure_future(pool.acquire())
+            self._acquire_tasks[acquire_task] = pool
+        finally:
+            self._pool_lifecycle_lock.release()
+        try:
+            remaining = None if deadline is None else max(0.0, deadline - loop.time())
+            completed, _ = await asyncio.wait({acquire_task}, timeout=remaining)
+        except asyncio.CancelledError:
+            self._defer_late_acquire_release(pool, acquire_task)
+            acquire_task.cancel()
+            raise
+
+        if acquire_task not in completed:
+            self._defer_late_acquire_release(pool, acquire_task)
+            acquire_task.cancel()
+            raise TimeoutError("Oracle RAG connection acquisition timed out")
+
+        if deadline is not None and loop.time() >= deadline:
+            self._defer_late_acquire_release(pool, acquire_task)
+            acquire_task.cancel()
+            raise TimeoutError("Oracle RAG connection acquisition timed out")
+
+        try:
+            await self._acquire_lifecycle_lock(deadline)
+        except (TimeoutError, asyncio.CancelledError):
+            self._defer_late_acquire_release(pool, acquire_task)
+            acquire_task.cancel()
+            raise
+        try:
+            if deadline is not None and loop.time() >= deadline:
+                self._defer_late_acquire_release(pool, acquire_task)
+                acquire_task.cancel()
+                raise TimeoutError("Oracle RAG connection acquisition timed out")
+            if (
+                self._pool is not pool
+                or acquire_task in self._late_acquire_tasks
+                or acquire_task in self._handled_acquire_tasks
+            ):
+                self._defer_late_acquire_release(pool, acquire_task)
+                acquire_task.cancel()
+                raise RuntimeError("Oracle RAG pool closed during checkout")
+            self._acquire_tasks.pop(acquire_task, None)
+            raw_connection = acquire_task.result()
+            pool_id = id(pool)
+            active_count = self._active_connection_counts.get(pool_id, 0)
+            self._active_connection_counts[pool_id] = active_count + 1
+            self._pool_idle_events.setdefault(pool_id, asyncio.Event()).clear()
+        finally:
+            self._pool_lifecycle_lock.release()
         try:
             yield OracleRagConnection(raw_connection)
         finally:
-            result = self._pool.release(raw_connection)
-            if inspect.isawaitable(result):
-                await result
+            await self._release_acquired_connection(
+                pool, raw_connection, tracked_checkout=True
+            )
 
-    async def close(self) -> None:
-        """Close the Oracle pool if it was opened."""
-        pool = self._pool
-        self._pool = None
-        if pool is not None:
-            result = pool.close()
+    async def _release_acquired_connection(
+        self,
+        pool: Any,
+        raw_connection: Any,
+        *,
+        tracked_checkout: bool = False,
+    ) -> None:
+        try:
+            async with self._pool_lifecycle_lock:
+                if pool in self._closed_pools:
+                    close_connection = getattr(raw_connection, "close", None)
+                    if not callable(close_connection):
+                        raise RuntimeError(
+                            "Cannot close an Oracle connection after its pool closed"
+                        )
+                    result = close_connection()
+                else:
+                    result = pool.release(raw_connection)
             if inspect.isawaitable(result):
                 await result
+        finally:
+            if tracked_checkout:
+                async with self._pool_lifecycle_lock:
+                    pool_id = id(pool)
+                    active_count = self._active_connection_counts.get(pool_id, 0)
+                    if active_count <= 1:
+                        self._active_connection_counts.pop(pool_id, None)
+                        idle_event = self._pool_idle_events.get(pool_id)
+                        if idle_event is not None:
+                            idle_event.set()
+                    else:
+                        self._active_connection_counts[pool_id] = active_count - 1
+
+    def _defer_late_acquire_release(
+        self, pool: Any, acquire_task: asyncio.Future[Any]
+    ) -> None:
+        if (
+            acquire_task in self._cleanup_registered_acquire_tasks
+            or acquire_task in self._handled_acquire_tasks
+        ):
+            return
+        self._cleanup_registered_acquire_tasks.add(acquire_task)
+        pool_ref = weakref.ref(pool)
+        owner_ref = weakref.ref(self)
+        if pool not in self._closed_pools:
+            self._late_acquire_tasks[acquire_task] = pool
+
+        def _release_if_acquired(task: asyncio.Future[Any]) -> None:
+            owner = owner_ref()
+            if owner is None:
+                _close_completed_oracle_acquire(task)
+                return
+            owner._finish_late_acquire(task, pool_ref)
+
+        acquire_task.add_done_callback(_release_if_acquired)
+
+    def _finish_late_acquire(
+        self,
+        acquire_task: asyncio.Future[Any],
+        pool_ref: weakref.ReferenceType[Any],
+    ) -> None:
+        self._acquire_tasks.pop(acquire_task, None)
+        self._late_acquire_tasks.pop(acquire_task, None)
+        self._handled_acquire_tasks.add(acquire_task)
+        if acquire_task.cancelled():
+            return
+        try:
+            raw_connection = acquire_task.result()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+        pool = pool_ref()
+        if pool is None or pool in self._closed_pools:
+            close_task = asyncio.create_task(_close_oracle_connection(raw_connection))
+            close_task.add_done_callback(_log_oracle_cleanup_failure)
+            return
+
+        release_task = asyncio.create_task(
+            self._release_acquired_connection(pool, raw_connection)
+        )
+        self._late_release_tasks[release_task] = pool
+        release_task.add_done_callback(self._finish_late_release)
+
+    def _finish_late_release(self, task: asyncio.Task[None]) -> None:
+        self._late_release_tasks.pop(task, None)
+        _log_oracle_cleanup_failure(task)
+
+    def _restore_pool_for_retry(self, pool: Any) -> None:
+        self._closed_pools.discard(pool)
+        if self._pool is None:
+            self._pool = pool
+
+    async def close(self, timeout: float = _ORACLE_POOL_CLOSE_TIMEOUT_SECONDS) -> None:
+        """Close the pool, forcing shutdown if checked-out work outlives timeout."""
+        async with self._open_lock:
+            async with self._pool_lifecycle_lock:
+                pool = self._pool
+                if pool is not None:
+                    self._pool = None
+                    for acquire_task, acquire_pool in tuple(
+                        self._acquire_tasks.items()
+                    ):
+                        if acquire_pool is pool:
+                            is_already_late = acquire_task in self._late_acquire_tasks
+                            self._defer_late_acquire_release(pool, acquire_task)
+                            if not is_already_late:
+                                acquire_task.cancel()
+
+            if pool is None:
+                await self._wait_for_late_pool_cleanup(timeout)
+                return
+
+            if self._has_pending_pool_cleanup(
+                pool
+            ) or self._active_connection_counts.get(id(pool), 0):
+                try:
+                    await asyncio.wait_for(
+                        self._wait_for_pool_cleanup(pool),
+                        timeout=max(0.0, float(timeout)),
+                    )
+                except TimeoutError:
+                    try:
+                        async with self._pool_lifecycle_lock:
+                            self._closed_pools.add(pool)
+                            for task, task_pool in tuple(self._acquire_tasks.items()):
+                                if task_pool is pool:
+                                    self._acquire_tasks.pop(task, None)
+                            for task, task_pool in tuple(
+                                self._late_acquire_tasks.items()
+                            ):
+                                if task_pool is pool:
+                                    self._late_acquire_tasks.pop(task, None)
+                            for task, task_pool in tuple(
+                                self._late_release_tasks.items()
+                            ):
+                                if task_pool is pool:
+                                    self._late_release_tasks.pop(task, None)
+                        await self._close_pool(pool, force=True)
+                    except (Exception, asyncio.CancelledError):
+                        self._restore_pool_for_retry(pool)
+                        raise
+                    await self._wait_for_late_pool_cleanup(timeout)
+                    return
+                except asyncio.CancelledError:
+                    self._restore_pool_for_retry(pool)
+                    raise
+
+            try:
+                await self._close_pool(pool)
+            except (Exception, asyncio.CancelledError):
+                self._restore_pool_for_retry(pool)
+                raise
+            else:
+                async with self._pool_lifecycle_lock:
+                    self._closed_pools.add(pool)
+            await self._wait_for_late_pool_cleanup(timeout)
+
+    def _has_pending_pool_cleanup(self, pool: Any) -> bool:
+        return any(
+            task_pool is pool for task_pool in self._late_acquire_tasks.values()
+        ) or any(task_pool is pool for task_pool in self._late_release_tasks.values())
+
+    async def _wait_for_pool_cleanup(self, pool: Any) -> None:
+        pool_id = id(pool)
+        while True:
+            pending = [
+                task
+                for task, task_pool in (
+                    *self._late_acquire_tasks.items(),
+                    *self._late_release_tasks.items(),
+                )
+                if task_pool is pool
+            ]
+            if pending:
+                unfinished = [task for task in pending if not task.done()]
+                if unfinished:
+                    await asyncio.wait(unfinished, return_when=asyncio.FIRST_COMPLETED)
+                else:
+                    await asyncio.sleep(0)
+                continue
+            if self._active_connection_counts.get(pool_id, 0):
+                idle_event = self._pool_idle_events.get(pool_id)
+                if idle_event is not None:
+                    await idle_event.wait()
+                    continue
+            if not self._has_pending_pool_cleanup(pool):
+                break
+
+    async def _close_pool(self, pool: Any, *, force: bool = False) -> None:
+        result = pool.close(force=force) if force else pool.close()
+        if inspect.isawaitable(result):
+            await result
 
     def get_stats(self) -> dict[str, Any]:
         """Expose compatible pool metrics without connection details."""
@@ -525,7 +972,10 @@ async def _oracle_dense_similarity_search(
                 if inspect.isawaitable(result):
                     await result
     except Exception as exc:
-        logger.exception("Oracle VECTOR retrieval failed")
+        logger.error(
+            "Oracle VECTOR retrieval failed (error_type=%s)",
+            type(exc).__name__,
+        )
         raise DBRetrievalError("Oracle VECTOR query failed", cause=exc) from exc
 
 
@@ -824,7 +1274,9 @@ async def _oracle_similarity_search_rows(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "Oracle sparse retrieval failed; returning dense results: %s", exc
+            "Oracle sparse retrieval failed; returning dense results "
+            "(error_type=%s)",
+            type(exc).__name__,
         )
         return dense_rows[:requested_limit]
     fused = _fuse_oracle_results(
@@ -1156,7 +1608,24 @@ async def oracle_rag_readiness(
                 (SELECT COUNT(*) FROM rag_chunks WHERE embedding_vector IS NOT NULL) AS vector_rows,
                 (SELECT COUNT(*) FROM rag_chunks WHERE embedding_vector IS NULL AND index_status IN ('ACTIVE', 'INDEXED')) AS missing_rows,
                 (SELECT COUNT(*) FROM rag_chunks WHERE embedding_vector IS NOT NULL AND VECTOR_DIMENSION_COUNT(embedding_vector) = :expected_dim) AS matching_dim_rows,
-                (SELECT COUNT(*) FROM user_indexes WHERE index_name = :expected_index AND status = 'VALID' AND visibility = 'VISIBLE') AS valid_index_rows,
+                (
+                    SELECT COUNT(*)
+                    FROM user_indexes i
+                    WHERE i.index_name = :expected_index
+                      AND i.table_name = 'RAG_CHUNKS'
+                      AND i.index_type = 'VECTOR'
+                      AND i.index_subtype = 'INMEMORY_NEIGHBOR_GRAPH_HNSW'
+                      AND i.status = 'VALID'
+                      AND i.visibility = 'VISIBLE'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM user_ind_columns c
+                          WHERE c.index_name = i.index_name
+                            AND c.table_name = i.table_name
+                            AND c.column_name = 'EMBEDDING_VECTOR'
+                            AND c.column_position = 1
+                      )
+                ) AS valid_index_rows,
                 (SELECT COUNT(*) FROM rag_chunks WHERE index_status IN ('ACTIVE', 'INDEXED')) AS retrievable_rows,
                 (SELECT COUNT(*) FROM rag_chunks WHERE index_status IN ('ACTIVE', 'INDEXED') AND index_version = :active_index_version) AS active_generation_rows
             FROM dual
@@ -1175,15 +1644,12 @@ async def oracle_rag_readiness(
         valid_index = int(row.get("valid_index_rows") or 0)
         retrievable = int(row.get("retrievable_rows") or 0)
         in_generation = int(row.get("active_generation_rows") or 0)
-        generation_ok = active_index_version is None or (
-            retrievable > 0 and in_generation == retrievable
-        )
+        generation_ok = active_index_version is None or in_generation == retrievable
         return {
             "ready": bool(
-                total
-                and total == vectors
-                and not missing
+                not missing
                 and matching == vectors
+                and retrievable > 0
                 and valid_index == 1
                 and generation_ok
             ),

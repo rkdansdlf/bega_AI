@@ -379,8 +379,10 @@ async def test_game_status_queries_on_real_postgres(pg_conn) -> None:
             winning_team text,
             home_pitcher text,
             away_pitcher text,
-            game_status text
+            game_status text,
+            is_dummy boolean DEFAULT false
         );
+        ALTER TABLE game ADD COLUMN IF NOT EXISTS is_dummy boolean DEFAULT false;
         TRUNCATE team_standings_daily, game, player_basic, teams, kbo_seasons CASCADE;
         INSERT INTO kbo_seasons (season_id, season_year, league_type_code)
         VALUES (260, 2026, 0);

@@ -35,7 +35,6 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, model_validator
 
 import psycopg
-from psycopg.rows import dict_row
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -45,11 +44,13 @@ from ..deps import (
     get_connection_pool,
     get_coach_llm_generator,
     require_ai_internal_token,
+    raise_baseball_connection_unavailable_if_needed,
     resolve_coach_openrouter_models,
 )
 from ..config import get_settings
 from ..agents.baseball_agent import BaseballStatisticsAgent
 from ..contracts.stream_requests import CoachAnalyzeRequest
+from ..core.baseball_query import fetch_baseball_all, fetch_baseball_one
 from ..core.coach_grounding import (
     CoachFactSheet,
     collect_numeric_tokens,
@@ -2161,10 +2162,9 @@ async def _lookup_stage_start_date(
 ) -> Optional[date_cls]:
     try:
         async with pool.connection() as conn:
-            cursor = conn.cursor(row_factory=dict_row)
-            row = await (
-                await cursor.execute(
-                    """
+            row = await fetch_baseball_one(
+                conn,
+                """
                 SELECT start_date
                 FROM kbo_seasons
                 WHERE season_year = %s
@@ -2173,27 +2173,25 @@ async def _lookup_stage_start_date(
                 ORDER BY season_id DESC
                 LIMIT 1
                 """,
-                    (season_year, league_type_code),
-                )
-            ).fetchone()
+                (season_year, league_type_code),
+            )
             if row and row.get("start_date") is not None:
                 start_date = row["start_date"]
                 if hasattr(start_date, "date"):
                     return start_date.date()
                 return start_date
 
-            fallback_row = await (
-                await cursor.execute(
-                    """
+            fallback_row = await fetch_baseball_one(
+                conn,
+                """
                 SELECT MIN(g.game_date) AS start_date
                 FROM game g
                 LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
-                WHERE COALESCE(ks.season_year, EXTRACT(YEAR FROM g.game_date)::int) = %s
+                WHERE COALESCE(ks.season_year, CAST(EXTRACT(YEAR FROM g.game_date) AS INTEGER)) = %s
                   AND COALESCE(ks.league_type_code, 0) = %s
                 """,
-                    (season_year, league_type_code),
-                )
-            ).fetchone()
+                (season_year, league_type_code),
+            )
             if fallback_row and fallback_row.get("start_date") is not None:
                 start_date = fallback_row["start_date"]
                 if hasattr(start_date, "date"):
@@ -2201,12 +2199,13 @@ async def _lookup_stage_start_date(
                 return start_date
     except Exception as exc:
         logger.warning(
-            "[Coach] Failed to look up stage start date season_year=%s league_type_code=%s: %s",
+            "[Coach] Failed to look up stage start date season_year=%s league_type_code=%s error_type=%s",
             season_year,
             league_type_code,
-            exc,
+            type(exc).__name__,
         )
-    return None
+        raise_baseball_connection_unavailable_if_needed(exc)
+        raise
 
 
 async def _has_stage_context_mismatch(
@@ -3568,7 +3567,11 @@ async def _wait_for_cache_terminal_state(
                     "status": "PENDING_STALE_TAKEOVER",
                 }
         except Exception as exc:
-            logger.warning("[Coach] Cache wait poll failed for %s: %s", cache_key, exc)
+            logger.warning(
+                "[Coach] Cache wait poll failed for %s (error_type=%s)",
+                cache_key,
+                type(exc).__name__,
+            )
             return None
         sleep_seconds = min(sleep_seconds * _BACKOFF_MULTIPLIER, _MAX_SLEEP_SECONDS)
     return None
@@ -3688,7 +3691,9 @@ async def _heartbeat_cache_lease(
             raise
         except Exception as exc:
             logger.warning(
-                "[Coach] Cache heartbeat update failed for %s: %s", cache_key, exc
+                "[Coach] Cache heartbeat update failed for %s (error_type=%s)",
+                cache_key,
+                type(exc).__name__,
             )
 
 
@@ -3904,13 +3909,13 @@ async def _generate_auto_brief_cache_background_unbounded(
         )
         logger.error(
             "[AutoBriefBG] Generation failed game_id=%s cache_key=%s "
-            "cache_state=%s error_code=%s data_quality=%s: %s",
+            "cache_state=%s error_code=%s data_quality=%s error_type=%s",
             getattr(game_evidence, "game_id", None),
             cache_key,
             "BACKGROUND_GENERATE",
             "auto_brief_bg_error",
             failed_data_quality,
-            exc,
+            type(exc).__name__,
         )
         try:
             await _store_failed_cache(
@@ -3927,9 +3932,9 @@ async def _generate_auto_brief_cache_background_unbounded(
             )
         except Exception as store_exc:
             logger.warning(
-                "[AutoBriefBG] Failed to store error state cache_key=%s: %s",
+                "[AutoBriefBG] Failed to store error state cache_key=%s error_type=%s",
                 cache_key,
-                store_exc,
+                type(store_exc).__name__,
             )
     finally:
         await _cancel_heartbeat_task(heartbeat_task)
@@ -3997,9 +4002,9 @@ async def _generate_auto_brief_cache_background(
             )
         except Exception as store_exc:  # noqa: BLE001
             logger.warning(
-                "[AutoBriefBG] Failed to store timeout state cache_key=%s: %s",
+                "[AutoBriefBG] Failed to store timeout state cache_key=%s error_type=%s",
                 cache_key,
-                store_exc,
+                type(store_exc).__name__,
             )
 
 
@@ -4255,10 +4260,10 @@ def _refresh_cache_pool_after_operational_error(
         check_pool()
     except Exception as check_exc:  # noqa: BLE001
         logger.warning(
-            "[Coach] Cache pool check failed after operational error cache_key=%s error=%s check_error=%s",
+            "[Coach] Cache pool check failed after operational error cache_key=%s error_type=%s check_error_type=%s",
             cache_key,
-            exc,
-            check_exc,
+            type(exc).__name__,
+            type(check_exc).__name__,
         )
 
 
@@ -4300,11 +4305,11 @@ async def _claim_cache_generation(
             if attempt >= COACH_CACHE_CLAIM_DB_ATTEMPTS:
                 raise
             logger.warning(
-                "[Coach] Cache claim DB connection failed; retrying cache_key=%s attempt=%s/%s error=%s",
+                "[Coach] Cache claim DB connection failed; retrying cache_key=%s attempt=%s/%s error_type=%s",
                 cache_key,
                 attempt,
                 COACH_CACHE_CLAIM_DB_ATTEMPTS,
-                exc,
+                type(exc).__name__,
             )
             _refresh_cache_pool_after_operational_error(
                 pool, cache_key=cache_key, exc=exc
@@ -4651,7 +4656,10 @@ def _normalize_cached_response(cached_data: dict) -> dict:
         logger.debug("[Coach Cache] Normalized legacy data")
         return normalized
     except Exception as e:
-        logger.warning(f"[Coach Cache] Failed to normalize legacy data: {e}")
+        logger.warning(
+            "[Coach Cache] Failed to normalize legacy data (error_type=%s)",
+            type(e).__name__,
+        )
         return cached_data
 
 
@@ -4703,21 +4711,23 @@ async def _resolve_year_from_season_id(
 
     try:
         async with pool.connection() as conn:
-            row = await (
-                await conn.execute(
-                    "SELECT season_year FROM kbo_seasons WHERE season_id = %s LIMIT 1",
-                    (normalized_season_id,),
-                )
-            ).fetchone()
+            row = await fetch_baseball_one(
+                conn,
+                "SELECT season_year FROM kbo_seasons WHERE season_id = %s LIMIT 1",
+                (normalized_season_id,),
+            )
         if not row:
             return None
-        season_year = int(row[0])
+        season_year = int(row["season_year"])
         return season_year
     except Exception as exc:
         logger.warning(
-            "[Coach Router] Failed to resolve season_id=%s: %s", season_id, exc
+            "[Coach Router] Failed to resolve season_id=%s (error_type=%s)",
+            season_id,
+            type(exc).__name__,
         )
-        return None
+        raise_baseball_connection_unavailable_if_needed(exc)
+        raise
 
 
 async def _resolve_year_from_game_context(
@@ -4730,24 +4740,27 @@ async def _resolve_year_from_game_context(
     if game_id:
         try:
             async with pool.connection() as conn:
-                row = await (
-                    await conn.execute(
-                        """
-                    SELECT COALESCE(ks.season_year, EXTRACT(YEAR FROM g.game_date)::int) AS season_year
+                row = await fetch_baseball_one(
+                    conn,
+                    """
+                    SELECT COALESCE(ks.season_year, CAST(EXTRACT(YEAR FROM g.game_date) AS INTEGER)) AS season_year
                     FROM game g
                     LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
                     WHERE g.game_id = %s
                     LIMIT 1
                     """,
-                        (game_id,),
-                    )
-                ).fetchone()
-            if row and row[0]:
-                return int(row[0])
+                    (game_id,),
+                )
+            if row and row.get("season_year"):
+                return int(row["season_year"])
         except Exception as exc:
             logger.warning(
-                "[Coach Router] Failed to resolve game_id=%s: %s", game_id, exc
+                "[Coach Router] Failed to resolve game_id=%s (error_type=%s)",
+                game_id,
+                type(exc).__name__,
             )
+            raise_baseball_connection_unavailable_if_needed(exc)
+            raise
 
         fallback_year = _parse_year_from_date_like(game_id)
         if fallback_year is not None:
@@ -4846,10 +4859,10 @@ async def _fetch_series_state(
     if not evidence.game_id or evidence.stage_label in {"REGULAR", "PRE", "UNKNOWN"}:
         return None
 
-    previous_games = list(
-        await (
-            await conn.execute(
-                """
+    previous_game_date = _parse_iso_date(evidence.game_date) or evidence.game_date
+    previous_games = await fetch_baseball_all(
+        conn,
+        """
             SELECT
                 g.game_id,
                 g.game_date,
@@ -4859,7 +4872,7 @@ async def _fetch_series_state(
                 g.away_score
             FROM game g
             LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
-            WHERE COALESCE(ks.season_year, EXTRACT(YEAR FROM g.game_date)::int) = %s
+            WHERE COALESCE(ks.season_year, CAST(EXTRACT(YEAR FROM g.game_date) AS INTEGER)) = %s
               AND COALESCE(ks.league_type_code, 0) = %s
               AND (
                 (
@@ -4881,20 +4894,17 @@ async def _fetch_series_state(
               )
             ORDER BY g.game_date ASC NULLS LAST, g.game_id ASC
             """,
-                (
-                    evidence.season_year,
-                    evidence.league_type_code,
-                    evidence.home_team_code,
-                    evidence.away_team_code,
-                    evidence.away_team_code,
-                    evidence.home_team_code,
-                    evidence.game_date,
-                    evidence.game_date,
-                    evidence.game_id,
-                ),
-            )
-        ).fetchall()
-        or []
+        (
+            evidence.season_year,
+            evidence.league_type_code,
+            evidence.home_team_code,
+            evidence.away_team_code,
+            evidence.away_team_code,
+            evidence.home_team_code,
+            previous_game_date,
+            previous_game_date,
+            evidence.game_id,
+        ),
     )
     actual_previous_games = len(previous_games)
     expected_previous_games = actual_previous_games
@@ -4910,14 +4920,11 @@ async def _fetch_series_state(
     away_team_wins = 0
     home_team_code = str(evidence.home_team_code or "").strip().upper()
     away_team_code = str(evidence.away_team_code or "").strip().upper()
-    for (
-        _,
-        _,
-        db_home_team_code,
-        db_away_team_code,
-        home_score,
-        away_score,
-    ) in previous_games[:confirmed_previous_games]:
+    for previous_game in previous_games[:confirmed_previous_games]:
+        db_home_team_code = previous_game.get("home_team_code")
+        db_away_team_code = previous_game.get("away_team_code")
+        home_score = previous_game.get("home_score")
+        away_score = previous_game.get("away_score")
         if home_score is None or away_score is None or home_score == away_score:
             continue
         winner_code = (
@@ -5130,10 +5137,9 @@ async def _collect_game_evidence(
     try:
         league_context = payload.league_context or {}
         async with pool.connection() as conn:
-            cursor = conn.cursor(row_factory=dict_row)
-            game_row = await (
-                await cursor.execute(
-                    """
+            game_row = await fetch_baseball_one(
+                conn,
+                """
                 SELECT
                     g.game_id,
                     g.game_date,
@@ -5145,7 +5151,7 @@ async def _collect_game_evidence(
                     g.season_id,
                     g.home_score,
                     g.away_score,
-                    COALESCE(ks.season_year, EXTRACT(YEAR FROM g.game_date)::int) AS season_year,
+                    COALESCE(ks.season_year, CAST(EXTRACT(YEAR FROM g.game_date) AS INTEGER)) AS season_year,
                     COALESCE(ks.league_type_code, 0) AS league_type_code,
                     gm.stadium_name,
                     gm.start_time,
@@ -5156,9 +5162,8 @@ async def _collect_game_evidence(
                 WHERE g.game_id = %s
                 LIMIT 1
                 """,
-                    (payload.game_id,),
-                )
-            ).fetchone()
+                (payload.game_id,),
+            )
 
             if not game_row:
                 return fallback
@@ -5270,19 +5275,19 @@ async def _collect_game_evidence(
                 weather=_normalize_name_token(game_row.get("weather")),
             )
 
-            lineup_rows = await (
-                await cursor.execute(
-                    """
+            lineup_rows = await fetch_baseball_all(
+                conn,
+                """
                 SELECT team_code, player_name, batting_order, is_starter
                 FROM game_lineups
                 WHERE game_id = %s
-                  AND COALESCE(is_starter, true) = true
                 ORDER BY team_code, batting_order ASC NULLS LAST, player_name ASC
                 """,
-                    (payload.game_id,),
-                )
-            ).fetchall()
+                (payload.game_id,),
+            )
             for lineup_row in lineup_rows or []:
+                if not _is_starter_flag(lineup_row.get("is_starter")):
+                    continue
                 team_code = team_resolver.resolve_canonical(
                     lineup_row["team_code"], evidence.season_year
                 )
@@ -5297,18 +5302,17 @@ async def _collect_game_evidence(
                 evidence.home_lineup or evidence.away_lineup
             ) or bool(league_context.get("lineup_announced"))
 
-            summary_rows = await (
-                await cursor.execute(
-                    """
+            summary_rows = await fetch_baseball_all(
+                conn,
+                """
                 SELECT summary_type, player_name, detail_text
                 FROM game_summary
                 WHERE game_id = %s
                 ORDER BY id ASC
                 LIMIT 30
                 """,
-                    (payload.game_id,),
-                )
-            ).fetchall()
+                (payload.game_id,),
+            )
             evidence.summary_items = _format_game_summary_items(summary_rows or [])
 
             evidence.series_state = _reconcile_series_state_with_hint(
@@ -5320,9 +5324,20 @@ async def _collect_game_evidence(
             return evidence
     except Exception as exc:
         logger.warning(
-            "[Coach] Failed to collect game evidence for %s: %s", payload.game_id, exc
+            "[Coach] Failed to collect game evidence for %s (error_type=%s)",
+            payload.game_id,
+            type(exc).__name__,
         )
-        return fallback
+        raise_baseball_connection_unavailable_if_needed(exc)
+        raise
+
+
+def _is_starter_flag(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().upper() in {"1", "T", "TRUE", "Y", "YES"}
+    return value is True or value == 1
 
 
 def _build_effective_league_context(
@@ -11087,12 +11102,15 @@ async def _execute_coach_tools_parallel(
                     tool_results[team_key] = compressed
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "[CoachPayloadCompress] %s compression failed: %s — keeping original",
+                        "[CoachPayloadCompress] %s compression failed (error_type=%s) — keeping original",
                         team_key,
-                        exc,
+                        type(exc).__name__,
                     )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[CoachPayloadCompress] compression skipped: %s", exc)
+            logger.warning(
+                "[CoachPayloadCompress] compression skipped (error_type=%s)",
+                type(exc).__name__,
+            )
 
     # 레거시 구조 호환성 유지 (단일 팀 분석 요청 시)
     if not away_team_id:
@@ -13135,11 +13153,11 @@ async def analyze_team(
                     except Exception as llm_exc:  # noqa: BLE001
                         latency_tracker.mark_llm_complete()
                         logger.warning(
-                            "[Coach] LLM failed on attempt=%d cache_key=%s elapsed_sec=%.2f error=%s",
+                            "[Coach] LLM failed on attempt=%d cache_key=%s elapsed_sec=%.2f error_type=%s",
                             attempt,
                             cache_key,
                             perf_counter() - attempt_started,
-                            llm_exc,
+                            type(llm_exc).__name__,
                         )
                         llm_error_code = _cache_error_code_from_exception(llm_exc)
                         if llm_error_code != COACH_INTERNAL_ERROR_CODE:
@@ -13166,14 +13184,15 @@ async def analyze_team(
                     )
 
                     if not parsed_response:
+                        parse_error_code = _cache_error_code_from_parse_meta(parse_meta)
                         logger.warning(
-                            "[Coach] Parse failed on attempt=%d cache_key=%s elapsed_sec=%.2f error=%s",
+                            "[Coach] Parse failed on attempt=%d cache_key=%s "
+                            "elapsed_sec=%.2f error_code=%s",
                             attempt,
                             cache_key,
                             perf_counter() - attempt_started,
-                            parse_error,
+                            parse_error_code,
                         )
-                        parse_error_code = _cache_error_code_from_parse_meta(parse_meta)
                         if parse_error_code != COACH_INTERNAL_ERROR_CODE:
                             failure_reasons.append(parse_error_code)
                         failure_reasons.append("llm_parse_failed")
@@ -13689,15 +13708,15 @@ async def analyze_team(
                         )
                 except Exception as cancel_exc:  # noqa: BLE001
                     logger.warning(
-                        "[Coach] Failed to persist cancelled stream state for %s: %s",
+                        "[Coach] Failed to persist cancelled stream state for %s (error_type=%s)",
                         cache_key,
-                        cancel_exc,
+                        type(cancel_exc).__name__,
                     )
                 raise
             except Exception as e:
-                logger.exception(
+                logger.error(
                     "[Coach Streaming Error] game_id=%s resolved_cache_key=%s expected_cache_key=%s prompt_version=%s "
-                    "starter_signature=%s lineup_signature=%s attempt_count=%s gate=exception",
+                    "starter_signature=%s lineup_signature=%s attempt_count=%s gate=exception error_type=%s",
                     game_evidence.game_id,
                     cache_key,
                     expected_cache_key,
@@ -13705,6 +13724,7 @@ async def analyze_team(
                     starter_signature,
                     lineup_signature,
                     cache_attempt_count,
+                    type(e).__name__,
                 )
                 masked_error_code = _cache_error_code_from_exception(e)
                 retryable_failure = _is_retryable_cache_error_code(masked_error_code)
@@ -13809,9 +13829,9 @@ async def analyze_team(
         raise
     except Exception as e:
         logger.error(
-            "[Coach Router] Error after %.2fs: %s",
+            "[Coach Router] Error after %.2fs (error_type=%s)",
             perf_counter() - route_prepare_started,
-            e,
+            type(e).__name__,
         )
         raise HTTPException(status_code=500, detail=COACH_INTERNAL_ERROR_CODE)
 
@@ -13934,10 +13954,10 @@ async def analyze_team_legacy(
 
                 yield {"event": "done", "data": "[DONE]"}
             except Exception as e:
-                logger.error(f"[Coach Legacy Streaming Error] {e}")
-                import traceback
-
-                logger.error(traceback.format_exc())
+                logger.error(
+                    "[Coach Legacy Streaming Error] error_type=%s",
+                    type(e).__name__,
+                )
                 yield {
                     "event": "error",
                     "data": json.dumps(
@@ -13961,5 +13981,5 @@ async def analyze_team_legacy(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"[Coach Router Legacy] Error: {e}")
+        logger.error("[Coach Router Legacy] Error (error_type=%s)", type(e).__name__)
         raise HTTPException(status_code=500, detail=COACH_INTERNAL_ERROR_CODE)

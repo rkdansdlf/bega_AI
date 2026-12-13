@@ -24,6 +24,16 @@ def require_ai_internal_token(
     x_internal_api_key: str = Header(default="", alias="X-Internal-Api-Key"),
     authorization: str = Header(default="", alias="Authorization"),
 ) -> None:
+    request_scope = getattr(request, "scope", None)
+    request_state = (
+        request_scope.get("state") if isinstance(request_scope, dict) else None
+    )
+    if (
+        isinstance(request_state, dict)
+        and request_state.get("_ai_chat_admission_checked") is True
+    ):
+        return
+
     settings = get_settings()
     expected_token = (getattr(settings, "resolved_ai_internal_token", "") or "").strip()
     endpoint = request.url.path if request is not None else "unknown"
