@@ -10,25 +10,36 @@ from app.config import get_settings
 from app.internal_auth import require_ai_internal_token
 
 
-def _iter_api_routes(app) -> list[tuple[str, APIRoute]]:
+def _iter_api_routes(app) -> list[tuple[str, APIRoute, list]]:
     try:
         from fastapi.routing import iter_route_contexts
     except ImportError:
         iter_route_contexts = None
 
     if iter_route_contexts is not None:
-        return [
-            (ctx.path or ctx.route.path, ctx.route)
-            for ctx in iter_route_contexts(app.routes)
-            if isinstance(ctx.route, APIRoute)
-        ]
+        items = []
+        for ctx in iter_route_contexts(app.routes):
+            if not isinstance(ctx.route, APIRoute):
+                continue
+            dep_calls = []
+            for dep in getattr(ctx, "dependencies", ()) or ():
+                dep_call = getattr(dep, "dependency", None)
+                if dep_call is not None:
+                    dep_calls.append(dep_call)
+            dep_calls.extend(dep.call for dep in ctx.route.dependant.dependencies)
+            items.append((ctx.path or ctx.route.path, ctx.route, dep_calls))
+        return items
 
-    return [(route.path, route) for route in app.routes if isinstance(route, APIRoute)]
+    return [
+        (route.path, route, [dep.call for dep in route.dependant.dependencies])
+        for route in app.routes
+        if isinstance(route, APIRoute)
+    ]
 
 
 def _route_paths(app) -> set[str]:
     paths = {getattr(route, "path", "") for route in app.routes}
-    paths.update(path for path, _route in _iter_api_routes(app))
+    paths.update(path for path, _route, _deps in _iter_api_routes(app))
     return paths
 
 
@@ -216,23 +227,21 @@ def test_create_app_registers_every_business_router_with_internal_auth(monkeypat
         if router is not main_module.chat_stream.router
     )
     assembled_chat_routes = [
-        (path, route)
-        for path, route in _iter_api_routes(app)
+        (path, route, dep_calls)
+        for path, route, dep_calls in _iter_api_routes(app)
         if path.startswith("/ai/chat/")
     ]
     assert assembled_chat_routes
     assert all(
-        require_ai_internal_token
-        in [dependency.call for dependency in route.dependant.dependencies]
-        for _path, route in assembled_chat_routes
+        require_ai_internal_token in dep_calls
+        for _path, _route, dep_calls in assembled_chat_routes
     )
     for target_path in ("/ai/chat/completion", "/ai/chat/stream"):
-        route = next(
-            route
-            for path, route in assembled_chat_routes
+        dependencies = next(
+            dep_calls
+            for path, route, dep_calls in assembled_chat_routes
             if path == target_path and "POST" in route.methods
         )
-        dependencies = [dependency.call for dependency in route.dependant.dependencies]
         assert dependencies[:4] == [
             main_module.chat_stream.rate_limit_chat_dependency,
             require_ai_internal_token,

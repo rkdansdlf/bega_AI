@@ -599,29 +599,38 @@ def test_assembled_chat_routes_preserve_admission_order_and_cache_auth(
         iter_route_contexts = None
 
     if iter_route_contexts is not None:
-        api_routes = [
-            (ctx.path or ctx.route.path, ctx.route)
-            for ctx in iter_route_contexts(app.routes)
-            if isinstance(ctx.route, APIRoute)
-        ]
+        api_routes = []
+        for ctx in iter_route_contexts(app.routes):
+            if not isinstance(ctx.route, APIRoute):
+                continue
+            dep_calls = []
+            for dep in getattr(ctx, "dependencies", ()) or ():
+                dep_call = getattr(dep, "dependency", None)
+                if dep_call is not None:
+                    dep_calls.append(dep_call)
+            dep_calls.extend(dep.call for dep in ctx.route.dependant.dependencies)
+            api_routes.append((ctx.path or ctx.route.path, ctx.route, dep_calls))
     else:
         api_routes = [
-            (route.path, route) for route in app.routes if isinstance(route, APIRoute)
+            (route.path, route, [dep.call for dep in route.dependant.dependencies])
+            for route in app.routes
+            if isinstance(route, APIRoute)
         ]
 
     routes = {
-        (method, path): route
-        for path, route in api_routes
+        (method, path): dep_calls
+        for path, route, dep_calls in api_routes
         for method in route.methods or ()
     }
     chat_routes = {
-        path: route for path, route in api_routes if path.startswith("/ai/chat/")
+        path: dep_calls
+        for path, _route, dep_calls in api_routes
+        if path.startswith("/ai/chat/")
     }
     assert chat_routes
     assert all(
-        chat_stream.require_ai_internal_token
-        in [dependency.call for dependency in route.dependant.dependencies]
-        for route in chat_routes.values()
+        chat_stream.require_ai_internal_token in dep_calls
+        for dep_calls in chat_routes.values()
     )
 
     expected = [
@@ -632,16 +641,9 @@ def test_assembled_chat_routes_preserve_admission_order_and_cache_auth(
     ]
 
     for path in ("/ai/chat/completion", "/ai/chat/stream"):
-        route = routes[("POST", path)]
-        assert [
-            dependency.call for dependency in route.dependant.dependencies
-        ] == expected
+        assert routes[("POST", path)] == expected
 
-    get_stream_dependencies = [
-        dependency.call
-        for dependency in routes[("GET", "/ai/chat/stream")].dependant.dependencies
-    ]
-    assert get_stream_dependencies == [
+    assert routes[("GET", "/ai/chat/stream")] == [
         chat_stream.rate_limit_chat_dependency,
         chat_stream.require_ai_internal_token,
         chat_stream._get_chat_agent,
@@ -652,10 +654,7 @@ def test_assembled_chat_routes_preserve_admission_order_and_cache_auth(
         ("/ai/chat/cache", "DELETE"),
         ("/ai/chat/cache/{cache_key}", "DELETE"),
     ):
-        dependencies = [
-            dependency.call
-            for dependency in routes[(method, path)].dependant.dependencies
-        ]
+        dependencies = routes[(method, path)]
         assert chat_stream.require_ai_internal_token in dependencies
         assert chat_stream._require_chat_cache_admin in dependencies
 

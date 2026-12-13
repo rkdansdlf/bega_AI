@@ -1650,6 +1650,11 @@ class DatabaseQueryTool:
                         if is_oracle_baseball_connection(self.connection)
                         else "AND g.is_dummy IS NOT TRUE"
                     )
+                    mock_game_condition = (
+                        "AND g.game_id NOT LIKE 'MOCK%'"
+                        if is_oracle_baseball_connection(self.connection)
+                        else "AND g.game_id NOT LIKE 'MOCK%%'"
+                    )
                     completed_status_condition = f"AND {completed_game_status_sql('g')}"
                     base_conditions = """
                         WHERE COALESCE(
@@ -1662,10 +1667,11 @@ class DatabaseQueryTool:
                           AND g.away_score IS NOT NULL
                           AND t.franchise_id IS NOT NULL
                           {not_dummy_condition}
-                          AND g.game_id NOT LIKE 'MOCK%'
+                          {mock_game_condition}
                     """.format(
                         completed_status_condition=completed_status_condition,
                         not_dummy_condition=not_dummy_condition,
+                        mock_game_condition=mock_game_condition,
                     )
                     team_filter_condition = ""
                     params = [year]

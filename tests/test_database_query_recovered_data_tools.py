@@ -65,9 +65,13 @@ class _AsyncSQLiteCursor:
 
     async def execute(self, query: str, params: tuple) -> None:
         self._query_log.append(query)
-        sqlite_query = query.replace("%s", "?").replace(
-            "EXTRACT(YEAR FROM g.game_date)",
-            "CAST(SUBSTR(g.game_date, 1, 4) AS INTEGER)",
+        sqlite_query = (
+            query.replace("%s", "?")
+            .replace("%%", "%")
+            .replace(
+                "EXTRACT(YEAR FROM g.game_date)",
+                "CAST(SUBSTR(g.game_date, 1, 4) AS INTEGER)",
+            )
         )
         self._cursor.execute(sqlite_query, params)
 
@@ -378,7 +382,7 @@ def test_home_win_rate_leaderboard_uses_season_schema_and_counts_decided_games()
             in compact_query
         )
         assert "g.is_dummy IS NOT TRUE" in compact_query
-        assert "g.game_id NOT LIKE 'MOCK%'" in compact_query
+        assert "g.game_id NOT LIKE 'MOCK%%'" in compact_query
         assert "COUNT(*) OVER() AS total_qualified_teams" in compact_query
         assert "g.season =" not in compact_query
         assert "g.status IN" not in compact_query
