@@ -6,6 +6,7 @@
 """
 
 import logging
+from datetime import date
 from typing import Dict, List, Any, Optional, TYPE_CHECKING
 import psycopg
 from psycopg.rows import dict_row
@@ -32,6 +33,19 @@ from app.tools.team_mapping_snapshot import (
 )
 
 logger = logging.getLogger(__name__)
+
+MAX_SCHEDULE_RANGE_DAYS = 31
+MAX_SCHEDULE_RESULTS = 500
+
+
+def parse_strict_iso_date(value: Any) -> Optional[date]:
+    if not isinstance(value, str) or len(value) != 10:
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == value else None
 
 
 class GameQueryTool:
@@ -403,7 +417,7 @@ class GameQueryTool:
             )
 
         except Exception as e:
-            logger.error(f"[GameQuery] Box score query error: {e}")
+            logger.error(f"[GameQuery] Box score query error: {type(e).__name__}")
             result["error"] = f"박스스코어 조회 오류: {e}"
         finally:
             if "cursor" in locals():
@@ -432,6 +446,12 @@ class GameQueryTool:
             "total_games": 0,
             "error": None,
         }
+
+        if parse_strict_iso_date(date) is None:
+            result["error"] = (
+                "INVALID_GAME_DATE: date must be a valid YYYY-MM-DD calendar date."
+            )
+            return result
 
         try:
             await self._ensure_team_mappings_loaded()
@@ -479,7 +499,7 @@ class GameQueryTool:
                 logger.warning(f"[GameQuery] No games found on {date}")
 
         except Exception as e:
-            logger.error(f"[GameQuery] Date query error: {e}")
+            logger.error(f"[GameQuery] Date query error: {type(e).__name__}")
             result["error"] = f"날짜별 경기 조회 오류: {e}"
         finally:
             if "cursor" in locals():
@@ -583,7 +603,7 @@ class GameQueryTool:
                 )
 
         except Exception as e:
-            logger.error(f"[GameQuery] Recent games query error: {e}")
+            logger.error(f"[GameQuery] Recent games query error: {type(e).__name__}")
             result["error"] = f"최근 경기 조회 오류: {e}"
         finally:
             if "cursor" in locals():
@@ -726,7 +746,7 @@ class GameQueryTool:
                 logger.warning(f"[GameQuery] No head-to-head games found")
 
         except Exception as e:
-            logger.error(f"[GameQuery] Head-to-head query error: {e}")
+            logger.error(f"[GameQuery] Head-to-head query error: {type(e).__name__}")
             result["error"] = f"팀 간 대결 기록 조회 오류: {e}"
         finally:
             if "cursor" in locals():
@@ -746,12 +766,8 @@ class GameQueryTool:
             team: 특정 팀의 일정만 조회 (선택적)
 
         Returns:
-            경기 일정 목록
+            최대 500건의 경기 일정 목록과 초과 결과 여부
         """
-        logger.info(
-            f"[GameQuery] Schedule query: {start_date} to {end_date}, Team: {team}"
-        )
-
         result = {
             "start_date": start_date,
             "end_date": end_date,
@@ -759,8 +775,47 @@ class GameQueryTool:
             "games": [],
             "found": False,
             "total_games": 0,
+            "truncated": False,
             "error": None,
         }
+
+        parsed_dates: list[date] = []
+        for value in (start_date, end_date):
+            if not isinstance(value, str) or len(value) != 10:
+                result["error"] = (
+                    "INVALID_SCHEDULE_RANGE: start_date and end_date must use YYYY-MM-DD."
+                )
+                return result
+            try:
+                parsed = date.fromisoformat(value)
+            except ValueError:
+                result["error"] = (
+                    "INVALID_SCHEDULE_RANGE: start_date and end_date must use valid YYYY-MM-DD dates."
+                )
+                return result
+            if parsed.isoformat() != value:
+                result["error"] = (
+                    "INVALID_SCHEDULE_RANGE: start_date and end_date must use YYYY-MM-DD."
+                )
+                return result
+            parsed_dates.append(parsed)
+
+        start_day, end_day = parsed_dates
+        if start_day > end_day:
+            result["error"] = (
+                "INVALID_SCHEDULE_RANGE: start_date must not be after end_date."
+            )
+            return result
+        if (end_day - start_day).days + 1 > MAX_SCHEDULE_RANGE_DAYS:
+            result["error"] = (
+                "SCHEDULE_RANGE_TOO_WIDE: date range must not exceed "
+                f"{MAX_SCHEDULE_RANGE_DAYS} calendar days."
+            )
+            return result
+
+        logger.info(
+            f"[GameQuery] Schedule query: {start_date} to {end_date}, Team: {team}"
+        )
 
         try:
             await self._ensure_team_mappings_loaded()
@@ -790,11 +845,14 @@ class GameQueryTool:
                     g.winning_team
                 FROM game g
                 WHERE {" AND ".join(where_conditions)}
-                ORDER BY g.game_date, g.game_id;
+                ORDER BY g.game_date, g.game_id
+                {dialect.limit(MAX_SCHEDULE_RESULTS + 1)};
             """
 
             await cursor.execute(query, dialect.execute_args())
-            games = await self._fetchall_dicts(cursor)
+            fetched_games = await self._fetchall_dicts(cursor)
+            result["truncated"] = len(fetched_games) > MAX_SCHEDULE_RESULTS
+            games = fetched_games[:MAX_SCHEDULE_RESULTS]
 
             if games:
                 result["games"] = [
@@ -802,12 +860,16 @@ class GameQueryTool:
                 ]
                 result["found"] = True
                 result["total_games"] = len(games)
-                logger.info(f"[GameQuery] Found {len(games)} scheduled games")
+                logger.info(
+                    "[GameQuery] Found %d scheduled games%s",
+                    len(games),
+                    " (results truncated)" if result["truncated"] else "",
+                )
             else:
                 logger.warning(f"[GameQuery] No scheduled games found in the period")
 
         except Exception as e:
-            logger.error(f"[GameQuery] Schedule query error: {e}")
+            logger.error(f"[GameQuery] Schedule query error: {type(e).__name__}")
             result["error"] = f"경기 일정 조회 오류: {e}"
         finally:
             if "cursor" in locals():
@@ -997,7 +1059,7 @@ class GameQueryTool:
                 )
 
         except Exception as e:
-            logger.error(f"[GameQuery] Final game date query error: {e}")
+            logger.error(f"[GameQuery] Final game date query error: {type(e).__name__}")
             result["error"] = f"마지막 경기 날짜 조회 오류: {e}"
         finally:
             if "cursor" in locals():
@@ -1009,8 +1071,7 @@ class GameQueryTool:
         self, player_name: str, date: str = None, recent_games: int = 5
     ) -> Dict[str, Any]:
         """
-        특정 선수의 개별 경기 성적을 조회합니다.
-        [실제 구현] 이 함수는 GET /player/info/{id} API와 연동되어야 합니다.
+        내부 경기별 선수 성적 데이터가 없어 수동 데이터 필요 계약을 반환합니다.
 
         Args:
             player_name: 선수명
@@ -1018,80 +1079,27 @@ class GameQueryTool:
             recent_games: 최근 N경기 (기본값: 5)
 
         Returns:
-            선수별 경기 성적
+            선수별 경기 성적 조회에 필요한 운영자 데이터 계약
         """
         logger.info(
             f"[GameQuery] Player game performance: {player_name}, Date: {date}, Recent: {recent_games}"
         )
 
-        # NOTE: 이것은 모의 데이터입니다. 실제로는 API를 호출하여
-        #       선수의 최근 경기 기록, 당일 라인업 포함 여부 등을 가져와야 합니다.
-
-        result = {
+        message = (
+            "MANUAL_BASEBALL_DATA_REQUIRED: 신뢰된 내부 데이터로 선수 ID 또는 명확한 선수명, "
+            "경기 ID와 기준일, 조회 기간, 타격·투구 기록, 라인업 기준일을 제공해 주세요."
+        )
+        return {
             "player_name": player_name,
             "date_filter": date,
-            "is_in_lineup_today": True,  # 모의 데이터
+            "recent_games": recent_games,
+            "is_in_lineup_today": None,
             "performances": [],
             "found": False,
             "total_games": 0,
-            "error": None,
-            "message": "",
+            "error": "MANUAL_BASEBALL_DATA_REQUIRED",
+            "message": message,
         }
-
-        # '안현민' 선수에 대한 모의 데이터 생성
-        if "안현민" in player_name:
-            result["found"] = True
-            result["total_games"] = 5
-            result["performances"] = [
-                {
-                    "date": "2025-10-01",
-                    "opponent": "LG",
-                    "at_bats": 4,
-                    "hits": 2,
-                    "home_runs": 1,
-                    "rbi": 3,
-                },
-                {
-                    "date": "2025-09-29",
-                    "opponent": "SSG",
-                    "at_bats": 5,
-                    "hits": 3,
-                    "home_runs": 0,
-                    "rbi": 1,
-                },
-                {
-                    "date": "2025-09-28",
-                    "opponent": "NC",
-                    "at_bats": 3,
-                    "hits": 1,
-                    "home_runs": 0,
-                    "rbi": 0,
-                },
-                {
-                    "date": "2025-09-27",
-                    "opponent": "두산",
-                    "at_bats": 4,
-                    "hits": 0,
-                    "home_runs": 0,
-                    "rbi": 0,
-                },
-                {
-                    "date": "2025-09-25",
-                    "opponent": "KIA",
-                    "at_bats": 4,
-                    "hits": 2,
-                    "home_runs": 1,
-                    "rbi": 2,
-                },
-            ]
-            logger.info(f"Returned mock performance data for {player_name}")
-        else:
-            result["message"] = (
-                f"'{player_name}' 선수의 최근 경기 성적을 찾을 수 없습니다."
-            )
-            logger.warning(f"No mock performance data available for {player_name}")
-
-        return result
 
     async def get_game_lineup(
         self, game_id: str = None, date: str = None, team_name: str = None
@@ -1195,7 +1203,7 @@ class GameQueryTool:
                 logger.warning(f"[GameQuery] No lineup found for game {game_id}")
 
         except Exception as e:
-            logger.error(f"[GameQuery] Lineup query error: {e}")
+            logger.error(f"[GameQuery] Lineup query error: {type(e).__name__}")
             result["error"] = f"라인업 조회 오류: {e}"
         finally:
             if "cursor" in locals():
@@ -1212,7 +1220,7 @@ class GameQueryTool:
         Args:
             team_name: 팀명
             year: 시즌 년도
-            league_type: 'regular_season' 또는 'korean_series' 등
+            league_type: 'regular_season', 'korean_series', 'all' 중 조회 범위
 
         Returns:
             팀의 마지막 경기 날짜 정보
@@ -1247,11 +1255,17 @@ class GameQueryTool:
         result["team_id"] = normalized_team
 
         try:
+            league_code_map = {"regular_season": 0, "korean_series": 5}
+            if league_type != "all" and league_type not in league_code_map:
+                result["error"] = "unsupported_league_type"
+                result["reason"] = "unsupported_league_type"
+                self._record_team_query_result(
+                    "get_team_last_game_date", team_name, year, result
+                )
+                return result
+
             await self._ensure_team_mappings_loaded()
             cursor = await self._cursor()
-
-            # 리그 타입 코드 매핑
-            league_code_map = {"regular_season": 0, "korean_series": 5}
 
             logger.info(
                 "[GameQuery] team_resolution input_team=%s resolved_canonical=%s variants=%s query_mode=%s",
@@ -1261,63 +1275,61 @@ class GameQueryTool:
                 self.team_resolver.query_mode,
             )
 
-            row = None
-            resolved_scope = league_type
-            league_code = league_code_map.get(league_type)
+            dialect = self._dialect()
+            conditions = [f"ks.season_year = {dialect.bind(year)}"]
+            if league_type != "all":
+                conditions.append(
+                    f"ks.league_type_code = {dialect.bind(league_code_map[league_type])}"
+                )
+            conditions.append(
+                f"({dialect.in_any('g.home_team', team_variants)} "
+                f"OR {dialect.in_any('g.away_team', team_variants)})"
+            )
+            conditions.append(completed_game_status_sql("g"))
 
-            if league_code is not None:
-                scoped_dialect = self._dialect()
-                scoped_query = f"""
-                    SELECT MAX(g.game_date) as last_game_date
-                    FROM game g
-                    LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
-                    WHERE ks.season_year = {scoped_dialect.bind(year)}
-                      AND ks.league_type_code = {scoped_dialect.bind(league_code)}
-                      AND ({scoped_dialect.in_any("g.home_team", team_variants)}
-                           OR {scoped_dialect.in_any("g.away_team", team_variants)})
-                      AND {completed_game_status_sql("g")};
-                """
-                await cursor.execute(scoped_query, scoped_dialect.execute_args())
-                row = await self._fetchone_dict(cursor)
+            query = f"""
+                SELECT g.game_id, g.game_date, g.home_team, g.away_team,
+                       g.home_score, g.away_score, g.game_status, g.stadium,
+                       ks.league_type_code
+                FROM game g
+                LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
+                WHERE {' AND '.join(conditions)}
+                ORDER BY g.game_date DESC, g.game_id DESC
+                {dialect.limit(1)};
+            """
+            await cursor.execute(query, dialect.execute_args())
+            row = await self._fetchone_dict(cursor)
 
-            if (not row or not row["last_game_date"]) and league_type != "all":
+            if row and row.get("game_date") and row.get("league_type_code") is not None:
+                game = dict(row)
+                game_date = game["game_date"]
+                if hasattr(game_date, "strftime"):
+                    game_date = game_date.strftime("%Y-%m-%d")
+                else:
+                    game_date = str(game_date)[:10]
+                game["game_date"] = game_date
+                result["last_game_date"] = game_date
+                result["league_type_code"] = game.get("league_type_code")
+                result["resolved_league_type"] = league_type
+                result["game"] = game
+                result["found"] = True
                 logger.info(
-                    "[GameQuery] No scoped last game for %s in %s (%s). Falling back to any completed game in season.",
+                    "[GameQuery] Found last game for %s: %s (requested_scope=%s, actual_code=%s)",
+                    team_name,
+                    game_date,
+                    league_type,
+                    result["league_type_code"],
+                )
+            else:
+                logger.warning(
+                    "[GameQuery] No last game found for %s in %s %s",
                     team_name,
                     year,
                     league_type,
                 )
-                all_games_dialect = self._dialect()
-                all_games_query = f"""
-                    SELECT MAX(g.game_date) as last_game_date
-                    FROM game g
-                    LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
-                    WHERE ks.season_year = {all_games_dialect.bind(year)}
-                      AND ({all_games_dialect.in_any("g.home_team", team_variants)}
-                           OR {all_games_dialect.in_any("g.away_team", team_variants)})
-                      AND {completed_game_status_sql("g")};
-                """
-                await cursor.execute(all_games_query, all_games_dialect.execute_args())
-                row = await self._fetchone_dict(cursor)
-                resolved_scope = "all"
-
-            if row and row["last_game_date"]:
-                result["last_game_date"] = row["last_game_date"].strftime("%Y-%m-%d")
-                result["found"] = True
-                result["resolved_league_type"] = resolved_scope
-                logger.info(
-                    "[GameQuery] Found last game for %s: %s (scope=%s)",
-                    team_name,
-                    result["last_game_date"],
-                    resolved_scope,
-                )
-            else:
-                logger.warning(
-                    f"[GameQuery] No last game found for {team_name} in {year} {league_type}"
-                )
 
         except Exception as e:
-            logger.error(f"[GameQuery] Team last game query error: {e}")
+            logger.error(f"[GameQuery] Team last game query error: {type(e).__name__}")
             result["error"] = str(e)
         finally:
             if "cursor" in locals():
@@ -1388,7 +1400,7 @@ class GameQueryTool:
                 logger.warning(f"[GameQuery] No matching games found")
 
         except Exception as e:
-            logger.error(f"[GameQuery] Validation error: {e}")
+            logger.error(f"[GameQuery] Validation error: {type(e).__name__}")
             result["error"] = f"경기 검증 오류: {e}"
         finally:
             if "cursor" in locals():
@@ -1435,7 +1447,7 @@ class GameQueryTool:
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[GameQuery] head_to_head fetch failed for matchup payload: %s",
-                exc,
+                type(exc).__name__,
             )
 
         # head-to-head summary 텍스트 추출 (구조에 따라 다양한 키)
@@ -1469,7 +1481,7 @@ class GameQueryTool:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "[GameQuery] clutch_moments fetch failed for matchup payload: %s",
-                    exc,
+                    type(exc).__name__,
                 )
                 clutch_raw = {}
 

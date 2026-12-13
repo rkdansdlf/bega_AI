@@ -19,7 +19,7 @@ sys.path.insert(0, str(project_root))
 
 from dotenv import load_dotenv
 
-from app.config import explicit_env_only_enabled
+from app.config import explicit_env_only_enabled, get_settings
 
 if not explicit_env_only_enabled():
     load_dotenv()
@@ -133,7 +133,6 @@ def main():
         supabase_url=args.supabase_url.strip(),
     )
     try:
-        from app.config import Settings
         from app.core.embeddings import embed_texts
         from app.core.retrieval import similarity_search as postgres_search
     except ModuleNotFoundError as exc:
@@ -151,7 +150,7 @@ def main():
 
     # 임베딩 생성 (공통)
     print("\n임베딩 생성 중...")
-    settings = Settings()
+    settings = get_settings()
     start = time.time()
     embeddings = embed_texts(TEST_QUERIES, settings)
     embedding_time = time.time() - start

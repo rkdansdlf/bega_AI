@@ -72,7 +72,6 @@ INDEX_STATUS_COLUMN_EXISTS_SQL = """EXISTS(
       AND attnum > 0
       AND NOT attisdropped
 )"""
-
 # 감지된 벡터 인덱스 타입 캐시 (프로세스 수명 동안 유효, "hnsw" 또는 "ivfflat")
 # AI_VECTOR_INDEX=auto 모드에서 최초 쿼리 시 pg_indexes를 조회한 후 캐싱한다.
 # 인덱스 변경 시 서비스 재시작 필요.
@@ -138,7 +137,8 @@ async def _detect_active_index(conn: psycopg.AsyncConnection) -> str:
         )
     except Exception as exc:
         logger.debug(
-            "[VectorIndex] auto-detect failed (%s); defaulting to ivfflat.", exc
+            "[VectorIndex] auto-detect failed (error_type=%s); defaulting to ivfflat.",
+            type(exc).__name__,
         )
         _detected_vector_index = "ivfflat"
     return _detected_vector_index  # type: ignore[return-value]
@@ -221,6 +221,33 @@ async def _resolve_physical_generation(conn: Any, settings: Settings) -> Any:
             "[Search] active generation %s has no ready ANN index; queries will "
             "scan sequentially",
             generation.generation_id,
+        )
+    return generation
+
+
+async def resolve_retrieval_generation(conn: Any, settings: Settings) -> Any | None:
+    """Resolve the generation every PostgreSQL retrieval path must honor."""
+    physical = await _resolve_physical_generation(conn, settings)
+    if physical is not None:
+        return physical
+    if not bool(getattr(settings, "rag_generation_gate_enabled", False)):
+        return None
+
+    try:
+        generation = await _pinned_for_request(
+            "gate_generation",
+            lambda: get_active_generation(
+                conn,
+                ttl=getattr(settings, "rag_generation_cache_ttl_s", None),
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - registry absent/unreadable
+        raise RetrievalContractViolation(
+            "The active generation could not be resolved while the RAG gate is enabled"
+        ) from exc
+    if generation is None:
+        raise RetrievalContractViolation(
+            "No active generation is available while the RAG gate is enabled"
         )
     return generation
 
@@ -501,7 +528,13 @@ async def similarity_search(
             include_game_inning_scores = True
 
     # 기본값: PostgreSQL pgvector 사용
-    physical = await _resolve_physical_generation(conn, active_settings)
+    generation = await resolve_retrieval_generation(conn, active_settings)
+    physical = (
+        generation
+        if str(getattr(active_settings, "rag_embedding_store", "inline"))
+        == STORE_GENERATIONS
+        else None
+    )
     # 임베딩이 없는 문서는 제외. Physical store: the join to the active generation's
     # embeddings guarantees it (and `embedding` would be ambiguous there).
     filter_clauses: List[str] = ["TRUE" if physical else "embedding IS NOT NULL"]
@@ -550,25 +583,14 @@ async def similarity_search(
 
     # Blue/green guard: only chunks embedded with the ACTIVE generation's
     # signature may be returned, so old/new embeddings never mix.
-    generation = physical
-    if physical is None and bool(
-        getattr(active_settings, "rag_generation_gate_enabled", False)
-    ):
-        try:
-            generation = await _pinned_for_request(
-                "gate_generation",
-                lambda: get_active_generation(
-                    conn,
-                    ttl=getattr(active_settings, "rag_generation_cache_ttl_s", None),
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001 - registry absent/unreadable
-            logger.warning("[Search] generation gate skipped: %s", type(exc).__name__)
-            generation = None
+    if physical is None and generation is not None:
         gate_sql, gate_params = generation_filter_sql(generation)
-        if gate_sql:
-            filter_clauses.append(gate_sql)
-            filter_params.extend(gate_params)
+        if not gate_sql:
+            raise RetrievalContractViolation(
+                "Active generation has no inline signature filter"
+            )
+        filter_clauses.append(gate_sql)
+        filter_params.extend(gate_params)
 
     where_clause = " AND ".join(filter_clauses)
 
@@ -720,14 +742,17 @@ async def similarity_search(
         return []
     except QueryCanceled as exc:
         logger.warning(
-            "[Search] similarity_search timed out after %dms (hybrid=%s): %s",
+            "[Search] similarity_search timed out after %dms (hybrid=%s, error_type=%s)",
             int(active_settings.retrieval_statement_timeout_ms),
             bool(keyword),
-            exc,
+            type(exc).__name__,
         )
         raise DBRetrievalError("pgvector query timed out", cause=exc) from exc
     except (PsycopgOperationalError, PsycopgInterfaceError, TimeoutError) as exc:
-        logger.error("[Search] DB unreachable during similarity_search: %s", exc)
+        logger.error(
+            "[Search] DB unreachable during similarity_search (error_type=%s)",
+            type(exc).__name__,
+        )
         raise DBRetrievalError(
             "pgvector query failed — DB unreachable", cause=exc
         ) from exc
@@ -914,4 +939,7 @@ async def record_retrieval_event(
     except UndefinedTable:
         logger.debug("[Search] rag_retrieval_events table is not available yet.")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[Search] Failed to record retrieval event: %s", exc)
+        logger.warning(
+            "[Search] Failed to record retrieval event (error_type=%s)",
+            type(exc).__name__,
+        )

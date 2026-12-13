@@ -4,7 +4,6 @@ import os
 from typing import Any
 
 from tenacity import (
-    before_sleep_log,
     retry,
     retry_if_exception,
     stop_after_attempt,
@@ -76,7 +75,22 @@ def _record_retry(retry_state: Any) -> None:
 
 def _before_sleep_combined(retry_state: Any) -> None:
     _record_retry(retry_state)
-    before_sleep_log(logger, logging.WARNING)(retry_state)
+    outcome = getattr(retry_state, "outcome", None)
+    error_class = "unknown"
+    if outcome is not None and outcome.failed:
+        try:
+            exc = outcome.exception()
+        except Exception:  # noqa: BLE001
+            exc = None
+        if exc is not None:
+            error_class = _classify_llm_error(exc)
+
+    logger.warning(
+        "[LLM] retrying provider=%s attempt=%s error_class=%s",
+        _provider_label(),
+        getattr(retry_state, "attempt_number", "unknown"),
+        error_class,
+    )
 
 
 llm_retry = retry(

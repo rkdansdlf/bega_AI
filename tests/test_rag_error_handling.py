@@ -1,6 +1,7 @@
 """RAG 파이프라인 예외 처리 및 폴백 전략 테스트."""
 
 import asyncio
+import logging
 from typing import Any, Dict, List, Optional, Sequence
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -70,6 +71,27 @@ def _make_dummy_conn(error_cls=None):
 
 
 class TestSimilaritySearchExceptions:
+
+    @pytest.mark.parametrize(
+        ("error_cls", "expected_log"),
+        [
+            (psycopg.errors.QueryCanceled, "similarity_search timed out"),
+            (psycopg.OperationalError, "DB unreachable during similarity_search"),
+        ],
+    )
+    def test_similarity_search_does_not_log_database_error_text(
+        self, caplog, error_cls, expected_log
+    ):
+        conn = _make_dummy_conn(error_cls)
+        caplog.set_level(logging.WARNING, logger="app.core.retrieval")
+
+        with patch("app.core.retrieval._rag_chunks_exists", return_value=True):
+            with pytest.raises(DBRetrievalError):
+                asyncio.run(similarity_search(conn, [0.1] * 768, limit=5))
+
+        assert expected_log in caplog.text
+        assert error_cls.__name__ in caplog.text
+        assert "mock db error" not in caplog.text
 
     def test_operational_error_raises_db_retrieval_error(self):
         """OperationalError → DBRetrievalError로 변환되어야 한다."""
@@ -267,6 +289,144 @@ class TestRunDbDownPath:
         mock_conn = MagicMock(spec=psycopg.Connection)
         pipeline = RAGPipeline(settings=settings, connection=mock_conn)
         return pipeline
+
+    def test_run_rejects_out_of_range_season_before_static_lookup(self):
+        pipeline = self._make_pipeline()
+
+        async def run():
+            with patch.object(
+                pipeline,
+                "_build_operator_or_static_kbo_result",
+                new_callable=AsyncMock,
+                side_effect=AssertionError("invalid season must short-circuit"),
+            ) as static_lookup:
+                result = await pipeline.run("2500년 LG 타율 순위", intent="statistical")
+            return result, static_lookup
+
+        result, static_lookup = asyncio.run(run())
+
+        static_lookup.assert_not_awaited()
+        assert result["strategy"] == "invalid_explicit_season_year"
+        assert result["intent"] == "season_year_clarification"
+        assert result["retrieved"] == []
+        assert "2500년" in result["answer"]
+
+    def test_run_stream_rejects_out_of_range_season_before_static_lookup(self):
+        pipeline = self._make_pipeline()
+
+        async def run():
+            with patch.object(
+                pipeline,
+                "_build_operator_or_static_kbo_result",
+                new_callable=AsyncMock,
+                side_effect=AssertionError("invalid season must short-circuit"),
+            ) as static_lookup:
+                events = [
+                    event
+                    async for event in pipeline.run_stream(
+                        "2500년 LG 타율 순위", intent="statistical"
+                    )
+                ]
+            return events, static_lookup
+
+        events, static_lookup = asyncio.run(run())
+
+        static_lookup.assert_not_awaited()
+        assert events[0]["type"] == "metadata"
+        assert events[0]["data"]["strategy"] == "invalid_explicit_season_year"
+        assert events[-1]["type"] == "answer_chunk"
+        assert "2500년" in events[-1]["content"]
+
+    def test_search_debug_endpoints_reject_out_of_range_year_before_retrieval(self):
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+
+        from app.routers import search
+
+        class _Pipeline:
+            async def retrieve(self, *args, **kwargs):
+                raise AssertionError("invalid season must not retrieve")
+
+        strategy = {
+            "entity_filter": SimpleNamespace(invalid_season_year=2500),
+            "db_filters": {},
+            "is_ranking_query": False,
+            "ranking_count": None,
+            "search_limit": 10,
+        }
+
+        async def run_both():
+            with patch.object(search, "enhance_search_strategy", return_value=strategy):
+                with pytest.raises(HTTPException) as debug_error:
+                    await search.debug_search(
+                        q="2500년 KBO 기록",
+                        limit=10,
+                        year=None,
+                        team=None,
+                        league=None,
+                        use_multi_query=False,
+                        pipeline=_Pipeline(),
+                        __=None,
+                        _=None,
+                        _ready=None,
+                    )
+                with pytest.raises(HTTPException) as compare_error:
+                    await search.compare_search_methods(
+                        q="2500년 KBO 기록",
+                        limit=10,
+                        pipeline=_Pipeline(),
+                        __=None,
+                        _=None,
+                        _ready=None,
+                    )
+            return debug_error.value, compare_error.value
+
+        debug_error, compare_error = asyncio.run(run_both())
+
+        assert debug_error.status_code == 422
+        assert compare_error.status_code == 422
+        assert debug_error.detail["code"] == "INVALID_EXPLICIT_SEASON_YEAR"
+
+    def test_search_debug_rejects_out_of_range_year_parameter_before_retrieval(self):
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+
+        from app.routers import search
+
+        class _Pipeline:
+            async def retrieve(self, *args, **kwargs):
+                raise AssertionError("invalid season must not retrieve")
+
+        strategy = {
+            "entity_filter": SimpleNamespace(invalid_season_year=None),
+            "db_filters": {},
+            "is_ranking_query": False,
+            "ranking_count": None,
+            "search_limit": 10,
+        }
+
+        async def run():
+            with patch.object(search, "enhance_search_strategy", return_value=strategy):
+                with pytest.raises(HTTPException) as error:
+                    await search.debug_search(
+                        q="LG 타율 순위",
+                        limit=10,
+                        year=2500,
+                        team=None,
+                        league=None,
+                        use_multi_query=False,
+                        pipeline=_Pipeline(),
+                        __=None,
+                        _=None,
+                        _ready=None,
+                    )
+            return error.value
+
+        error = asyncio.run(run())
+
+        assert error.status_code == 422
+        assert error.detail["code"] == "INVALID_EXPLICIT_SEASON_YEAR"
+        assert error.detail["year"] == 2500
 
     def test_general_conversation_keeps_volatile_rules_out_of_hardcoded_answers(self):
         pipeline = self._make_pipeline()
@@ -621,7 +781,7 @@ class TestRunZeroHitContext:
                             pipeline, "_generate", side_effect=mock_generate
                         ):
                             result = await pipeline.run(
-                                "없는선수123 2099년 타율은?",
+                                "없는선수123 2025년 타율은?",
                                 intent="stats_lookup",
                             )
                             await asyncio.sleep(0)

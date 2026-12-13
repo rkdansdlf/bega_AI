@@ -308,7 +308,10 @@ class ToolCaller:
         Returns:
             도구 실행 결과
         """
-        logger.info(f"[ToolCaller] Executing: {tool_call}")
+        logger.info(
+            "[ToolCaller] Executing tool_name=%s",
+            tool_call.tool_name,
+        )
 
         # 도구 존재 여부 확인
         if tool_call.tool_name not in self.tools:
@@ -370,11 +373,19 @@ class ToolCaller:
 
         except TypeError as e:
             error_msg = f"매개변수 오류: {e}"
-            logger.error(f"[ToolCaller] Parameter error for {tool_call.tool_name}: {e}")
+            logger.error(
+                "[ToolCaller] Parameter error for %s error_type=%s",
+                tool_call.tool_name,
+                type(e).__name__,
+            )
             return ToolResult(success=False, data={}, message=error_msg)
         except Exception as e:
             error_msg = f"도구 실행 중 오류: {e}"
-            logger.error(f"[ToolCaller] Execution error for {tool_call.tool_name}: {e}")
+            logger.error(
+                "[ToolCaller] Execution error for %s error_type=%s",
+                tool_call.tool_name,
+                type(e).__name__,
+            )
             return ToolResult(success=False, data={}, message=error_msg)
 
     async def execute_multiple_tools(
@@ -402,7 +413,9 @@ class ToolCaller:
             # 실패 시 로깅 (계속 진행)
             if not result.success:
                 logger.warning(
-                    f"[ToolCaller] Tool {tool_call.tool_name} failed: {result.message}"
+                    "[ToolCaller] Tool %s failed message_chars=%d",
+                    tool_call.tool_name,
+                    len(result.message or ""),
                 )
 
         return results
@@ -437,25 +450,37 @@ class ToolCaller:
             if isinstance(max_concurrency, int) and max_concurrency > 0
             else None
         )
+        tasks: List[asyncio.Task[ToolResult]] = []
 
         async def execute_single_async(tool_call: ToolCall) -> ToolResult:
             """단일 도구를 비동기적으로 실행합니다."""
-            if semaphore is None:
-                return await self.execute_tool_async(tool_call)
+            try:
+                if semaphore is None:
+                    return await self.execute_tool_async(tool_call)
 
-            async with semaphore:
-                return await self.execute_tool_async(tool_call)
+                async with semaphore:
+                    return await self.execute_tool_async(tool_call)
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                for task in tasks:
+                    if task is not current_task and not task.done():
+                        task.cancel()
+                raise
 
         # 병렬 실행
-        tasks = [execute_single_async(tc) for tc in tool_calls]
+        tasks = [asyncio.create_task(execute_single_async(tc)) for tc in tool_calls]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         # 예외 처리
         processed_results = []
         for i, result in enumerate(results):
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
             if isinstance(result, Exception):
                 logger.error(
-                    f"[ToolCaller] Parallel execution failed for {tool_calls[i].tool_name}: {result}"
+                    "[ToolCaller] Parallel execution failed for %s error_type=%s",
+                    tool_calls[i].tool_name,
+                    type(result).__name__,
                 )
                 processed_results.append(
                     ToolResult(

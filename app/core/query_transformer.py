@@ -272,7 +272,10 @@ class QueryTransformer:
             return variations
 
         except Exception as e:
-            logger.warning(f"[QueryTransformer] LLM expansion failed: {e}")
+            logger.warning(
+                "[QueryTransformer] LLM expansion failed error_type=%s",
+                type(e).__name__,
+            )
             return []
 
 
@@ -322,7 +325,8 @@ async def multi_query_retrieval(
                 await async_embed_queries_batch(non_hyde_queries, settings)
             except Exception as _warm_exc:
                 logger.debug(
-                    "[MultiQuery] Cache warming failed (non-fatal): %s", _warm_exc
+                    "[MultiQuery] Cache warming failed (non-fatal) error_type=%s",
+                    type(_warm_exc).__name__,
                 )
 
     # 모든 쿼리 변형에 대한 코루틴 생성 (아직 실행 안 됨)
@@ -355,7 +359,9 @@ async def multi_query_retrieval(
     for variation, result in zip(query_variations, raw_results):
         if isinstance(result, BaseException):
             logger.warning(
-                f"[MultiQuery] Failed to retrieve for '{variation.query}': {result}"
+                "[MultiQuery] Retrieval failed query_chars=%d error_type=%s",
+                len(variation.query),
+                type(result).__name__,
             )
             continue
         success_count += 1

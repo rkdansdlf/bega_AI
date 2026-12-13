@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -312,6 +313,190 @@ def test_writer_reader_and_readiness_resolve_the_same_pool(
 
     assert captured["rag_pool"] is selected_pool
     assert captured["pool"] is general_pool
+    assert captured["baseball_pool"] is baseball_pool
+
+
+@pytest.mark.parametrize(
+    ("rag_backend", "baseball_backend"),
+    [
+        ("postgres", "postgres"),
+        ("postgres", "oracle"),
+        ("oracle", "postgres"),
+        ("oracle", "oracle"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_pipeline_operations_use_their_configured_pools(
+    monkeypatch: pytest.MonkeyPatch,
+    rag_backend: str,
+    baseball_backend: str,
+) -> None:
+    from contextlib import nullcontext
+
+    from app import deps
+    from app.core import rag as rag_module
+    from app.core.rag import RAGPipeline
+
+    class _ConnectionContext:
+        def __init__(self, connection: object) -> None:
+            self.connection = connection
+
+        async def __aenter__(self) -> object:
+            return self.connection
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Pool:
+        def __init__(self, name: str, backend: str) -> None:
+            self.backend = backend
+            self.connection_value = object()
+            self.name = name
+
+        def connection(self) -> _ConnectionContext:
+            return _ConnectionContext(self.connection_value)
+
+    general_pool = _Pool("general", "postgres")
+    rag_pool = _Pool("rag", rag_backend)
+    baseball_pool = _Pool("baseball", baseball_backend)
+    retrieval_connections: list[object] = []
+    agent_connections: list[tuple[object, object]] = []
+
+    async def _embed(*_args: object, **_kwargs: object) -> list[float]:
+        return [0.25]
+
+    async def _search(connection: object, *_args: object, **_kwargs: object) -> list:
+        retrieval_connections.append(connection)
+        return []
+
+    class _Agent:
+        async def process_query(self, *_args: object, **_kwargs: object) -> dict:
+            return {"verified": True, "answer": "synthetic", "error": None}
+
+    class _Runtime:
+        shared_agent = _Agent()
+
+        def request_context(self, connection: object, *, baseball_connection: object):
+            agent_connections.append((connection, baseball_connection))
+            return nullcontext()
+
+    monkeypatch.setattr(deps, "get_settings", lambda: _settings())
+    monkeypatch.setattr(deps, "get_connection_pool", lambda: general_pool)
+    monkeypatch.setattr(deps, "get_rag_connection_pool", lambda: rag_pool)
+    monkeypatch.setattr(deps, "get_baseball_connection_pool", lambda: baseball_pool)
+    monkeypatch.setattr(
+        deps,
+        "get_shared_baseball_agent_runtime",
+        _Runtime,
+    )
+    monkeypatch.setattr(deps, "_get_shared_context_formatter", object)
+    monkeypatch.setattr(deps, "_get_shared_wpa_calculator", object)
+    monkeypatch.setattr(rag_module, "async_embed_query", _embed)
+    monkeypatch.setattr(rag_module, "similarity_search", _search)
+    monkeypatch.setattr(rag_module, "oracle_similarity_search", _search)
+
+    pipeline = deps.get_rag_pipeline()
+    assert isinstance(pipeline, RAGPipeline)
+
+    async with pipeline._checkout_conn() as connection:
+        assert connection is general_pool.connection_value
+    async with pipeline._checkout_rag_conn() as connection:
+        assert connection is rag_pool.connection_value
+    async with pipeline._checkout_baseball_conn() as connection:
+        assert connection is baseball_pool.connection_value
+
+    await pipeline.retrieve("synthetic retrieval query")
+    assert retrieval_connections == [rag_pool.connection_value]
+
+    result = await pipeline._try_agent_first("synthetic player query")
+    assert result is not None and result["verified"] is True
+    assert agent_connections == [
+        (general_pool.connection_value, baseball_pool.connection_value)
+    ]
+
+
+def test_pipeline_preserves_pool_identity_aliases_from_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import deps
+
+    shared_pool = SimpleNamespace(backend="postgres")
+    captured: dict[str, object] = {}
+
+    class _Pipeline:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(deps, "get_settings", lambda: _settings())
+    monkeypatch.setattr(deps, "get_connection_pool", lambda: shared_pool)
+    monkeypatch.setattr(deps, "get_rag_connection_pool", lambda: shared_pool)
+    monkeypatch.setattr(deps, "get_baseball_connection_pool", lambda: shared_pool)
+    monkeypatch.setattr(deps, "get_shared_baseball_agent_runtime", object)
+    monkeypatch.setattr(deps, "_get_shared_context_formatter", object)
+    monkeypatch.setattr(deps, "_get_shared_wpa_calculator", object)
+    monkeypatch.setattr(deps, "RAGPipeline", _Pipeline)
+
+    deps.get_rag_pipeline()
+
+    assert captured["pool"] is shared_pool
+    assert captured["rag_pool"] is shared_pool
+    assert captured["baseball_pool"] is shared_pool
+
+
+@pytest.mark.asyncio
+async def test_pipeline_keeps_fake_rag_pool_identity_without_network_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import deps
+    from app.core.rag import RAGPipeline
+    from app.core.rag_runtime import FakeRagConnection
+
+    settings = _settings(rag_profile="test", rag_backend="fake")
+    rag_pool = FakeRagPool(resolve_rag_selection(settings))
+    general_pool = SimpleNamespace(backend="postgres")
+    baseball_pool = SimpleNamespace(backend="oracle")
+
+    monkeypatch.setattr(deps, "get_settings", lambda: settings)
+    monkeypatch.setattr(deps, "get_connection_pool", lambda: general_pool)
+    monkeypatch.setattr(deps, "get_rag_connection_pool", lambda: rag_pool)
+    monkeypatch.setattr(deps, "get_baseball_connection_pool", lambda: baseball_pool)
+    monkeypatch.setattr(
+        deps,
+        "get_shared_baseball_agent_runtime",
+        lambda: SimpleNamespace(shared_agent=object()),
+    )
+    monkeypatch.setattr(deps, "_get_shared_context_formatter", object)
+    monkeypatch.setattr(deps, "_get_shared_wpa_calculator", object)
+
+    pipeline = deps.get_rag_pipeline()
+
+    assert isinstance(pipeline, RAGPipeline)
+    assert pipeline._pool is general_pool
+    assert pipeline._rag_pool is rag_pool
+    assert pipeline._baseball_pool is baseball_pool
+    assert pipeline._oracle_rag is False
+    async with pipeline._checkout_rag_conn() as connection:
+        assert isinstance(connection, FakeRagConnection)
+    assert rag_pool.network_connection_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_pipeline_preserves_legacy_single_connection_checkouts() -> None:
+    from app.core.rag import RAGPipeline
+
+    connection = object()
+    pipeline = RAGPipeline(
+        settings=_settings(),
+        connection=connection,
+        agent_runtime=SimpleNamespace(shared_agent=object()),
+    )
+
+    async with pipeline._checkout_conn() as general_connection:
+        assert general_connection is connection
+    async with pipeline._checkout_rag_conn() as rag_connection:
+        assert rag_connection is connection
+    async with pipeline._checkout_baseball_conn() as baseball_connection:
+        assert baseball_connection is connection
 
 
 def test_search_pipeline_maps_selection_failure_to_dependency_unavailable(
@@ -331,3 +516,130 @@ def test_search_pipeline_maps_selection_failure_to_dependency_unavailable(
         deps.get_rag_pipeline()
 
     assert raised.value.code == "RAG_BACKEND_NOT_SELECTED"
+
+
+@pytest.mark.asyncio
+async def test_rag_run_does_not_log_query_or_formatted_context(
+    monkeypatch, caplog
+) -> None:
+    from app.core.rag import RAGPipeline
+
+    query_marker = "SYNTHETIC-PRIVATE-RAG-QUESTION-8d2e"
+    context_marker = "SYNTHETIC-PRIVATE-RAG-CONTEXT-8d2e"
+    pipeline = RAGPipeline(
+        settings=_settings(),
+        connection=object(),
+        agent_runtime=SimpleNamespace(shared_agent=object()),
+    )
+    entity_filter = SimpleNamespace(
+        game_date=None,
+        invalid_season_year=None,
+        player_name=None,
+        position_type=None,
+        season_year=None,
+        team_id=None,
+        stat_type=None,
+    )
+    docs = [
+        {
+            "id": "synthetic-doc",
+            "content": "safe fixture",
+            "source_table": "markdown_docs",
+        }
+    ]
+
+    async def return_none(*_args, **_kwargs):
+        return None
+
+    async def return_docs(*_args, **_kwargs):
+        return docs
+
+    async def return_answer(*_args, **_kwargs):
+        return "synthetic answer"
+
+    monkeypatch.setattr("app.core.rag.full_normalize", lambda value: value)
+    monkeypatch.setattr(
+        "app.core.rag.extract_entities_from_query", lambda _query: entity_filter
+    )
+    monkeypatch.setattr(
+        "app.core.rag.enhance_search_strategy",
+        lambda _query: {
+            "entity_filter": entity_filter,
+            "db_filters": {},
+            "is_ranking_query": False,
+            "search_limit": 5,
+        },
+    )
+    monkeypatch.setattr(pipeline, "_build_operator_or_static_kbo_result", return_none)
+    monkeypatch.setattr(pipeline, "_is_statistical_query", lambda *_args: False)
+    monkeypatch.setattr(pipeline, "_is_general_conversation", lambda *_args: False)
+    monkeypatch.setattr(pipeline, "_is_regulation_query", lambda *_args: False)
+    monkeypatch.setattr(pipeline, "_is_game_query", lambda *_args: False)
+    monkeypatch.setattr(pipeline, "_is_game_flow_narrative_query", lambda *_args: False)
+    monkeypatch.setattr(pipeline, "_should_force_agent_fast_path", lambda *_args: False)
+    monkeypatch.setattr(pipeline, "retrieve_with_multi_query", return_docs)
+    monkeypatch.setattr(pipeline, "_guard_and_rerank", return_docs)
+    monkeypatch.setattr(pipeline, "_process_and_enrich_docs", return_docs)
+    monkeypatch.setattr(pipeline, "_record_retrieval_event", return_none)
+    monkeypatch.setattr(pipeline, "_generate", return_answer)
+    pipeline.context_formatter.format_context = lambda *_args: context_marker
+
+    with caplog.at_level(logging.DEBUG, logger="app.core.rag"):
+        await pipeline.run(query_marker, intent="stats_lookup")
+
+    assert query_marker not in caplog.text
+    assert context_marker not in caplog.text
+    assert "context_chars=" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_rag_stream_does_not_log_query_on_static_fast_path(
+    monkeypatch, caplog
+) -> None:
+    from app.core.rag import RAGPipeline
+
+    marker = "SYNTHETIC-PRIVATE-RAG-STREAM-6e55"
+    pipeline = RAGPipeline(
+        settings=_settings(),
+        connection=object(),
+        agent_runtime=SimpleNamespace(shared_agent=object()),
+    )
+    entity_filter = SimpleNamespace(invalid_season_year=None)
+
+    async def static_result(_query):
+        return {"answer": "safe synthetic answer", "intent": "faq", "verified": True}
+
+    monkeypatch.setattr("app.core.rag.full_normalize", lambda value: value)
+    monkeypatch.setattr(
+        "app.core.rag.extract_entities_from_query", lambda _query: entity_filter
+    )
+    monkeypatch.setattr(pipeline, "_build_operator_or_static_kbo_result", static_result)
+
+    with caplog.at_level(logging.INFO, logger="app.core.rag"):
+        events = [event async for event in pipeline.run_stream(marker)]
+
+    assert events
+    assert marker not in caplog.text
+    assert "query_chars=" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_multi_query_failure_does_not_log_query_or_exception(caplog) -> None:
+    from app.core.query_transformer import QueryVariation, multi_query_retrieval
+
+    marker = "SYNTHETIC-PRIVATE-MULTI-QUERY-b3c7"
+
+    async def fail_retrieve(query, *, filters, limit, entity_filter, use_hyde):
+        raise RuntimeError(f"failed query={query} detail={marker}")
+
+    with caplog.at_level(logging.WARNING, logger="app.core.query_transformer"):
+        await multi_query_retrieval(
+            [QueryVariation(marker, "original")],
+            fail_retrieve,
+            filters={},
+            limit_per_query=1,
+        )
+
+    assert marker not in caplog.text
+    assert "query_chars=" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text

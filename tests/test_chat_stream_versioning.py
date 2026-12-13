@@ -22,7 +22,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app = FastAPI()
     install_ai_stream_http_error_handler(app)
     app.include_router(chat_stream.router)
-    app.dependency_overrides[chat_stream.get_agent] = lambda: _UnusedAgent()
+    app.dependency_overrides[chat_stream._get_chat_agent] = lambda: _UnusedAgent()
     app.dependency_overrides[chat_stream.require_ai_internal_token] = lambda: None
     monkeypatch.setattr(
         chat_stream,

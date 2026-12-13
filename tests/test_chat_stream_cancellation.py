@@ -121,3 +121,60 @@ async def test_chat_event_generator_emits_additive_meta_on_normal_completion() -
     assert meta_payload["cancelled"] is False
     assert meta_payload["perf"]["first_token_ms"] == 12.5
     assert isinstance(meta_payload["perf"]["stream_first_message_ms"], (int, float))
+
+
+@pytest.mark.asyncio
+async def test_chat_live_event_generator_closes_upstream_stream_on_disconnect() -> None:
+    stream_closed = asyncio.Event()
+
+    async def live_stream() -> AsyncGenerator[dict[str, str], None]:
+        try:
+            yield {"type": "status", "message": "조회 중"}
+            await asyncio.Event().wait()
+        finally:
+            stream_closed.set()
+
+    events = [
+        event
+        async for event in chat_stream._chat_live_event_generator(
+            request=_FakeRequest([False, True, True]),
+            question="disconnect cleanup 테스트",
+            filters=None,
+            style="markdown",
+            cache_key=None,
+            stream=live_stream(),
+        )
+    ]
+
+    assert [event["event"] for event in events] == ["status"]
+    assert stream_closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_chat_live_event_generator_closes_stream_on_initial_disconnect() -> None:
+    stream_closed = asyncio.Event()
+
+    class _UnstartedLiveStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> dict[str, str]:
+            return {"type": "answer_chunk", "content": "응답"}
+
+        async def aclose(self) -> None:
+            stream_closed.set()
+
+    events = [
+        event
+        async for event in chat_stream._chat_live_event_generator(
+            request=_FakeRequest([True]),
+            question="early disconnect cleanup 테스트",
+            filters=None,
+            style="markdown",
+            cache_key=None,
+            stream=_UnstartedLiveStream(),
+        )
+    ]
+
+    assert events == []
+    assert stream_closed.is_set()

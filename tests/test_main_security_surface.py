@@ -3,6 +3,7 @@ import json
 
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
@@ -193,8 +194,33 @@ def test_create_app_registers_every_business_router_with_internal_auth(monkeypat
             getattr(dependency, "dependency", None) is require_ai_internal_token
             for dependency in kwargs.get("dependencies", [])
         )
-        for _router, _args, kwargs in registrations
+        for router, _args, kwargs in registrations
+        if router is not main_module.chat_stream.router
     )
+    assembled_chat_routes = [
+        route
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.path.startswith("/ai/chat/")
+    ]
+    assert assembled_chat_routes
+    assert all(
+        require_ai_internal_token
+        in [dependency.call for dependency in route.dependant.dependencies]
+        for route in assembled_chat_routes
+    )
+    for path in ("/ai/chat/completion", "/ai/chat/stream"):
+        route = next(
+            route
+            for route in assembled_chat_routes
+            if route.path == path and "POST" in route.methods
+        )
+        dependencies = [dependency.call for dependency in route.dependant.dependencies]
+        assert dependencies[:4] == [
+            main_module.chat_stream.rate_limit_chat_dependency,
+            require_ai_internal_token,
+            main_module.chat_stream._validate_chat_filters_before_agent,
+            main_module.chat_stream._get_chat_agent,
+        ]
     assert direct_registrations == [("get", "/health"), ("get", "/ready")]
 
     assert TestClient(app).get("/health").status_code == 200

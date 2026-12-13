@@ -13,6 +13,19 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 
+try:
+    import oracledb
+except ModuleNotFoundError:  # pragma: no cover - optional outside Oracle deployments
+    oracledb = None  # type: ignore[assignment]
+
+_RAG_CONNECTION_FAILURE_TYPES = (
+    PoolTimeout,
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+    TimeoutError,
+    OSError,
+) + ((oracledb.OperationalError,) if oracledb is not None else ())
+
 
 class RagBackend(str, Enum):
     ORACLE = "oracle"
@@ -70,16 +83,7 @@ def classify_rag_dependency_error(exception: Exception) -> str | None:
 
     if isinstance(exception, RagConfigurationError):
         return exception.code
-    if isinstance(
-        exception,
-        (
-            PoolTimeout,
-            psycopg.OperationalError,
-            psycopg.InterfaceError,
-            TimeoutError,
-            OSError,
-        ),
-    ):
+    if isinstance(exception, _RAG_CONNECTION_FAILURE_TYPES):
         return "RAG_STORAGE_UNAVAILABLE"
     if isinstance(
         exception,

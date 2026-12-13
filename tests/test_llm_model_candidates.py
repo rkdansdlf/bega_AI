@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import warnings
 from types import ModuleType, SimpleNamespace
@@ -477,10 +478,11 @@ async def test_openrouter_429_falls_back_to_gpt_oss(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_openrouter_429_fallback_failure_raises_last_model_error(
-    monkeypatch,
+    monkeypatch, caplog
 ) -> None:
     attempted_models: list[str] = []
     fallback_reasons: list[dict[str, str]] = []
+    sentinel = "SYNTHETIC-OPENROUTER-4XX-BODY-7c4"
 
     class _FakeFallbackCounter:
         def labels(self, **labels: str) -> "_FakeFallbackCounter":
@@ -544,7 +546,9 @@ async def test_openrouter_429_fallback_failure_raises_last_model_error(
             return _FakeStreamContext(
                 _FakeResponse(
                     status_code=401,
-                    body=b'{"error":{"message":"fallback unauthorized"}}',
+                    body=(
+                        '{"error":{"message":"fallback unauthorized ' + sentinel + '"}}'
+                    ).encode(),
                 )
             )
 
@@ -576,18 +580,91 @@ async def test_openrouter_429_fallback_failure_raises_last_model_error(
     def failing_observer(**payload: object) -> None:
         raise RuntimeError("observer failure")
 
-    with pytest.raises(httpx.HTTPStatusError) as exc_info:
-        _ = [
-            chunk
-            async for chunk in generator(
-                [{"role": "user", "content": "hello"}],
-                usage_observer=failing_observer,
-            )
-        ]
+    with caplog.at_level(logging.INFO, logger="BaseballAgent"):
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            _ = [
+                chunk
+                async for chunk in generator(
+                    [{"role": "user", "content": "hello"}],
+                    usage_observer=failing_observer,
+                )
+            ]
 
     assert attempted_models == ["primary/free", "openai/gpt-oss-120b"]
     assert fallback_reasons == [{"provider": "openrouter", "reason": "http_status_429"}]
     assert exc_info.value.response.status_code == 401
+    assert sentinel not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_openrouter_retry_logs_do_not_include_provider_exception_text(
+    monkeypatch, caplog
+) -> None:
+    sentinel = "SYNTHETIC-OPENROUTER-RETRY-DETAIL-cb2"
+    request = httpx.Request("POST", "https://openrouter.example/chat/completions")
+
+    class _FakeResponse:
+        status_code = 500
+
+        async def aread(self) -> bytes:
+            return b"synthetic body"
+
+        def raise_for_status(self) -> None:
+            response = httpx.Response(
+                500,
+                content=b"synthetic body",
+                request=request,
+            )
+            raise httpx.HTTPStatusError(
+                f"provider failure: {sentinel}",
+                request=request,
+                response=response,
+            )
+
+        async def aiter_lines(self):
+            for line in ():
+                yield line
+
+    class _FakeStreamContext:
+        async def __aenter__(self):
+            return _FakeResponse()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class _FakeClient:
+        def stream(self, *_args, **_kwargs):
+            return _FakeStreamContext()
+
+    monkeypatch.setattr(
+        runtime_factory,
+        "get_shared_httpx_client",
+        lambda *_args, **_kwargs: _FakeClient(),
+    )
+    generator = build_baseball_llm_generator(
+        SimpleNamespace(
+            llm_provider="openrouter",
+            openrouter_api_key="test-key",
+            openrouter_base_url="https://openrouter.example/api/v1",
+            openrouter_referer="",
+            openrouter_app_title="",
+            openrouter_model="primary/free",
+            openrouter_fallback_models=[],
+            max_output_tokens=512,
+            chat_openrouter_empty_chunk_retries=0,
+            chat_openrouter_empty_chunk_backoff_ms=50,
+        )
+    )
+
+    with caplog.at_level(logging.INFO, logger="BaseballAgent"):
+        with pytest.raises(httpx.HTTPStatusError):
+            _ = [
+                chunk
+                async for chunk in generator([{"role": "user", "content": "hello"}])
+            ]
+
+    assert sentinel not in caplog.text
+    assert "HTTPStatusError" in caplog.text
 
 
 @pytest.mark.asyncio

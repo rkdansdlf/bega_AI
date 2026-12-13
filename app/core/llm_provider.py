@@ -11,6 +11,7 @@ Token usage is taken from the provider response when present
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextvars import ContextVar
@@ -144,6 +145,14 @@ def usage_from_gemini(data: Dict[str, Any]) -> Usage:
     return Usage(prompt, completion, total, source="provider")
 
 
+def _sse_data_payload(line: str) -> str | None:
+    """Return an SSE data field, accepting the optional space after its colon."""
+    if not line.startswith("data:"):
+        return None
+    payload = line[5:]
+    return payload[1:] if payload.startswith(" ") else payload
+
+
 class LLMProvider(Protocol):
     name: str
 
@@ -237,20 +246,19 @@ class OpenRouterProvider:
             "POST", self._url(), json=payload, headers=self._headers(), timeout=60.0
         ) as response:
             if response.status_code != 200:
-                body = await response.aread()
                 logger.error(
-                    "[LLM] OpenRouter stream error %s: %r",
+                    "[LLM] OpenRouter stream request failed: status=%s",
                     response.status_code,
-                    body[:300],
                 )
                 response.raise_for_status()
             async for line in response.aiter_lines():
-                if not line.startswith("data: "):
+                data_line = _sse_data_payload(line)
+                if data_line is None:
                     continue
-                if line == "data: [DONE]":
+                if data_line == "[DONE]":
                     break
                 try:
-                    data = json.loads(line[6:])
+                    data = json.loads(data_line)
                 except ValueError:
                     continue
                 if sink is not None and data.get("usage"):
@@ -325,7 +333,7 @@ class GeminiProvider:
         response = await self._client().post(
             self._url("generateContent"),
             json=self._payload(messages),
-            params={"key": self._s.gemini_api_key},
+            headers={"X-Goog-Api-Key": self._s.gemini_api_key},
         )
         response.raise_for_status()
         data = response.json()
@@ -350,15 +358,17 @@ class GeminiProvider:
             "POST",
             self._url("streamGenerateContent"),
             json=self._payload(messages),
-            params={"key": self._s.gemini_api_key, "alt": "sse"},
+            headers={"X-Goog-Api-Key": self._s.gemini_api_key},
+            params={"alt": "sse"},
             timeout=60.0,
         ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
-                if not line.startswith("data: "):
+                data_line = _sse_data_payload(line)
+                if data_line is None:
                     continue
                 try:
-                    data = json.loads(line[6:])
+                    data = json.loads(data_line)
                 except ValueError:
                     continue
                 if sink is not None and data.get("usageMetadata"):
@@ -395,18 +405,15 @@ class ProviderRouter:
         self.circuits = circuits or {p.name: ProviderCircuit(p.name) for p in providers}
 
     def _plan(self) -> Tuple[List[LLMProvider], Dict[str, str]]:
-        """Usable providers in order, plus why each skipped one was skipped."""
-        usable: List[LLMProvider] = []
+        """Configured providers in order, plus providers skipped up front."""
+        candidates: List[LLMProvider] = []
         skipped: Dict[str, str] = {}
         for provider in self.providers:
             if not provider.is_configured():
                 skipped[provider.name] = "not_configured"
-            elif not self.circuits[provider.name].allow_request():
-                logger.warning("[LLM] circuit OPEN, skipping %s", provider.name)
-                skipped[provider.name] = "circuit_open"
             else:
-                usable.append(provider)
-        return usable, skipped
+                candidates.append(provider)
+        return candidates, skipped
 
     def _attribution(
         self,
@@ -441,25 +448,37 @@ class ProviderRouter:
         candidates, skipped = self._plan()
         for provider in candidates:
             circuit = self.circuits[provider.name]
+            permit = circuit.acquire_request()
+            if permit is None:
+                logger.warning("[LLM] circuit OPEN, skipping %s", provider.name)
+                skipped[provider.name] = "circuit_open"
+                continue
             try:
                 with span("llm", "complete", provider=provider.name):
                     result = await provider.complete(messages)
             except Exception as exc:  # noqa: BLE001
-                circuit.record_failure(exc)
+                circuit.record_failure(permit, exc)
                 attempts.append(
                     {"provider": provider.name, "error": type(exc).__name__}
                 )
-                logger.error("[LLM] %s failed: %s", provider.name, exc)
+                logger.error(
+                    "[LLM] %s failed (error_type=%s)",
+                    provider.name,
+                    type(exc).__name__,
+                )
                 continue
-            circuit.record_success()
-            attribution = self._attribution(provider, attempts, skipped)
-            result.attribution = attribution
-            _last_attribution.set(attribution)
-            result.provider = provider.name
-            result.model = result.model or attribution.actual_model
-            if attribution.fell_back:
-                result.fallback_from = attribution.requested_provider
-            return result
+            else:
+                circuit.record_success(permit)
+                attribution = self._attribution(provider, attempts, skipped)
+                result.attribution = attribution
+                _last_attribution.set(attribution)
+                result.provider = provider.name
+                result.model = result.model or attribution.actual_model
+                if attribution.fell_back:
+                    result.fallback_from = attribution.requested_provider
+                return result
+            finally:
+                circuit.release_probe(permit)
         raise AllProvidersFailed(
             attempts or [{"provider": "none", "error": "no_available_provider"}]
         )
@@ -471,9 +490,18 @@ class ProviderRouter:
         candidates, skipped = self._plan()
         for provider in candidates:
             circuit = self.circuits[provider.name]
+            permit = circuit.acquire_request()
+            if permit is None:
+                logger.warning("[LLM] circuit OPEN, skipping %s", provider.name)
+                skipped[provider.name] = "circuit_open"
+                continue
             yielded = False
+            provider_stream = None
+            provider_iterator = None
             try:
-                async for chunk in provider.stream(messages, sink):
+                provider_stream = provider.stream(messages, sink)
+                provider_iterator = provider_stream.__aiter__()
+                async for chunk in provider_iterator:
                     if not yielded and sink is not None:
                         # Recorded at the first chunk so a mid-stream failure
                         # is still attributed to the provider that spoke.
@@ -484,20 +512,51 @@ class ProviderRouter:
                     yielded = True
                     yield chunk
             except Exception as exc:  # noqa: BLE001
-                circuit.record_failure(exc)
+                circuit.record_failure(permit, exc)
                 attempts.append(
                     {"provider": provider.name, "error": type(exc).__name__}
                 )
-                logger.error("[LLM] %s stream failed: %s", provider.name, exc)
+                logger.error(
+                    "[LLM] %s stream failed (error_type=%s)",
+                    provider.name,
+                    type(exc).__name__,
+                )
                 if yielded:
                     # Cannot splice a second provider into a half-sent answer.
                     raise
                 continue
-            circuit.record_success()
-            if not yielded and sink is not None:
-                sink.attribution = self._attribution(provider, attempts, skipped)
-                _last_attribution.set(sink.attribution)
-            return
+            else:
+                circuit.record_success(permit)
+                if not yielded and sink is not None:
+                    sink.attribution = self._attribution(provider, attempts, skipped)
+                    _last_attribution.set(sink.attribution)
+                return
+            finally:
+                try:
+                    stream_to_close = (
+                        provider_iterator
+                        if provider_iterator is not None
+                        else provider_stream
+                    )
+                    close_stream = getattr(stream_to_close, "aclose", None)
+                    if close_stream is not None:
+                        await close_stream()
+                except asyncio.CancelledError:
+                    current_task = asyncio.current_task()
+                    if current_task is None or current_task.cancelling():
+                        raise
+                    logger.warning(
+                        "[LLM] %s stream cleanup was cancelled",
+                        provider.name,
+                    )
+                except Exception as exc:  # cleanup must not mask provider outcome
+                    logger.warning(
+                        "[LLM] %s stream cleanup failed: %s",
+                        provider.name,
+                        type(exc).__name__,
+                    )
+                finally:
+                    circuit.release_probe(permit)
         raise AllProvidersFailed(
             attempts or [{"provider": "none", "error": "no_available_provider"}]
         )

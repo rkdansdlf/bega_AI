@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 NUMBER_SENTINELS = {"", None, "null", "None"}
 
 from app.core import kbo_metrics
 from app.core.entity_extractor import POS_ABBR_TO_NAME
+from app.core.time import kst_today
 from app.tools.team_display import resolve_team_display_name
 
 _LEAGUE_CONTEXT = kbo_metrics.LeagueContext()
@@ -96,7 +96,7 @@ def make_meta(
 def _today_fallback(today_str: Optional[str]) -> str:
     if today_str:
         return today_str
-    return datetime.utcnow().strftime("%Y-%m-%d")
+    return kst_today().isoformat()
 
 
 def _build_aliases(row: Dict[str, Any]) -> List[str]:

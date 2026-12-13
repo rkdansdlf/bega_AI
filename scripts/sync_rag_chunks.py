@@ -21,7 +21,7 @@ except ModuleNotFoundError as exc:
     dict_row = None
     _PSYCOPG_IMPORT_ERROR = exc
 
-from app.config import Settings
+from app.config import Settings, explicit_env_only_enabled
 
 SELECT_COLUMNS = """
 SELECT
@@ -323,6 +323,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _load_settings_from_env_file(env_file: str) -> Settings:
+    if explicit_env_only_enabled():
+        raise RuntimeError(
+            "Env-file database configuration is disabled when "
+            "BEGA_EXPLICIT_ENV_ONLY is enabled; provide explicit database URLs."
+        )
+
     env_path = Path(env_file).expanduser()
     if not env_path.is_absolute():
         env_path = (PROJECT_ROOT / env_path).resolve()

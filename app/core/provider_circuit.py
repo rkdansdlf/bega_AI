@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from dataclasses import dataclass
 from enum import Enum
 from threading import Lock
 from typing import Any, Callable, Deque, Dict, Optional, Tuple
@@ -26,10 +27,17 @@ class CircuitState(str, Enum):
     HALF_OPEN = "HALF_OPEN"
 
 
+@dataclass(frozen=True)
+class ProviderCircuitPermit:
+    request_id: int
+    generation: int
+    is_probe: bool
+
+
 def is_availability_failure(exc: BaseException) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
-        return status == 429 or status >= 500
+        return status in {408, 429} or status >= 500
     if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, TimeoutError)):
         return True
     return False
@@ -58,6 +66,9 @@ class ProviderCircuit:
         self._state = CircuitState.CLOSED
         self._opened_at = 0.0
         self._probes = 0
+        self._generation = 0
+        self._next_request_id = 0
+        self._active_permits: Dict[int, ProviderCircuitPermit] = {}
         self._lock = Lock()
 
     # -- internals (lock held) -------------------------------------------
@@ -77,6 +88,15 @@ class ProviderCircuit:
         if self._state is CircuitState.OPEN and now - self._opened_at >= self._cooldown:
             self._state = CircuitState.HALF_OPEN
             self._probes = 0
+            self._advance_generation()
+
+    def _advance_generation(self) -> None:
+        self._generation += 1
+        self._active_permits.clear()
+
+    def _consume_permit(self, permit: ProviderCircuitPermit) -> bool:
+        active = self._active_permits.pop(permit.request_id, None)
+        return active == permit and permit.generation == self._generation
 
     # -- public ----------------------------------------------------------
     @property
@@ -85,44 +105,81 @@ class ProviderCircuit:
             self._refresh_state(self._clock())
             return self._state
 
-    def allow_request(self) -> bool:
+    def acquire_request(self) -> Optional[ProviderCircuitPermit]:
         with self._lock:
             now = self._clock()
             self._refresh_state(now)
-            if self._state is CircuitState.CLOSED:
-                return True
             if self._state is CircuitState.OPEN:
-                return False
-            if self._probes < self._max_probes:
+                return None
+            is_probe = self._state is CircuitState.HALF_OPEN
+            if is_probe and self._probes >= self._max_probes:
+                return None
+            permit = ProviderCircuitPermit(
+                request_id=self._next_request_id,
+                generation=self._generation,
+                is_probe=is_probe,
+            )
+            self._next_request_id += 1
+            self._active_permits[permit.request_id] = permit
+            if is_probe:
                 self._probes += 1
-                return True
-            return False
+            return permit
 
-    def record_success(self) -> None:
+    def record_success(self, permit: ProviderCircuitPermit) -> None:
         with self._lock:
-            now = self._clock()
-            if self._state is CircuitState.HALF_OPEN:
-                self._state = CircuitState.CLOSED
-                self._events.clear()
-            self._events.append((now, True))
-            self._prune(now)
-
-    def record_failure(self, exc: Optional[BaseException] = None) -> None:
-        """Record a failure; non-availability errors (4xx) are ignored."""
-        if exc is not None and not is_availability_failure(exc):
-            return
-        with self._lock:
-            now = self._clock()
-            if self._state is CircuitState.HALF_OPEN:
-                self._state = CircuitState.OPEN
-                self._opened_at = now
+            if not self._consume_permit(permit):
                 return
-            self._events.append((now, False))
-            self._prune(now)
-            total, rate = self._failure_rate()
-            if total >= self._min_requests and rate >= self._threshold:
+            now = self._clock()
+            if self._state is CircuitState.HALF_OPEN and permit.is_probe:
+                self._state = CircuitState.CLOSED
+                self._probes = 0
+                self._events.clear()
+                self._advance_generation()
+            elif self._state is CircuitState.CLOSED and not permit.is_probe:
+                self._events.append((now, True))
+                self._prune(now)
+
+    def release_probe(self, permit: ProviderCircuitPermit) -> None:
+        """Release this request's half-open slot when its attempt is abandoned."""
+        with self._lock:
+            if not self._consume_permit(permit):
+                return
+            if (
+                self._state is CircuitState.HALF_OPEN
+                and permit.is_probe
+                and self._probes > 0
+            ):
+                self._probes -= 1
+
+    def record_failure(
+        self,
+        permit: ProviderCircuitPermit,
+        exc: Optional[BaseException] = None,
+    ) -> None:
+        """Record a failure; non-availability errors (4xx) are ignored."""
+        with self._lock:
+            if not self._consume_permit(permit):
+                return
+            if exc is not None and not is_availability_failure(exc):
+                if self._state is CircuitState.HALF_OPEN and permit.is_probe:
+                    self._probes = max(0, self._probes - 1)
+                return
+            now = self._clock()
+            if self._state is CircuitState.HALF_OPEN and permit.is_probe:
                 self._state = CircuitState.OPEN
                 self._opened_at = now
+                self._probes = 0
+                self._advance_generation()
+                return
+            if self._state is CircuitState.CLOSED and not permit.is_probe:
+                self._events.append((now, False))
+                self._prune(now)
+                total, rate = self._failure_rate()
+                if total >= self._min_requests and rate >= self._threshold:
+                    self._state = CircuitState.OPEN
+                    self._opened_at = now
+                    self._probes = 0
+                    self._advance_generation()
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:

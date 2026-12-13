@@ -121,8 +121,10 @@ def client(monkeypatch):
 
     test_app.include_router(chat_stream.router)
 
-    test_app.dependency_overrides[chat_stream.get_agent] = lambda: _FakeAgent()
-    test_app.dependency_overrides[chat_stream.get_rag_pipeline] = lambda: _FakePipeline()
+    test_app.dependency_overrides[chat_stream._get_chat_agent] = lambda: _FakeAgent()
+    test_app.dependency_overrides[chat_stream.get_rag_pipeline] = (
+        lambda: _FakePipeline()
+    )
     test_app.dependency_overrides[chat_stream.rate_limit_chat_dependency] = lambda: None
 
     monkeypatch.setattr(
@@ -208,6 +210,239 @@ def test_ai_chat_completion_with_internal_token_returns_success(
     assert body["model_usage_complete"] is True
 
 
+def test_ai_chat_completion_ignores_malformed_history_entries(
+    client: TestClient,
+    ai_internal_headers: dict[str, str],
+):
+    response = client.post(
+        "/ai/chat/completion",
+        json={
+            "question": "합성 history 검증 질문",
+            "history": [None, 1],
+            "cache_bypass": True,
+        },
+        headers=ai_internal_headers,
+    )
+
+    assert response.status_code == 200
+    assert "모의 응답" in response.json()["answer"]
+
+
+@pytest.mark.parametrize("style", [[], {}])
+def test_chat_stream_handles_non_string_style_override(
+    client: TestClient,
+    ai_internal_headers: dict[str, str],
+    style: Any,
+):
+    with TestClient(client.app, raise_server_exceptions=False) as error_tolerant_client:
+        response = error_tolerant_client.post(
+            "/ai/chat/stream",
+            json={
+                "question": "합성 style 검증 질문",
+                "style": style,
+                "cache_bypass": True,
+            },
+            headers=ai_internal_headers,
+        )
+
+    assert response.status_code == 200
+    assert "모의 응답" in response.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/ai/chat/completion", "/ai/chat/stream"],
+)
+def test_chat_endpoints_reject_non_object_filters_before_agent(
+    client: TestClient,
+    ai_internal_headers: dict[str, str],
+    path: str,
+):
+    agent_called = False
+
+    async def unexpected_agent():
+        nonlocal agent_called
+        agent_called = True
+        return _FakeAgent()
+
+    client.app.dependency_overrides[chat_stream._get_chat_agent] = unexpected_agent
+
+    response = client.post(
+        path,
+        json={"question": "모의 질의", "filters": [{"team_id": "HT"}]},
+        headers=ai_internal_headers,
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "filters는 객체 또는 null이어야 합니다."
+    assert agent_called is False
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "expected_detail"),
+    [
+        ("POST", "/ai/chat/completion", {}, "질문을 입력해주세요."),
+        ("POST", "/ai/chat/stream", {}, "질문을 입력해주세요."),
+        (
+            "POST",
+            "/ai/chat/completion",
+            {"question": None},
+            "질문 형식이 올바르지 않습니다.",
+        ),
+        (
+            "POST",
+            "/ai/chat/stream",
+            {"question": None},
+            "질문 형식이 올바르지 않습니다.",
+        ),
+        (
+            "POST",
+            "/ai/chat/completion",
+            {"question": ["잘못된 질문"]},
+            "질문 형식이 올바르지 않습니다.",
+        ),
+        (
+            "POST",
+            "/ai/chat/stream",
+            {"question": ["잘못된 질문"]},
+            "질문 형식이 올바르지 않습니다.",
+        ),
+        ("GET", "/ai/chat/stream", None, "질문을 입력해주세요."),
+    ],
+)
+def test_chat_endpoints_reject_invalid_question_before_agent(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    ai_internal_headers: dict[str, str],
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+    expected_detail: str,
+):
+    initialized: list[str] = []
+
+    async def fake_db_connection():
+        initialized.append("general_db")
+        yield object()
+
+    async def fake_baseball_db_connection():
+        initialized.append("baseball_db")
+        yield object()
+
+    async def fake_agent(_conn, _baseball_conn):
+        initialized.append("agent")
+        yield _FakeAgent()
+
+    monkeypatch.setattr(chat_stream.ai_deps, "get_db_connection", fake_db_connection)
+    monkeypatch.setattr(
+        chat_stream.ai_deps,
+        "get_baseball_db_connection",
+        fake_baseball_db_connection,
+    )
+    monkeypatch.setattr(chat_stream, "get_agent", fake_agent)
+    client.app.dependency_overrides.pop(chat_stream._get_chat_agent, None)
+
+    if method == "GET":
+        response = client.get(path, params={"q": ""}, headers=ai_internal_headers)
+    else:
+        assert body is not None
+        response = client.post(path, json=body, headers=ai_internal_headers)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == expected_detail
+    assert initialized == []
+
+
+@pytest.mark.parametrize("path", ["/ai/chat/completion", "/ai/chat/stream"])
+def test_chat_endpoints_reject_non_object_body_before_agent(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    ai_internal_headers: dict[str, str],
+    path: str,
+):
+    initialized: list[str] = []
+
+    async def fake_db_connection():
+        initialized.append("general_db")
+        yield object()
+
+    async def fake_baseball_db_connection():
+        initialized.append("baseball_db")
+        yield object()
+
+    async def fake_agent(_conn, _baseball_conn):
+        initialized.append("agent")
+        yield _FakeAgent()
+
+    monkeypatch.setattr(chat_stream.ai_deps, "get_db_connection", fake_db_connection)
+    monkeypatch.setattr(
+        chat_stream.ai_deps,
+        "get_baseball_db_connection",
+        fake_baseball_db_connection,
+    )
+    monkeypatch.setattr(chat_stream, "get_agent", fake_agent)
+    client.app.dependency_overrides.pop(chat_stream._get_chat_agent, None)
+
+    response = client.post(path, json=[], headers=ai_internal_headers)
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == [
+        {
+            "type": "dict_type",
+            "loc": ["body"],
+            "msg": "Input should be a valid dictionary",
+            "input": [],
+        }
+    ]
+    assert initialized == []
+
+
+@pytest.mark.parametrize("path", ["/ai/chat/completion", "/ai/chat/stream"])
+def test_chat_endpoints_keep_malformed_json_validation_before_agent(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    ai_internal_headers: dict[str, str],
+    path: str,
+):
+    initialized: list[str] = []
+
+    async def fake_db_connection():
+        initialized.append("general_db")
+        yield object()
+
+    async def fake_baseball_db_connection():
+        initialized.append("baseball_db")
+        yield object()
+
+    async def fake_agent(_conn, _baseball_conn):
+        initialized.append("agent")
+        yield _FakeAgent()
+
+    monkeypatch.setattr(chat_stream.ai_deps, "get_db_connection", fake_db_connection)
+    monkeypatch.setattr(
+        chat_stream.ai_deps,
+        "get_baseball_db_connection",
+        fake_baseball_db_connection,
+    )
+    monkeypatch.setattr(chat_stream, "get_agent", fake_agent)
+    client.app.dependency_overrides.pop(chat_stream._get_chat_agent, None)
+
+    response = client.post(
+        path,
+        content="{",
+        headers={**ai_internal_headers, "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["type"] == "json_invalid"
+    assert initialized == []
+
+
+@pytest.mark.parametrize("filters", [None, {}, {"team_id": "HT"}])
+def test_chat_filters_accepts_object_or_null(filters: Any) -> None:
+    assert chat_stream._validate_chat_filters({"filters": filters}) == filters
+
+
 def test_ai_chat_completion_serializes_usage_after_answer_generator_consumes(
     client: TestClient,
     ai_internal_headers: dict[str, str],
@@ -248,6 +483,37 @@ def test_ai_chat_completion_serializes_usage_after_answer_generator_consumes(
     assert body["answer"] == "first second"
     assert body["model_usage"] == [_FakeUsage().to_dict()]
     assert body["model_usage_complete"] is True
+
+
+def test_ai_chat_completion_preserves_manual_data_required_error(
+    client: TestClient,
+    ai_internal_headers: dict[str, str],
+    monkeypatch,
+):
+    async def fake_process_query(
+        self,
+        question: str,
+        context: dict[str, Any] | None = None,
+    ):
+        del self, question, context
+        return {
+            "answer": "MANUAL_BASEBALL_DATA_REQUIRED: 운영자 자료가 필요합니다.",
+            "tool_calls": [],
+            "tool_results": [],
+            "model_usage": [],
+            "error": "MANUAL_BASEBALL_DATA_REQUIRED",
+        }
+
+    monkeypatch.setattr(_FakeAgent, "process_query", fake_process_query)
+
+    response = client.post(
+        "/ai/chat/completion",
+        json={"question": "올해 시즌 기록"},
+        headers=ai_internal_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["error"] == "MANUAL_BASEBALL_DATA_REQUIRED"
 
 
 def test_ai_chat_completion_marks_terminal_answer_failure_incomplete_and_skips_cache(
@@ -455,7 +721,9 @@ def test_static_operator_result_has_complete_evidence_metadata(monkeypatch) -> N
         ),
     )
 
-    result = asyncio.run(chat_stream._build_static_chat_result("operator question"))
+    result = asyncio.run(
+        chat_stream._build_static_chat_result("오늘 KBO 경기 일정 알려줘.")
+    )
 
     assert result is not None
     assert result["model_usage"] == []
@@ -704,7 +972,14 @@ def test_chat_endpoint_admission_dependencies_are_explicit() -> None:
 
     assert chat_stream.rate_limit_chat_dependency in completion_deps
     assert chat_stream.rate_limit_chat_dependency in get_stream_deps
-    assert chat_stream.rate_limit_chat_dependency not in post_stream_deps
+    expected_admission_order = [
+        chat_stream.rate_limit_chat_dependency,
+        chat_stream.require_ai_internal_token,
+        chat_stream._validate_chat_filters_before_agent,
+        chat_stream._get_chat_agent,
+    ]
+    assert completion_deps == expected_admission_order
+    assert post_stream_deps == expected_admission_order
 
 
 def test_chat_cache_admin_stats_uses_async_connection_context(
@@ -729,7 +1004,10 @@ def test_chat_cache_admin_stats_uses_async_connection_context(
 
     response = client.get(
         "/ai/chat/cache/stats",
-        headers={"X-Cache-Admin-Token": "admin-token"},
+        headers={
+            "X-Internal-Api-Key": "expected-token",
+            "X-Cache-Admin-Token": "admin-token",
+        },
     )
 
     assert response.status_code == 200
@@ -760,7 +1038,10 @@ def test_chat_cache_admin_delete_key_uses_async_connection_context(
 
     response = client.delete(
         "/ai/chat/cache/cache-key-1",
-        headers={"X-Cache-Admin-Token": "admin-token"},
+        headers={
+            "X-Internal-Api-Key": "expected-token",
+            "X-Cache-Admin-Token": "admin-token",
+        },
     )
 
     assert response.status_code == 200
@@ -816,7 +1097,9 @@ async def test_chat_live_event_generator_finalizes_usage_after_answer_exhaustion
         )
     ]
 
-    meta = json.loads(next(event["data"] for event in events if event["event"] == "meta"))
+    meta = json.loads(
+        next(event["data"] for event in events if event["event"] == "meta")
+    )
     assert meta["model_usage"] == [_FakeUsage().to_dict()]
     assert meta["model_usage_complete"] is True
 
@@ -845,7 +1128,9 @@ async def test_chat_live_event_generator_marks_usage_incomplete_on_early_close()
         )
     ]
 
-    meta = json.loads(next(event["data"] for event in events if event["event"] == "meta"))
+    meta = json.loads(
+        next(event["data"] for event in events if event["event"] == "meta")
+    )
     assert meta["model_usage_complete"] is False
     assert meta["finish_reason"] == "cancelled"
 
@@ -857,7 +1142,11 @@ async def test_chat_live_event_generator_marks_terminal_answer_failure_incomplet
     async def stream():
         yield {
             "type": "metadata",
-            "data": {"intent": "freeform", "verified": True, "model_usage": [_FakeUsage()]},
+            "data": {
+                "intent": "freeform",
+                "verified": True,
+                "model_usage": [_FakeUsage()],
+            },
         }
         yield {"type": "answer_chunk", "content": "partial"}
         raise RuntimeError("terminal answer failure")
@@ -881,7 +1170,9 @@ async def test_chat_live_event_generator_marks_terminal_answer_failure_incomplet
 
     message_events = [event for event in events if event["event"] == "message"]
     error_events = [event for event in events if event["event"] == "error"]
-    meta = json.loads(next(event["data"] for event in events if event["event"] == "meta"))
+    meta = json.loads(
+        next(event["data"] for event in events if event["event"] == "meta")
+    )
     assert len(message_events) == 2
     assert json.loads(message_events[0]["data"]) == {"delta": "partial"}
     assert json.loads(message_events[1]["data"])["delta"].startswith("지금 답변이")
@@ -912,7 +1203,9 @@ async def test_chat_event_generator_exposes_usage_after_normal_completion():
         )
     ]
 
-    meta = json.loads(next(event["data"] for event in events if event["event"] == "meta"))
+    meta = json.loads(
+        next(event["data"] for event in events if event["event"] == "meta")
+    )
     assert meta["model_usage"] == [_FakeUsage().to_dict()]
     assert meta["model_usage_complete"] is True
 
@@ -942,7 +1235,9 @@ async def test_chat_event_generator_marks_usage_incomplete_on_early_close():
         )
     ]
 
-    meta = json.loads(next(event["data"] for event in events if event["event"] == "meta"))
+    meta = json.loads(
+        next(event["data"] for event in events if event["event"] == "meta")
+    )
     assert meta["model_usage_complete"] is False
 
 
@@ -961,6 +1256,7 @@ async def test_chat_stream_get_passes_validated_question_and_history(monkeypatch
         json.dumps(history, ensure_ascii=False).encode("utf-8")
     ).decode("ascii")
     request = SimpleNamespace(query_params={"history": history_payload})
+    agent = object()
     monkeypatch.setattr(chat_stream, "_stream_response", fake_stream_response)
 
     result = await chat_stream.chat_stream_get(
@@ -968,12 +1264,34 @@ async def test_chat_stream_get_passes_validated_question_and_history(monkeypatch
         style="markdown",
         _=None,
         __=None,
-        pipeline=object(),
+        agent=agent,
         request=request,
     )
 
     assert result == {"ok": True}
     assert captured["question"] == "LG 흐름 알려줘"
     assert captured["history"] == history
+    assert captured["agent"] is agent
     assert captured["filters"] is None
     assert captured["cache_key"] is None
+
+
+def test_decode_history_payload_skips_non_object_messages():
+    history = [
+        {"role": "user", "content": "이전 질문"},
+        None,
+        1,
+        {"role": ["user"], "content": "잘못된 role"},
+    ]
+
+    assert chat_stream._decode_history_payload(history) == [
+        {"role": "user", "content": "이전 질문"}
+    ]
+
+
+def test_decode_history_payload_ignores_non_list_decoded_json():
+    payload = base64.b64encode(
+        json.dumps({"role": "user", "content": "이전 질문"}).encode("utf-8")
+    ).decode("ascii")
+
+    assert chat_stream._decode_history_payload(payload) is None

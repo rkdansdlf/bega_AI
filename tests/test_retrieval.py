@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import logging
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from app.core import retrieval
 from app.core.retrieval import (
     _RRF_K_BY_INTENT,
     _resolve_rrf_k,
     record_retrieval_event,
     similarity_search,
 )
+from app.core.retrieval_contract import RetrievalContractViolation
 
 
 class _DummyCursor:
@@ -69,7 +73,7 @@ class _RaisingEventCursor(_DummyCursor):
     ):
         await super().execute(query, params)
         if "INSERT INTO rag_retrieval_events" in query:
-            raise RuntimeError("event table unavailable")
+            raise RuntimeError("synthetic private search query sentinel")
 
 
 class _RaisingEventConnection(_DummyConnection):
@@ -335,28 +339,53 @@ async def test_record_retrieval_event_inserts_best_effort_payload() -> None:
 
 
 @pytest.mark.asyncio
-async def test_record_retrieval_event_swallows_event_insert_failure() -> None:
+async def test_record_retrieval_event_swallows_failure_without_logging_query(
+    caplog,
+) -> None:
     conn = _RaisingEventConnection([])
 
-    await record_retrieval_event(
-        conn,
-        user_query="DB 장애",
-        intent="stat",
-        rewritten_queries=[],
-        metadata_filter={},
-        retrieved_chunk_ids=[],
-        selected_chunk_ids=[],
-        scores=[],
-        latency_ms=1,
-        success=False,
-        error_type="db_unavailable",
-    )
+    with caplog.at_level(logging.WARNING, logger="app.core.retrieval"):
+        await record_retrieval_event(
+            conn,
+            user_query="synthetic query",
+            intent="stat",
+            rewritten_queries=[],
+            metadata_filter={},
+            retrieved_chunk_ids=[],
+            selected_chunk_ids=[],
+            scores=[],
+            latency_ms=1,
+            success=False,
+            error_type="db_unavailable",
+        )
 
     assert conn.last_cursor is not None
     assert any(
         "INSERT INTO rag_retrieval_events" in query
         for query, _params in conn.last_cursor.executed
     )
+    assert "RuntimeError" in caplog.text
+    assert "synthetic private search query sentinel" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_vector_index_detection_logs_exception_type_without_message(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    sentinel = "synthetic private database connection detail"
+
+    class _UnavailableConnection:
+        def cursor(self):
+            raise RuntimeError(sentinel)
+
+    monkeypatch.setattr(retrieval, "_detected_vector_index", None)
+
+    with caplog.at_level(logging.DEBUG, logger="app.core.retrieval"):
+        index = await retrieval._detect_active_index(_UnavailableConnection())
+
+    assert index == "ivfflat"
+    assert "RuntimeError" in caplog.text
+    assert sentinel not in caplog.text
 
 
 # ── RRF k intent-aware 테스트 ─────────────────────────────────────────────────
@@ -389,3 +418,208 @@ def test_rrf_k_by_intent_dict_covers_expected_intents() -> None:
         "stats_lookup",
         "comparison",
     }
+
+
+@pytest.mark.parametrize("lookup_failure", ["raises", "missing"])
+@pytest.mark.asyncio
+async def test_similarity_search_fails_closed_when_active_generation_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    lookup_failure: str,
+) -> None:
+    async def chunks_exist(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    async def no_session_setup(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def active_generation(*_args: Any, **_kwargs: Any) -> Any:
+        if lookup_failure == "raises":
+            raise RuntimeError("synthetic registry unavailable")
+        return None
+
+    monkeypatch.setattr("app.core.retrieval._rag_chunks_exists", chunks_exist)
+    monkeypatch.setattr("app.core.retrieval._ensure_pgvector_session", no_session_setup)
+    monkeypatch.setattr("app.core.retrieval.get_active_generation", active_generation)
+    connection = _DummyConnection(
+        [
+            {
+                "id": 999,
+                "title": "stale synthetic generation",
+                "content": "stale synthetic generation",
+                "source_table": "markdown_docs",
+                "source_row_id": "synthetic-stale",
+                "meta": {},
+                "similarity": 0.99,
+            }
+        ]
+    )
+    settings = SimpleNamespace(
+        rag_embedding_store="inline",
+        rag_generation_gate_enabled=True,
+        rag_generation_cache_ttl_s=0,
+        rag_retrieval_active_filter_enabled=True,
+        retrieval_statement_timeout_ms=1000,
+    )
+
+    with pytest.raises(RetrievalContractViolation, match="active generation"):
+        await similarity_search(
+            connection,
+            [0.1, 0.2, 0.3],
+            limit=1,
+            settings=settings,
+        )
+
+    assert connection.last_cursor is None
+
+
+@pytest.mark.asyncio
+async def test_similarity_search_filters_by_resolved_active_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def chunks_exist(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    async def no_session_setup(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def active_generation(*_args: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(
+            generation_id="active-synthetic-v2",
+            signature=("synthetic-model-v2", 3, 2),
+        )
+
+    monkeypatch.setattr("app.core.retrieval._rag_chunks_exists", chunks_exist)
+    monkeypatch.setattr("app.core.retrieval._ensure_pgvector_session", no_session_setup)
+    monkeypatch.setattr("app.core.retrieval.get_active_generation", active_generation)
+    rows = [
+        {
+            "id": 1,
+            "title": "active synthetic generation",
+            "content": "active synthetic generation",
+            "source_table": "markdown_docs",
+            "source_row_id": "synthetic-active",
+            "meta": {},
+            "similarity": 0.8,
+        }
+    ]
+    connection = _DummyConnection(rows)
+    settings = SimpleNamespace(
+        rag_embedding_store="inline",
+        rag_generation_gate_enabled=True,
+        rag_generation_cache_ttl_s=0,
+        rag_retrieval_active_filter_enabled=False,
+        retrieval_statement_timeout_ms=1000,
+    )
+
+    result = await similarity_search(
+        connection,
+        [0.1, 0.2, 0.3],
+        limit=1,
+        settings=settings,
+    )
+
+    _assert_rows_preserved(result, rows)
+    assert result[0]["index_generation"] == "active-synthetic-v2"
+    assert connection.last_cursor is not None
+    sql, params = connection.last_cursor.executed[-1]
+    assert "embedding_model = %s" in sql
+    assert "embedding_dim = %s" in sql
+    assert "embedding_version = %s" in sql
+    assert params == [
+        "[0.10000000,0.20000000,0.30000000]",
+        "game_inning_scores",
+        "synthetic-model-v2",
+        3,
+        2,
+        "[0.10000000,0.20000000,0.30000000]",
+        1,
+    ]
+
+
+@pytest.mark.parametrize("physical_store", [False, True])
+@pytest.mark.asyncio
+async def test_exact_term_fallback_cannot_reexpose_inactive_or_expired_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    physical_store: bool,
+) -> None:
+    from app.tools.document_query import DOCUMENT_SOURCE_TABLES, DocumentQueryTool
+
+    generation = (
+        SimpleNamespace(generation_id="active-synthetic-v2") if physical_store else None
+    )
+
+    async def resolve_generation(*_args: Any, **_kwargs: Any) -> Any:
+        return generation
+
+    monkeypatch.setattr(
+        "app.tools.document_query.resolve_retrieval_generation", resolve_generation
+    )
+
+    class Cursor:
+        def __init__(self) -> None:
+            self.query: str | None = None
+            self.params: list[Any] | None = None
+
+        async def execute(self, query: str, params: list[Any]) -> None:
+            self.query = str(query)
+            self.params = list(params)
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": 7,
+                    "title": "Synthetic term",
+                    "content": "Synthetic term definition",
+                    "source_table": "markdown_docs",
+                    "source_row_id": "synthetic-term-7",
+                    "meta": {},
+                }
+            ]
+
+        async def __aenter__(self) -> Cursor:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            return False
+
+    class Connection:
+        def __init__(self) -> None:
+            self.last_cursor: Cursor | None = None
+
+        def cursor(self, row_factory: Any = None) -> Cursor:
+            self.last_cursor = Cursor()
+            return self.last_cursor
+
+    connection = Connection()
+    settings = SimpleNamespace(
+        rag_embedding_store="generations" if physical_store else "inline",
+        # The exact-term path must enforce lifecycle checks even if the optional
+        # filter on the ordinary vector path has been disabled.
+        rag_retrieval_active_filter_enabled=False,
+    )
+    tool = DocumentQueryTool(connection, settings=settings)
+
+    result = await tool._search_exact_term_documents(
+        connection, "syntheticterm", limit=4
+    )
+
+    assert [row["source_row_id"] for row in result] == ["synthetic-term-7"]
+    assert connection.last_cursor is not None
+    sql = connection.last_cursor.query
+    assert sql is not None
+    prefix = "r." if physical_store else ""
+    assert f"COALESCE({prefix}is_active, true) = true" in sql
+    assert f"({prefix}expires_at IS NULL OR {prefix}expires_at > now())" in sql
+    assert f"({prefix}valid_from IS NULL OR {prefix}valid_from <= now())" in sql
+    assert f"({prefix}valid_to IS NULL OR {prefix}valid_to > now())" in sql
+    assert f"{prefix}source_table = ANY(%s)" in sql
+
+    if physical_store:
+        assert "JOIN rag_chunk_embeddings e" in sql
+        assert generation is not None
+    expected_params: list[Any] = [list(DOCUMENT_SOURCE_TABLES)]
+    if physical_store:
+        expected_params.insert(0, "active-synthetic-v2")
+    expected_params.extend(["%syntheticterm%"] * 3)
+    expected_params.append(4)
+    assert connection.last_cursor.params == expected_params

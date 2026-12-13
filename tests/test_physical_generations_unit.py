@@ -174,7 +174,12 @@ def test_physical_readiness_codes():
     ok = comp(
         True,
         True,
-        {"generation_id": "g1", "dimension": 256, "index_live": True, "has_rows": True},
+        {
+            "generation_id": "g1",
+            "dimension": 256,
+            "index_live": True,
+            "has_searchable_rows": True,
+        },
     )
     assert ok["rag_index"]["status"] == "UP" and ok["rag_vector"]["generation"] == "g1"
     none = comp(True, True, {"error": "no_active_generation"})
@@ -188,7 +193,7 @@ def test_physical_readiness_codes():
             "generation_id": "g1",
             "dimension": 256,
             "index_live": False,
-            "has_rows": True,
+            "has_searchable_rows": True,
         },
     )
     assert no_index["rag_index"]["code"] == "RAG_VECTOR_INDEX_NOT_READY"
@@ -199,7 +204,7 @@ def test_physical_readiness_codes():
             "generation_id": "g1",
             "dimension": 256,
             "index_live": True,
-            "has_rows": False,
+            "has_searchable_rows": False,
         },
     )
     assert empty["rag_vector"]["status"] == "DOWN"

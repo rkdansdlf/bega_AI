@@ -5,32 +5,25 @@
 import logging
 from typing import Dict, Any, Optional
 from datetime import date, timedelta, datetime
-import psycopg
-from psycopg.rows import dict_row
+
+from .baseball_query import fetch_baseball_all, fetch_baseball_one
 
 logger = logging.getLogger(__name__)
 
 
 class GameStrategist:
-    def __init__(self, connection: psycopg.AsyncConnection):
+    def __init__(self, connection: Any):
         self.connection = connection
 
     async def _get_team_id(self, team_name: str) -> Optional[str]:
         """팀 이름으로 ID 조회"""
-        try:
-            async with self.connection.cursor(row_factory=dict_row) as cursor:
-                # 매핑 로직은 간단하게 처리하거나 DB 조회
-                # 여기서는 DB 조회 사용
-                query = "SELECT team_id FROM teams WHERE team_name = %s LIMIT 1"
-                await cursor.execute(query, (team_name,))
-                row = await cursor.fetchone()
-            if row:
-                return row["team_id"]
+        query = "SELECT team_id FROM teams WHERE team_name = %s LIMIT 1"
+        row = await fetch_baseball_one(self.connection, query, (team_name,))
+        if row:
+            return row["team_id"]
 
-            # Fallback: 이미 코드일 경우
-            return team_name
-        except Exception:
-            return team_name
+        # Fallback: already a team code.
+        return team_name
 
     async def check_bullpen_availability(
         self, team_name: str, target_date: str = None
@@ -46,13 +39,13 @@ class GameStrategist:
         if not target_date:
             target_date = date.today().strftime("%Y-%m-%d")
 
-        team_id = await self._get_team_id(team_name)
         target_dt = datetime.strptime(target_date, "%Y-%m-%d").date()
 
         # 최근 3일 데이터 조회 범위
         start_date = target_dt - timedelta(days=3)
 
         try:
+            team_id = await self._get_team_id(team_name)
             # 해당 팀의 불펜 투수 명단 조회 (선발 제외, 혹은 최근 구원 등판 기록 있는 선수)
             # 여기서는 'pitcher' 포지션 선수 중 선발(GS) 비중이 적은 선수 필터링 등의 로직이 필요하지만,
             # 단순화를 위해 최근 기록이 있는 모든 투수를 대상으로 함.
@@ -76,11 +69,9 @@ class GameStrategist:
                 AND g.game_date < %s -- 당일 제외
                 ORDER BY pb.name, g.game_date DESC
             """
-            async with self.connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(
-                    query, (team_id, start_date, target_date, target_date)
-                )
-                rows = await cursor.fetchall()
+            rows = await fetch_baseball_all(
+                self.connection, query, (team_id, start_date, target_dt, target_dt)
+            )
 
             pitcher_status = {}
 
@@ -88,6 +79,8 @@ class GameStrategist:
                 p_id = row["player_id"]
                 name = row["name"]
                 game_date = row["game_date"]
+                if isinstance(game_date, datetime):
+                    game_date = game_date.date()
                 days_ago = (target_dt - game_date).days
                 pitches = row["estimated_pitch_count"]
 
@@ -166,7 +159,10 @@ class GameStrategist:
             return {"team": team_name, "date": target_date, "bullpen_status": results}
 
         except Exception as e:
-            logger.error(f"[GameStrategist] Availability check failed: {e}")
+            logger.error(
+                "[GameStrategist] Availability check failed (error_type=%s)",
+                type(e).__name__,
+            )
             return {"error": str(e)}
 
     async def recommend_pitcher(self, team_name: str, situation: str) -> Dict[str, Any]:

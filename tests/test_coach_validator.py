@@ -23,6 +23,7 @@ from tests.coach_test_support import (
     _install_coach_endpoint_cache_hit,
 )
 
+
 class TestCoachValidator:
     """Coach 응답 검증기 테스트"""
 
@@ -334,6 +335,29 @@ class TestCoachValidator:
         response, error = parse_coach_response(raw)
         assert response is None
         assert error is not None
+
+    def test_parse_validation_failure_does_not_log_model_payload(self, caplog):
+        """Validation diagnostics may contain the invalid model field value."""
+        from app.core.coach_validator import parse_coach_response_with_meta
+
+        sentinel = "SYNTHETIC_PRIVATE_COACH_OUTPUT"
+        raw = json.dumps(
+            {
+                "headline": "테스트",
+                "sentiment": "neutral",
+                "key_metrics": [],
+                "analysis": sentinel,
+                "coach_note": "테스트 노트입니다.",
+            }
+        )
+
+        with caplog.at_level(logging.WARNING, logger="app.core.coach_validator"):
+            response, error, meta = parse_coach_response_with_meta(raw)
+
+        assert response is None
+        assert error is not None
+        assert meta["error_code"] == "schema_validation_error"
+        assert sentinel not in caplog.text
 
     def test_validate_coach_response_warnings(self):
         """Coach 응답 검증 경고 테스트"""

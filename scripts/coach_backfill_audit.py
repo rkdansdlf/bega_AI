@@ -21,8 +21,6 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-os.environ.setdefault("BEGA_SKIP_APP_INIT", "1")
-
 import httpx
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -264,10 +262,18 @@ def effective_request_interval_seconds(
     return normalized
 
 
+def _explicit_env_only_enabled() -> bool:
+    value = (os.getenv("BEGA_EXPLICIT_ENV_ONLY") or "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
 def resolve_default_internal_api_key() -> str:
     env_value = (os.getenv("AI_INTERNAL_TOKEN", "") or "").strip()
     if env_value:
         return env_value
+    if _explicit_env_only_enabled():
+        return ""
+
     workspace_root = PROJECT_ROOT.parent
     token_paths = [
         PROJECT_ROOT / ".env",

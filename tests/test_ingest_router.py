@@ -390,3 +390,16 @@ def test_get_ingestion_run_returns_404_for_unknown_run() -> None:
         )
 
     assert raised.value.status_code == 404
+
+
+def test_ingest_payload_rejects_unauthorized_source_table() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as exc_info:
+        ingest.IngestPayload(
+            title="Fake",
+            content="Some arbitrary text here that should be rejected",
+            source_table="unauthorized_table_xyz",
+            source_row_id="123",
+        )
+    assert "unauthorized source_table" in str(exc_info.value)

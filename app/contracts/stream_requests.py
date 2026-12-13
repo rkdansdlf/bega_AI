@@ -29,6 +29,14 @@ class ChatStreamRequest(BaseModel):
     style: Literal["markdown", "json", "compact"] | None = None
 
 
+class ChatFiltersRequest(BaseModel):
+    """Shared validation for the filters accepted by chat endpoints."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    filters: dict[str, JsonValue] | None = None
+
+
 class CoachAnalyzeRequest(BaseModel):
     """POST `/ai/coach/analyze` body, including existing compatibility aliases."""
 

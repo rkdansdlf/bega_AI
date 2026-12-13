@@ -44,7 +44,7 @@ def _build_client() -> TestClient:
     test_app.include_router(chat_stream.router)
     test_app.include_router(vision.router, prefix="/ai")
     test_app.include_router(coach.router, prefix="/ai")
-    test_app.dependency_overrides[chat_stream.get_agent] = lambda: _DummyAgent()
+    test_app.dependency_overrides[chat_stream._get_chat_agent] = lambda: _DummyAgent()
     test_app.dependency_overrides[chat_stream.rate_limit_chat_dependency] = lambda: None
     test_app.dependency_overrides[vision.rate_limit_vision_dependency] = lambda: None
     test_app.dependency_overrides[coach.get_agent] = lambda: _DummyAgent()
@@ -133,7 +133,9 @@ def test_chat_completion_requires_internal_token(monkeypatch):
         "app.internal_auth.get_settings",
         lambda: SimpleNamespace(resolved_ai_internal_token="expected-token"),
     )
-    monkeypatch.setattr("app.internal_auth.record_security_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.internal_auth.record_security_event", lambda *args, **kwargs: None
+    )
 
     payload = {
         "question": "테스트 질문",
@@ -152,7 +154,9 @@ def test_chat_completion_accepts_internal_token(monkeypatch):
         "app.internal_auth.get_settings",
         lambda: SimpleNamespace(resolved_ai_internal_token="expected-token"),
     )
-    monkeypatch.setattr("app.internal_auth.record_security_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.internal_auth.record_security_event", lambda *args, **kwargs: None
+    )
 
     payload = {
         "question": "테스트 질문",
@@ -179,7 +183,9 @@ def test_ai_vision_ticket_requires_internal_token(monkeypatch):
         "app.internal_auth.get_settings",
         lambda: SimpleNamespace(resolved_ai_internal_token="expected-token"),
     )
-    monkeypatch.setattr("app.internal_auth.record_security_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.internal_auth.record_security_event", lambda *args, **kwargs: None
+    )
 
     with _build_client() as client:
         response = client.post(
@@ -199,7 +205,9 @@ def test_ai_vision_ticket_accepts_internal_token(monkeypatch):
         "app.internal_auth.get_settings",
         lambda: SimpleNamespace(resolved_ai_internal_token="expected-token"),
     )
-    monkeypatch.setattr("app.internal_auth.record_security_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.internal_auth.record_security_event", lambda *args, **kwargs: None
+    )
     monkeypatch.setattr(
         "app.routers.vision._read_ticket_image_with_limit", _sentinel_reader
     )
@@ -220,7 +228,9 @@ def test_ai_coach_analyze_requires_internal_token(monkeypatch):
         "app.internal_auth.get_settings",
         lambda: SimpleNamespace(resolved_ai_internal_token="expected-token"),
     )
-    monkeypatch.setattr("app.internal_auth.record_security_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.internal_auth.record_security_event", lambda *args, **kwargs: None
+    )
 
     payload = {
         "home_team_id": "LG",
@@ -243,7 +253,9 @@ def test_ai_coach_analyze_accepts_internal_token(monkeypatch):
         "app.internal_auth.get_settings",
         lambda: SimpleNamespace(resolved_ai_internal_token="expected-token"),
     )
-    monkeypatch.setattr("app.internal_auth.record_security_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.internal_auth.record_security_event", lambda *args, **kwargs: None
+    )
     monkeypatch.setattr("app.routers.coach.get_connection_pool", _sentinel_pool)
 
     payload = {

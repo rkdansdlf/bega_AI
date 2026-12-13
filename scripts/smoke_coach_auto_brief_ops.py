@@ -16,24 +16,31 @@ from typing import Any
 
 import httpx
 
-os.environ.setdefault("BEGA_SKIP_APP_INIT", "1")
-
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app.routers.coach_auto_brief_ops import (
-    CoachAutoBriefOpsGateThresholdsInput as GateThresholds,
-    _build_auto_brief_health_snapshot_from_inputs,
-    _resolve_requested_window,
-    build_auto_brief_ops_gate,
-    collect_auto_brief_health_inputs,
-)
-from scripts.batch_coach_auto_brief import _resolve_cache_state_label
-from scripts.batch_coach_matchup_cache import (
-    WORKSPACE_ROOT,
-    MatchupTarget,
-    call_analyze,
-    resolve_default_internal_api_key,
-)
+_previous_skip_app_init = os.environ.get("BEGA_SKIP_APP_INIT")
+os.environ["BEGA_SKIP_APP_INIT"] = "1"
+try:
+    from app.routers.coach_auto_brief_ops import (
+        CoachAutoBriefOpsGateThresholdsInput as GateThresholds,
+        _build_auto_brief_health_snapshot_from_inputs,
+        _resolve_requested_window,
+        build_auto_brief_ops_gate,
+        collect_auto_brief_health_inputs,
+    )
+    from scripts.batch_coach_auto_brief import _resolve_cache_state_label
+    from scripts.batch_coach_matchup_cache import (
+        WORKSPACE_ROOT,
+        MatchupTarget,
+        _preload_workspace_env,
+        call_analyze,
+        resolve_default_internal_api_key,
+    )
+finally:
+    if _previous_skip_app_init is None:
+        os.environ.pop("BEGA_SKIP_APP_INIT", None)
+    else:
+        os.environ["BEGA_SKIP_APP_INIT"] = _previous_skip_app_init
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8001"
 
@@ -416,6 +423,7 @@ async def async_main(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    _preload_workspace_env(WORKSPACE_ROOT)
     return asyncio.run(async_main(parse_args()))
 
 

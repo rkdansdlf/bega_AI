@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 from typing import Any
 
+from .embedding_generations import get_active_generation
 from .oracle_rag import (
     acquire_cursor,
     oracle_rag_readiness,
@@ -113,14 +114,25 @@ async def _close_cursor(cursor: Any) -> None:
             await result
 
 
-async def _probe_physical_generation(conn: Any) -> dict[str, object]:
+async def _probe_physical_generation(
+    conn: Any, settings: Any = None
+) -> dict[str, object]:
     """Live state of the ACTIVE generation for the physical embedding store.
 
     Reads the index from pg_index (not the registry's ``index_ready`` flag) so a
     dropped or invalidated index is caught even if the registry is stale.
     """
+    active_filter = ""
+    if bool(getattr(settings, "rag_retrieval_active_filter_enabled", True)):
+        active_filter = """
+          AND COALESCE(r.is_active, true) = true
+          AND (r.expires_at IS NULL OR r.expires_at > now())
+          AND (r.valid_from IS NULL OR r.valid_from <= now())
+          AND (r.valid_to IS NULL OR r.valid_to > now())
+        """
     try:
-        cursor = await conn.execute("""
+        cursor = await conn.execute(
+            """
             SELECT g.generation_id, g.embedding_dim,
                    EXISTS (
                        SELECT 1 FROM pg_index i
@@ -130,12 +142,20 @@ async def _probe_physical_generation(conn: Any) -> dict[str, object]:
                          AND i.indisvalid AND i.indisready
                    ) AS index_live,
                    EXISTS (
-                       SELECT 1 FROM rag_chunk_embeddings e
-                       WHERE e.generation_id = g.generation_id LIMIT 1
-                   ) AS has_rows
+                       SELECT 1
+                       FROM rag_chunk_embeddings e
+                       JOIN rag_chunks r ON r.id = e.chunk_id
+                       WHERE e.generation_id = g.generation_id
+                         AND e.content_hash IS NOT DISTINCT FROM r.content_hash
+                       """
+            + active_filter
+            + """
+                       LIMIT 1
+                   ) AS has_searchable_rows
             FROM rag_embedding_generations g
             WHERE g.status = 'ACTIVE'
-            """)
+            """
+        )
     except Exception:  # noqa: BLE001 - migrations 007/009 not applied
         return {"error": "registry_unavailable"}
     row = await cursor.fetchone()
@@ -145,12 +165,15 @@ async def _probe_physical_generation(conn: Any) -> dict[str, object]:
         "generation_id": str(row[0]),
         "dimension": int(row[1]),
         "index_live": bool(row[2]),
-        "has_rows": bool(row[3]),
+        "has_searchable_rows": bool(row[3]),
     }
 
 
 def _physical_components(
-    table_ready: bool, extension_ready: bool, physical: dict[str, object]
+    table_ready: bool,
+    extension_ready: bool,
+    physical: dict[str, object],
+    expected_dimension: int | None = None,
 ) -> dict[str, dict[str, object]]:
     """Readiness for ``RAG_EMBEDDING_STORE=generations`` (fail closed)."""
     base_ok = table_ready and extension_ready
@@ -172,6 +195,10 @@ def _physical_components(
             "rag_index": _down(code),
         }
     dim = int(physical["dimension"])
+    searchable_rows = bool(physical["has_searchable_rows"])
+    dimension_matches = expected_dimension is None or dim == max(
+        1, int(expected_dimension)
+    )
     return {
         "rag_storage": _up("RAG_STORAGE_READY"),
         "rag_schema": (
@@ -183,8 +210,19 @@ def _physical_components(
                 dimension=dim,
                 generation=physical["generation_id"],
             )
-            if base_ok and physical["has_rows"]
-            else _down("RAG_VECTOR_CAPABILITY_NOT_READY", dimension=dim)
+            if base_ok and searchable_rows and dimension_matches
+            else _down(
+                (
+                    "RAG_EMBEDDING_DIMENSION_MISMATCH"
+                    if base_ok and not dimension_matches
+                    else (
+                        "RAG_CORPUS_EMPTY"
+                        if base_ok and not searchable_rows
+                        else "RAG_VECTOR_CAPABILITY_NOT_READY"
+                    )
+                ),
+                dimension=dim,
+            )
         ),
         "rag_index": (
             _up("RAG_VECTOR_INDEX_READY", generation=physical["generation_id"])
@@ -194,22 +232,91 @@ def _physical_components(
     }
 
 
-async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, object]]:
-    expected_index = (
-        "idx_rag_chunks_embedding_halfvec_hnsw"
-        if str(getattr(settings, "ai_vector_quantization", "")).lower() == "halfvec"
-        else "idx_rag_chunks_embedding_hnsw"
+async def _postgres_inline_searchable_rows(
+    conn: Any, settings: Any
+) -> tuple[bool, str | None]:
+    filters = ["r.embedding IS NOT NULL"]
+    params: list[object] = []
+    if bool(getattr(settings, "rag_retrieval_active_filter_enabled", True)):
+        filters.extend(
+            [
+                "COALESCE(r.is_active, true) = true",
+                "(r.expires_at IS NULL OR r.expires_at > now())",
+                "(r.valid_from IS NULL OR r.valid_from <= now())",
+                "(r.valid_to IS NULL OR r.valid_to > now())",
+            ]
+        )
+    if bool(getattr(settings, "rag_generation_gate_enabled", False)):
+        try:
+            generation = await get_active_generation(
+                conn,
+                ttl=getattr(settings, "rag_generation_cache_ttl_s", None),
+            )
+        except Exception:  # noqa: BLE001 - readiness must not claim an unknown corpus.
+            return False, "RAG_GENERATION_REGISTRY_UNAVAILABLE"
+        if generation is None:
+            return False, "RAG_GENERATION_NOT_ACTIVE"
+        filters.extend(
+            [
+                "r.embedding_model = %s",
+                "r.embedding_dim = %s",
+                "r.embedding_version = %s",
+            ]
+        )
+        params.extend(generation.signature)
+
+    cursor = await conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM rag_chunks r WHERE "
+        + " AND ".join(filters)
+        + ")",
+        tuple(params),
     )
+    row = await cursor.fetchone()
+    return bool(row and row[0]), None
+
+
+async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, object]]:
+    quantization = (
+        str(getattr(settings, "ai_vector_quantization", "none")).lower().strip()
+    )
+    if quantization == "halfvec":
+        expected_index = "idx_rag_chunks_embedding_halfvec_hnsw"
+        expected_index_key = (
+            rf"^embedding::([a-z_][a-z0-9_$]*\.)?halfvec"
+            rf"{max(1, int(settings.embed_dim))}$"
+        )
+        index_key_condition = """
+                      i.indkey[0] = 0
+                      AND i.indexprs IS NOT NULL
+                      AND regexp_replace(
+                          pg_get_expr(i.indexprs, i.indrelid),
+                          '[[:space:]()]', '', 'g'
+                      ) ~ %s
+        """
+        expected_opclass = "halfvec_cosine_ops"
+        index_params: tuple[object, ...] = (
+            expected_index,
+            expected_index_key,
+            expected_opclass,
+        )
+    else:
+        expected_index = "idx_rag_chunks_embedding_hnsw"
+        index_key_condition = """
+                      i.indexprs IS NULL
+                      AND i.indkey[0] = embedding_attribute.attnum
+        """
+        expected_opclass = "vector_cosine_ops"
+        index_params = (expected_index, expected_opclass)
     async with pool.connection(timeout=1.5) as conn:
         await conn.execute("SELECT 1")
         cursor = await conn.execute(
-            """
+            f"""
             SELECT
                 EXISTS (
                     SELECT 1
                     FROM pg_class c
                     JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE c.relname = 'rag_chunks'
+                    WHERE c.oid = to_regclass('rag_chunks')
                       AND c.relkind IN ('r', 'p')
                       AND n.nspname = ANY(current_schemas(false))
                 ) AS table_ready,
@@ -221,29 +328,48 @@ async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, objec
                     FROM pg_attribute a
                     JOIN pg_class c ON c.oid = a.attrelid
                     JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE c.relname = 'rag_chunks'
+                    WHERE c.oid = to_regclass('rag_chunks')
                       AND n.nspname = ANY(current_schemas(false))
                       AND a.attname = 'embedding'
                       AND NOT a.attisdropped
-                    LIMIT 1
                 ), '') AS embedding_type,
                 EXISTS (
                     SELECT 1
                     FROM pg_index i
                     JOIN pg_class index_class ON index_class.oid = i.indexrelid
                     JOIN pg_am am ON am.oid = index_class.relam
+                    JOIN pg_class table_class ON table_class.oid = i.indrelid
+                    JOIN pg_namespace table_namespace
+                      ON table_namespace.oid = table_class.relnamespace
+                    JOIN pg_attribute embedding_attribute
+                      ON embedding_attribute.attrelid = table_class.oid
+                     AND embedding_attribute.attname = 'embedding'
+                     AND NOT embedding_attribute.attisdropped
+                    JOIN pg_opclass opclass ON opclass.oid = i.indclass[0]
                     WHERE index_class.relname = %s
+                      AND table_class.oid = to_regclass('rag_chunks')
+                      AND table_class.relkind IN ('r', 'p')
+                      AND table_namespace.nspname = ANY(current_schemas(false))
+                      AND i.indnkeyatts = 1
+                      AND {index_key_condition}
+                      AND opclass.opcname = %s
                       AND i.indisvalid
                       AND i.indisready
                       AND am.amname = 'hnsw'
                 ) AS index_ready
             """,
-            (expected_index,),
+            index_params,
         )
         row = await cursor.fetchone()
         physical = None
+        searchable_inline = False
+        searchable_error = None
         if str(getattr(settings, "rag_embedding_store", "inline")) == "generations":
-            physical = await _probe_physical_generation(conn)
+            physical = await _probe_physical_generation(conn, settings)
+        elif bool(row and row[0] and row[1]):
+            searchable_inline, searchable_error = (
+                await _postgres_inline_searchable_rows(conn, settings)
+            )
 
     table_ready = bool(row and row[0])
     extension_ready = bool(row and row[1])
@@ -252,7 +378,35 @@ async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, objec
     expected_type = f"vector({max(1, int(settings.embed_dim))})"
     dimension_ready = embedding_type == expected_type
     if physical is not None:
-        return _physical_components(table_ready, extension_ready, physical)
+        return _physical_components(
+            table_ready,
+            extension_ready,
+            physical,
+            expected_dimension=int(settings.embed_dim),
+        )
+    vector_ready = (
+        table_ready
+        and extension_ready
+        and dimension_ready
+        and searchable_inline
+        and searchable_error is None
+    )
+    vector_code = (
+        searchable_error
+        if searchable_error is not None
+        else (
+            "RAG_CORPUS_EMPTY"
+            if table_ready
+            and extension_ready
+            and dimension_ready
+            and not searchable_inline
+            else (
+                "RAG_EMBEDDING_DIMENSION_MISMATCH"
+                if table_ready and extension_ready and embedding_type
+                else "RAG_VECTOR_CAPABILITY_NOT_READY"
+            )
+        )
+    )
     return {
         "rag_storage": _up("RAG_STORAGE_READY"),
         "rag_schema": (
@@ -260,13 +414,9 @@ async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, objec
         ),
         "rag_vector": (
             _up("RAG_VECTOR_READY", dimension=int(settings.embed_dim))
-            if table_ready and extension_ready and dimension_ready
+            if vector_ready
             else _down(
-                (
-                    "RAG_EMBEDDING_DIMENSION_MISMATCH"
-                    if table_ready and extension_ready and embedding_type
-                    else "RAG_VECTOR_CAPABILITY_NOT_READY"
-                ),
+                vector_code,
                 dimension=int(settings.embed_dim),
             )
         ),
@@ -319,7 +469,8 @@ async def _probe_oracle(pool: Any, settings: Any) -> dict[str, dict[str, object]
     vectors = int(oracle.get("vector_rows") or 0)
     matching = int(oracle.get("matching_dim_rows") or 0)
     missing = int(oracle.get("missing_rows") or 0)
-    vector_ready = matching == vectors and missing == 0
+    retrievable = int(oracle.get("retrievable_rows") or 0)
+    vector_ready = retrievable > 0 and matching == vectors and missing == 0
     return {
         "rag_storage": _up("RAG_STORAGE_READY"),
         "rag_schema": _up("RAG_SCHEMA_READY"),
@@ -327,7 +478,11 @@ async def _probe_oracle(pool: Any, settings: Any) -> dict[str, dict[str, object]
             _up("RAG_VECTOR_READY", dimension=int(settings.embed_dim))
             if vector_ready
             else _down(
-                "RAG_EMBEDDING_DIMENSION_MISMATCH",
+                (
+                    "RAG_EMBEDDING_DIMENSION_MISMATCH"
+                    if retrievable > 0
+                    else "RAG_CORPUS_EMPTY"
+                ),
                 dimension=int(settings.embed_dim),
             )
         ),

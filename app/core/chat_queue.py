@@ -62,11 +62,15 @@ class ChatQueueReservation:
         self,
         disconnect_checker: Optional[DisconnectChecker] = None,
     ):
-        async for status in self._queue.iter_statuses(
+        statuses = self._queue.iter_statuses(
             self.reservation_id,
             disconnect_checker=disconnect_checker,
-        ):
-            yield status
+        )
+        try:
+            async for status in statuses:
+                yield status
+        finally:
+            await statuses.aclose()
 
 
 class InMemoryChatQueue:
@@ -150,6 +154,11 @@ class InMemoryChatQueue:
 
     async def cancel(self, reservation_id: int) -> None:
         async with self._lock:
+            if (
+                reservation_id not in self._waiting
+                and reservation_id not in self._admitted
+            ):
+                return
             self._remove_waiting_locked(reservation_id)
             self._admitted.discard(reservation_id)
             self._record_event_locked("cancelled")
@@ -157,6 +166,8 @@ class InMemoryChatQueue:
 
     async def release(self, reservation_id: int) -> None:
         async with self._lock:
+            if reservation_id not in self._admitted:
+                return
             self._admitted.discard(reservation_id)
             self._record_event_locked("released")
             self._record_depth_locked()

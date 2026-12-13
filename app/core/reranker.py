@@ -130,7 +130,10 @@ class HTTPCrossEncoderReranker:
             if not scored:
                 raise ValueError("empty rerank response")
         except Exception as exc:  # noqa: BLE001 - fail open to score ordering
-            logger.warning("[Reranker] provider failed, using score order: %s", exc)
+            logger.warning(
+                "[Reranker] provider failed, using score order (error_type=%s)",
+                type(exc).__name__,
+            )
             fallback = await self._fallback.rerank(query, docs, top_n)
             fallback.degraded = True
             fallback.reason = type(exc).__name__

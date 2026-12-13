@@ -7,6 +7,7 @@ import pytest
 import app.deps
 import scripts.coach_grounding_audit as audit_module
 from app.routers.coach import EvidenceSeriesState, GameEvidence, assess_game_evidence
+from scripts import coach_grounding_audit as audit_module
 from scripts.coach_grounding_audit import (
     BackendMatchMeta,
     build_league_context,
@@ -23,6 +24,28 @@ from scripts.coach_grounding_audit import (
     validate_capture,
     write_report_files,
 )
+
+
+def test_main_preloads_workspace_env_before_argument_parsing(monkeypatch) -> None:
+    events: list[tuple[str, object]] = []
+
+    monkeypatch.setattr(
+        audit_module,
+        "_preload_workspace_env",
+        lambda root: events.append(("preload", root)),
+    )
+
+    def stop_after_parse(argv=None):
+        events.append(("parse", argv))
+        raise RuntimeError("stop after verifying preload order")
+
+    monkeypatch.setattr(audit_module, "parse_args", stop_after_parse)
+
+    with pytest.raises(RuntimeError, match="stop after verifying preload order"):
+        audit_module.main()
+
+    assert [event[0] for event in events] == ["preload", "parse"]
+    assert events[0][1] == audit_module.WORKSPACE_ROOT
 
 
 def _build_evidence(**overrides):

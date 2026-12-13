@@ -8,7 +8,7 @@ import json
 import logging
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 import psycopg
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
@@ -23,7 +23,7 @@ from .core.oracle_rag import (
     OracleRagPool,
     is_oracle_rag_url,
 )
-from .core.oracle_baseball import OracleBaseballPool
+from .core.oracle_baseball import OracleBaseballPool, oracledb as oracle_driver
 from .core.rag_runtime import (
     RagConfigurationError,
     RagDependencyUnavailable,
@@ -71,6 +71,16 @@ BASEBALL_DB_POOL_MIN_SIZE = 1
 BASEBALL_DB_POOL_MAX_SIZE = 6
 RAG_DB_POOL_MIN_SIZE = 1
 RAG_DB_POOL_MAX_SIZE = 8
+_DB_CONNECTION_FAILURE_TYPES = (
+    PoolTimeout,
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+    TimeoutError,
+    OSError,
+)
+_BASEBALL_CONNECTION_FAILURE_TYPES = _DB_CONNECTION_FAILURE_TYPES + (
+    (oracle_driver.OperationalError,) if oracle_driver is not None else ()
+)
 INGEST_ORCHESTRATION_MIGRATION_SQLS = tuple(
     (Path(__file__).resolve().parent / "db" / "migrations" / filename).read_text(
         encoding="utf-8"
@@ -410,7 +420,7 @@ def _snapshot_connection_pool_stats(
         try:
             stats = get_stats()
         except Exception as exc:  # noqa: BLE001
-            snapshot["stats_error"] = str(exc)
+            snapshot["stats_error_type"] = type(exc).__name__
         else:
             if isinstance(stats, dict):
                 snapshot["stats"] = stats
@@ -439,33 +449,37 @@ async def close_connection_pool() -> None:
     """앱 종료 시 커넥션 풀을 닫습니다."""
     global _connection_pool
     pool = _connection_pool
-    _connection_pool = None
     if pool is not None:
         await pool.close()
+        if _connection_pool is pool:
+            _connection_pool = None
 
 
 async def close_ingest_connection_pool() -> None:
     global _ingest_connection_pool
     pool = _ingest_connection_pool
-    _ingest_connection_pool = None
     if pool is not None:
         await pool.close()
+        if _ingest_connection_pool is pool:
+            _ingest_connection_pool = None
 
 
 async def close_rag_connection_pool() -> None:
     global _rag_connection_pool
     pool = _rag_connection_pool
-    _rag_connection_pool = None
     if pool is not None:
         await pool.close()
+        if _rag_connection_pool is pool:
+            _rag_connection_pool = None
 
 
 async def close_baseball_connection_pool() -> None:
     global _baseball_connection_pool
     pool = _baseball_connection_pool
-    _baseball_connection_pool = None
     if pool is not None:
         await pool.close()
+        if _baseball_connection_pool is pool:
+            _baseball_connection_pool = None
 
 
 async def _chat_cache_cleanup_loop(interval_seconds: int = 3600) -> None:
@@ -489,7 +503,10 @@ async def _chat_cache_cleanup_loop(interval_seconds: int = 3600) -> None:
                     semantic_deleted,
                 )
         except Exception as exc:
-            logger.warning("[ChatCache] Cleanup loop error: %s", exc)
+            logger.warning(
+                "[ChatCache] Cleanup loop error (error_type=%s)",
+                type(exc).__name__,
+            )
 
 
 async def _db_pool_metrics_loop(interval_seconds: int = 30) -> None:
@@ -541,7 +558,10 @@ async def _db_pool_metrics_loop(interval_seconds: int = 30) -> None:
                     except Exception:  # noqa: BLE001
                         pass
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[DBPoolMetrics] publish loop error: %s", exc)
+            logger.debug(
+                "[DBPoolMetrics] publish loop error (error_type=%s)",
+                type(exc).__name__,
+            )
 
 
 async def _coach_failed_cache_recovery_loop() -> None:
@@ -607,7 +627,10 @@ async def _coach_failed_cache_recovery_loop() -> None:
                     len(rows),
                 )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[CoachRecovery] recovery loop error: %s", exc)
+            logger.warning(
+                "[CoachRecovery] recovery loop error (error_type=%s)",
+                type(exc).__name__,
+            )
 
 
 async def _ensure_startup_schema(pool, settings) -> None:
@@ -652,7 +675,10 @@ async def _ensure_startup_schema(pool, settings) -> None:
             # psycopg3 in pool context might need explicit commit if autocommit is not set?
             # connection pool is created with autocommit=True in get_connection_pool
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to ensure coach_analysis_cache table: %s", exc)
+        logger.warning(
+            "Failed to ensure coach_analysis_cache table (error_type=%s)",
+            type(exc).__name__,
+        )
 
     # [Chat Caching] chat_response_cache 테이블 자동 생성
     try:
@@ -660,7 +686,10 @@ async def _ensure_startup_schema(pool, settings) -> None:
             await conn.execute(CHAT_CACHE_DDL)
         logger.info("[Lifespan] chat_response_cache table ensured")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[Lifespan] chat_response_cache DDL failed: %s", exc)
+        logger.warning(
+            "[Lifespan] chat_response_cache DDL failed (error_type=%s)",
+            type(exc).__name__,
+        )
 
     # Shadow observations do not depend on pgvector and must remain available
     # even when semantic serving is disabled on a local or degraded database.
@@ -670,7 +699,8 @@ async def _ensure_startup_schema(pool, settings) -> None:
         logger.info("[Lifespan] chat semantic shadow observation table ensured")
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "[Lifespan] chat semantic shadow observation DDL failed: %s", exc
+            "[Lifespan] chat semantic shadow observation DDL failed (error_type=%s)",
+            type(exc).__name__,
         )
 
     # [Chat Semantic Caching] chat_semantic_response_cache 테이블 자동 생성
@@ -679,7 +709,10 @@ async def _ensure_startup_schema(pool, settings) -> None:
             await conn.execute(CHAT_SEMANTIC_CACHE_DDL)
         logger.info("[Lifespan] chat_semantic_response_cache table ensured")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[Lifespan] chat_semantic_response_cache DDL failed: %s", exc)
+        logger.warning(
+            "[Lifespan] chat_semantic_response_cache DDL failed (error_type=%s)",
+            type(exc).__name__,
+        )
     if bool(getattr(settings, "chat_semantic_cache_vector_index_enabled", False)):
         try:
             async with pool.connection() as conn:
@@ -687,8 +720,8 @@ async def _ensure_startup_schema(pool, settings) -> None:
             logger.info("[Lifespan] chat_semantic_response_cache HNSW index ensured")
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "[Lifespan] chat_semantic_response_cache HNSW index DDL failed: %s",
-                exc,
+                "[Lifespan] chat_semantic_response_cache HNSW index DDL failed (error_type=%s)",
+                type(exc).__name__,
             )
 
     await _ensure_ingest_orchestration_schema(pool)
@@ -713,9 +746,10 @@ async def _prepare_schema(pool, settings) -> None:
                     conn,
                     require_vector_index=settings.chat_semantic_cache_vector_index_enabled,
                 )
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "[Lifespan] managed AI DB schema contract validation failed"
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "[Lifespan] managed AI DB schema contract validation failed (error_type=%s)",
+                type(exc).__name__,
             )
             raise
         logger.info("[Lifespan] managed AI DB schema contract validated")
@@ -984,32 +1018,12 @@ async def lifespan(app):
 async def get_db_connection() -> AsyncGenerator[psycopg.AsyncConnection, None]:
     """커넥션 풀에서 비동기 커넥션을 가져와서 사용 후 반환합니다."""
     pool_instance = get_connection_pool()
-
-    # AsyncConnectionPool은 async context manager를 지원하여 안전하게 반환함
-    try:
-        async with pool_instance.connection() as conn:
-            yield conn
-    except PoolTimeout as exc:
-        logger.error(
-            "[DB] Pool timeout while acquiring connection: %s pool_stats=%s",
-            exc,
-            _format_connection_pool_stats(pool_instance),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="데이터베이스 연결이 일시적으로 불안정합니다. 잠시 후 다시 시도해주세요.",
-        ) from exc
-
-    except psycopg.OperationalError as exc:
-        logger.error(
-            "[DB] Operational error while acquiring connection: %s pool_stats=%s",
-            exc,
-            _format_connection_pool_stats(pool_instance),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="데이터베이스 연결이 복구 중입니다. 잠시 후 다시 시도해주세요.",
-        ) from exc
+    async with _connection_with_safe_503(
+        pool_instance,
+        source="DB",
+        failure_types=_DB_CONNECTION_FAILURE_TYPES,
+    ) as conn:
+        yield conn
 
 
 async def get_rag_connection() -> AsyncGenerator[Any, None]:
@@ -1061,8 +1075,73 @@ async def require_rag_write_ready() -> None:
 async def get_baseball_db_connection() -> AsyncGenerator[Any, None]:
     """Yield a connection from the configured baseball backend (Oracle or general)."""
     pool_instance = get_baseball_connection_pool()
-    async with pool_instance.connection() as conn:
+    async with _connection_with_safe_503(
+        pool_instance,
+        source="Baseball DB",
+        failure_types=_BASEBALL_CONNECTION_FAILURE_TYPES,
+    ) as conn:
         yield conn
+
+
+@asynccontextmanager
+async def _connection_with_safe_503(
+    pool_instance: Any,
+    *,
+    source: str,
+    failure_types: tuple[type[Exception], ...],
+) -> AsyncGenerator[Any, None]:
+    """Map pool checkout/return errors without reclassifying route exceptions."""
+    connection_context = pool_instance.connection()
+    try:
+        connection = await connection_context.__aenter__()
+    except failure_types as exc:
+        _raise_connection_unavailable(pool_instance, source, exc)
+
+    try:
+        yield connection
+    except BaseException as exc:
+        try:
+            suppressed = await connection_context.__aexit__(
+                type(exc), exc, exc.__traceback__
+            )
+        except failure_types as cleanup_exc:
+            _raise_connection_unavailable(pool_instance, source, cleanup_exc)
+        if not suppressed:
+            raise
+    else:
+        try:
+            await connection_context.__aexit__(None, None, None)
+        except failure_types as exc:
+            _raise_connection_unavailable(pool_instance, source, exc)
+
+
+def _raise_connection_unavailable(
+    pool_instance: Any,
+    source: str,
+    exc: Exception,
+) -> NoReturn:
+    logger.error(
+        "[%s] Connection unavailable error_type=%s pool_stats=%s",
+        source,
+        type(exc).__name__,
+        _format_connection_pool_stats(pool_instance),
+    )
+    if isinstance(exc, PoolTimeout):
+        detail = (
+            "데이터베이스 연결이 일시적으로 불안정합니다. 잠시 후 다시 시도해주세요."
+        )
+    else:
+        detail = "데이터베이스 연결이 복구 중입니다. 잠시 후 다시 시도해주세요."
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=detail,
+    ) from exc
+
+
+def raise_baseball_connection_unavailable_if_needed(exc: Exception) -> None:
+    """Preserve the shared safe 503 contract for query-time baseball DB failures."""
+    if isinstance(exc, _BASEBALL_CONNECTION_FAILURE_TYPES):
+        _raise_connection_unavailable(None, "Baseball DB", exc)
 
 
 def get_rag_pipeline() -> RAGPipeline:
@@ -1077,21 +1156,15 @@ def get_rag_pipeline() -> RAGPipeline:
     except RagConfigurationError as exc:
         raise RagDependencyUnavailable(exc.code) from exc
     baseball_pool = get_baseball_connection_pool()
-    # Oracle RAG is read separately; agents, operator tools, and retrieval-event
-    # logging continue using the general PostgreSQL AI database.
-    if getattr(rag_pool, "backend", None) == "oracle":
-        general_pool = get_connection_pool()
-    else:
-        general_pool = rag_pool
+    # Keep cache/agent operations, RAG retrieval, and baseball queries on their
+    # configured pools. Passing pool references directly preserves identity if
+    # a provider intentionally aliases domains to one pool.
+    general_pool = get_connection_pool()
     return RAGPipeline(
         settings=settings,
         pool=general_pool,
-        rag_pool=rag_pool if getattr(rag_pool, "backend", None) == "oracle" else None,
-        baseball_pool=(
-            baseball_pool
-            if getattr(baseball_pool, "backend", None) == "oracle"
-            else None
-        ),
+        rag_pool=rag_pool,
+        baseball_pool=baseball_pool,
         agent_runtime=get_shared_baseball_agent_runtime(),
         context_formatter=_get_shared_context_formatter(),
         wpa_calculator=_get_shared_wpa_calculator(),
@@ -1221,11 +1294,9 @@ def get_coach_llm_generator():
                         headers=headers,
                     ) as response:
                         if response.status_code >= 400 and response.status_code < 500:
-                            error_body = await response.aread()
                             logger.error(
-                                "[Coach OpenRouter 4xx] Status: %s, Body: %s",
+                                "[Coach OpenRouter 4xx] Status: %s",
                                 response.status_code,
-                                error_body.decode("utf-8", errors="replace"),
                             )
                         response.raise_for_status()
                         async for line in response.aiter_lines():
@@ -1259,13 +1330,18 @@ def get_coach_llm_generator():
                                     continue
                             else:
                                 if line and not line.startswith(":"):
+                                    has_error_marker = "error" in line.lower()
                                     logger.info(
-                                        "[Coach OpenRouter Raw] %s: %s", model, line
+                                        "[Coach OpenRouter] Non-data stream line model=%s chars=%d contains_error=%s",
+                                        model,
+                                        len(line),
+                                        has_error_marker,
                                     )
-                                    if "error" in line.lower():
+                                    if has_error_marker:
                                         logger.error(
-                                            "[Coach OpenRouter Error Detail] %s",
-                                            line,
+                                            "[Coach OpenRouter] Non-data stream error line model=%s chars=%d",
+                                            model,
+                                            len(line),
                                         )
 
                     if chunk_count == 0:
@@ -1322,13 +1398,13 @@ def get_coach_llm_generator():
                 except Exception as e:
                     retryable = is_retryable_coach_openrouter_error(e)
                     logger.error(
-                        "[Coach LLM] OpenRouter model %s failed attempt=%d/%d retryable=%s elapsed_sec=%.2f: %s",
+                        "[Coach LLM] OpenRouter model %s failed attempt=%d/%d retryable=%s elapsed_sec=%.2f error_type=%s",
                         model,
                         retry_index + 1,
                         effective_retry_limit + 1,
                         retryable,
                         perf_counter() - attempt_started,
-                        e,
+                        type(e).__name__,
                     )
                     last_exception = e
                     if retryable and retry_index < effective_retry_limit:
@@ -1363,7 +1439,10 @@ def get_coach_llm_generator():
             ):
                 yield chunk
         except Exception as e:
-            logger.error("[Coach LLM] OpenRouter failed: %s", e)
+            logger.error(
+                "[Coach LLM] OpenRouter failed (error_type=%s)",
+                type(e).__name__,
+            )
             raise
 
     return coach_llm

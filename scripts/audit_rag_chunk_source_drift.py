@@ -29,6 +29,7 @@ except ModuleNotFoundError as exc:
     _PSYCOPG_IMPORT_ERROR = exc
 
 from app.config import get_settings
+from app.core.time import kst_today
 from app.core.rag_storage import (
     build_chunk_storage_fields,
     chunk_hash as build_chunk_hash,
@@ -136,6 +137,12 @@ def _require_psycopg() -> None:
         )
 
 
+def resolve_today(raw_override: str) -> str:
+    """Resolve the renderer date override, defaulting to the KBO business date."""
+
+    return raw_override.strip() or kst_today().isoformat()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -186,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--today",
         default="",
-        help="Renderer date override in YYYY-MM-DD. Defaults to current UTC date.",
+        help="Renderer date override in YYYY-MM-DD. Defaults to current KST date.",
     )
     parser.add_argument(
         "--use-legacy-renderer",
@@ -885,7 +892,7 @@ def main() -> int:
         return 1
 
     settings = get_settings()
-    today_str = args.today.strip() or datetime.utcnow().strftime("%Y-%m-%d")
+    today_str = resolve_today(args.today)
     source_db_url, dest_db_url = resolve_db_urls(args)
     targets = build_audit_targets(args.mode, args.start_year, args.end_year)
 

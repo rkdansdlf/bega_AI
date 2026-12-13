@@ -25,7 +25,7 @@ from datetime import date, datetime
 
 from ..tools.database_query import DatabaseQueryTool
 from ..tools.regulation_query import RegulationQueryTool
-from ..tools.game_query import GameQueryTool
+from ..tools.game_query import GameQueryTool, parse_strict_iso_date
 from ..tools.document_query import DocumentQueryTool
 from ..tools.team_display import replace_team_codes
 from ..core.tools.datetime_tool import (
@@ -77,9 +77,11 @@ from ..core.prompts import (
     LATEST_ANSWER_PROMPT,
 )  # SYSTEM_PROMPT 임포트
 from ..core.entity_extractor import (
+    build_invalid_season_year_message,
     extract_entities_from_query,
     extract_player_names,
     extract_team,
+    is_supported_season_year,
 )  # 엔티티 추출 임포트
 from ..config import Settings
 
@@ -108,25 +110,21 @@ class AgentRequestContext:
         from ..core.game_strategist import GameStrategist
         from ..core.match_predictor import MatchPredictor
 
-        # GameQueryTool alone speaks both dialects (see QueryDialect in
-        # oracle_baseball.py). GameStrategist/MatchPredictor still assume
-        # PostgreSQL, so they intentionally keep using the shared `connection`
-        # (the general/legacy pool) even when baseball_connection is Oracle —
-        # rewriting them is a separate, not-yet-scoped task.
+        baseball_data_connection = (
+            baseball_connection if baseball_connection is not None else connection
+        )
         return cls(
             runtime_id=runtime_id,
             connection=connection,
-            db_query_tool=DatabaseQueryTool(connection),
+            db_query_tool=DatabaseQueryTool(baseball_data_connection),
             regulation_query_tool=RegulationQueryTool(connection),
-            game_query_tool=GameQueryTool(
-                baseball_connection if baseball_connection is not None else connection
-            ),
+            game_query_tool=GameQueryTool(baseball_data_connection),
             document_query_tool=DocumentQueryTool(
                 connection,
                 settings=settings,
             ),
-            game_strategist=GameStrategist(connection),
-            match_predictor=MatchPredictor(connection),
+            game_strategist=GameStrategist(baseball_data_connection),
+            match_predictor=MatchPredictor(baseball_data_connection),
         )
 
 
@@ -703,6 +701,8 @@ _COUNTING_LEADERBOARD_STATS = frozenset(
     }
 )
 _LEADERBOARD_QUALITY_TOP_N = 5
+_LEADERBOARD_LIMIT_MIN = 1
+_LEADERBOARD_LIMIT_MAX = 100
 
 
 def _leaderboard_data_quality_issue(data: Dict[str, Any]) -> Optional[str]:
@@ -1097,8 +1097,8 @@ class BaseballStatisticsAgent:
             )
         except Exception as exc:
             logger.warning(
-                "[PlayerBatchLookup] used=false reason=execution_error error=%s",
-                exc,
+                "[PlayerBatchLookup] used=false reason=execution_error error_type=%s",
+                type(exc).__name__,
             )
             return None
 
@@ -1322,13 +1322,13 @@ class BaseballStatisticsAgent:
         # 리더보드/순위 조회 도구
         self.tool_caller.register_tool(
             "get_leaderboard",
-            "특정 통계 지표의 순위/리더보드를 실제 DB에서 조회합니다. '최고', '상위', '1위' 등의 질문에 사용하세요.",
+            "특정 통계 지표의 순위/리더보드를 실제 DB에서 조회합니다. 최대 100건까지 지원하며 '최고', '상위', '1위' 등의 질문에 사용하세요.",
             {
                 "stat_name": "통계 지표명 (ops, era, home_runs, 타율, 홈런 등)",
                 "year": "시즌 년도",
                 "position": "batting(타자) 또는 pitching(투수)",
                 "team_filter": "특정 팀만 조회 (선택적, 예: KIA, LG)",
-                "limit": "상위 몇 명까지 (선택적, 기본 10명)",
+                "limit": "상위 몇 건까지 (1~100 정수, 선택적, 기본 10)",
             },
             self._tool_get_leaderboard,
         )
@@ -1483,10 +1483,10 @@ class BaseballStatisticsAgent:
 
         self.tool_caller.register_tool(
             "get_schedule",
-            "특정 기간의 경기 일정을 조회합니다. '4월 28일부터 4월 30일까지 경기표' 같은 질문에 사용하세요.",
+            "특정 기간의 경기 일정을 조회합니다. 날짜는 YYYY-MM-DD 형식이어야 하고 최대 31일 범위만 허용됩니다. 결과는 최대 500건이며 초과 시 data.truncated가 true입니다. '4월 28일부터 4월 30일까지 경기표' 같은 질문에 사용하세요.",
             {
-                "start_date": "조회 시작 날짜 (YYYY-MM-DD)",
-                "end_date": "조회 종료 날짜 (YYYY-MM-DD)",
+                "start_date": "조회 시작 날짜 (유효한 YYYY-MM-DD)",
+                "end_date": "조회 종료 날짜 (유효한 YYYY-MM-DD, 시작일 포함 최대 31일)",
                 "team": "팀명 (선택적)",
             },
             self._tool_get_schedule,
@@ -1633,10 +1633,10 @@ class BaseballStatisticsAgent:
             self._tool_get_team_comparison,
         )
 
-        # 지능적 팀별 마지막 경기 조회 도구
+        # 모든 대회에서 실제 팀 경기 행을 확인하는 도구
         self.tool_caller.register_tool(
             "get_team_last_game",
-            "특정 팀의 실제 마지막 경기를 지능적으로 조회합니다. 팀 순위를 확인하여 포스트시즌 진출팀(1-5위)은 한국시리즈, 미진출팀(6-10위)은 정규시즌 마지막 경기를 자동으로 찾습니다.",
+            "특정 팀의 시즌 내 모든 대회에서 마지막 완료 경기를 조회하고 DB의 실제 대회 코드를 반환합니다. 팀 순위로 대회를 추정하거나 다른 팀의 경기로 대체하지 않습니다.",
             {"team_name": "팀명 (예: 'SSG', '기아', 'KIA')", "year": "시즌 년도"},
             self._tool_get_team_last_game,
         )
@@ -1825,7 +1825,7 @@ class BaseballStatisticsAgent:
 
             return ToolResult(success=True, data=result, message=msg)
         except Exception as e:
-            logger.error(f"Bullpen check error: {e}")
+            logger.error("Bullpen check error: error_type=%s", type(e).__name__)
             return ToolResult(success=False, data={}, message=f"불펜 확인 중 오류: {e}")
 
     async def _tool_recommend_pitcher(
@@ -1848,7 +1848,9 @@ class BaseballStatisticsAgent:
                 message=f"[{team_name} {situation} 상황 추천]\n추천 투수: {rec_names}\n(최근 휴식일과 기록을 고려한 추천입니다)",
             )
         except Exception as e:
-            logger.error(f"Pitcher recommendation error: {e}")
+            logger.error(
+                "Pitcher recommendation error: error_type=%s", type(e).__name__
+            )
             return ToolResult(success=False, data={}, message=f"투수 추천 중 오류: {e}")
 
     async def _tool_predict_matchup(
@@ -1863,7 +1865,12 @@ class BaseballStatisticsAgent:
             result = await predictor.predict(pitcher_name, batter_name, year)
 
             if "error" in result:
-                return ToolResult(success=False, data=result, message=result["error"])
+                message = (
+                    result.get("message", result["error"])
+                    if result["error"] == "MANUAL_BASEBALL_DATA_REQUIRED"
+                    else result["error"]
+                )
+                return ToolResult(success=False, data=result, message=message)
 
             winner = result["predicted_winner"]
             prob = result["win_probability"]
@@ -1877,7 +1884,7 @@ class BaseballStatisticsAgent:
             return ToolResult(success=True, data=result, message=msg)
 
         except Exception as e:
-            logger.error(f"Matchup prediction error: {e}")
+            logger.error("Matchup prediction error: error_type=%s", type(e).__name__)
             return ToolResult(success=False, data={}, message=f"예측 중 오류 발생: {e}")
 
     def _tool_calculate_win_probability(
@@ -1921,7 +1928,7 @@ class BaseballStatisticsAgent:
                 message=f"[{situation_desc}] 상황의 홈팀 승리 확률은 약 {prob:.1%} 입니다.",
             )
         except Exception as e:
-            logger.error(f"WPA tool error: {e}")
+            logger.error("WPA tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"승리 확률 계산 중 오류: {e}"
             )
@@ -1966,7 +1973,10 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"[BaseballAgent] Document search tool error: {e}")
+            logger.error(
+                "[BaseballAgent] Document search tool error: error_type=%s",
+                type(e).__name__,
+            )
             return ToolResult(
                 success=False, data={}, message=f"문서 검색 도구 실행 중 오류 발생: {e}"
             )
@@ -1981,7 +1991,7 @@ class BaseballStatisticsAgent:
                 message=f"현재 시간은 {datetime_info['formatted_date']} {datetime_info['formatted_time']}입니다.",
             )
         except Exception as e:
-            logger.error(f"Current datetime tool error: {e}")
+            logger.error("Current datetime tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"현재 시간 조회 중 오류 발생: {e}"
             )
@@ -1996,7 +2006,9 @@ class BaseballStatisticsAgent:
                 message=f"현재 {season_info['current_year']}년 야구 시즌은 '{season_info['season_status']}' 상태입니다.",
             )
         except Exception as e:
-            logger.error(f"Baseball season info tool error: {e}")
+            logger.error(
+                "Baseball season info tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"야구 시즌 정보 조회 중 오류 발생: {e}"
             )
@@ -2046,9 +2058,8 @@ class BaseballStatisticsAgent:
                 resolved_name = db_query_tool.get_team_name(team_id)
             except Exception as exc:
                 logger.debug(
-                    "[BaseballAgent] Failed to resolve team name via DatabaseQueryTool for %s: %s",
-                    team_id,
-                    exc,
+                    "[BaseballAgent] Failed to resolve team name via DatabaseQueryTool error_type=%s",
+                    type(exc).__name__,
                 )
             else:
                 if (
@@ -2219,7 +2230,7 @@ class BaseballStatisticsAgent:
             return ToolResult(success=True, data=combined_result, message=message)
 
         except Exception as e:
-            logger.error(f"Final game tool error: {e}")
+            logger.error("Final game tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2257,7 +2268,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Lineup tool error: {e}")
+            logger.error("Lineup tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2271,12 +2282,29 @@ class BaseballStatisticsAgent:
                 player_name, year, position
             )
 
+            if result["error"] == "MANUAL_BASEBALL_DATA_REQUIRED":
+                return ToolResult(
+                    success=False,
+                    data=result,
+                    message=result.get("message")
+                    or "MANUAL_BASEBALL_DATA_REQUIRED: 내부 선수 식별 자료가 필요합니다.",
+                )
+
             if result["error"]:
                 return ToolResult(
                     success=False,
                     data=result,
                     message=f"DB 조회 오류: {result['error']}",
                 )
+
+            manual_result = self._manual_current_season_data_result(
+                result,
+                year,
+                f"선수 {player_name}의 {position} 시즌 기록",
+                "선수 ID/이름, 소속 팀, 요청 포지션별 시즌 기록과 지표",
+            )
+            if manual_result is not None:
+                return manual_result
 
             if not result["found"]:
                 return ToolResult(
@@ -2292,7 +2320,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Player stats tool error: {e}")
+            logger.error("Player stats tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2305,6 +2333,14 @@ class BaseballStatisticsAgent:
             result = await self.db_query_tool.get_player_career_stats(
                 player_name, position
             )
+
+            if result.get("error") == "MANUAL_BASEBALL_DATA_REQUIRED":
+                return ToolResult(
+                    success=False,
+                    data=result,
+                    message=result.get("message")
+                    or "MANUAL_BASEBALL_DATA_REQUIRED: 내부 선수 식별 자료가 필요합니다.",
+                )
 
             if result["error"]:
                 return ToolResult(
@@ -2327,7 +2363,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Career stats tool error: {e}")
+            logger.error("Career stats tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2340,6 +2376,32 @@ class BaseballStatisticsAgent:
             return "pitching"
         return None
 
+    def _manual_current_season_data_result(
+        self,
+        data: Dict[str, Any],
+        year: int,
+        required_data: str,
+        required_fields: str,
+    ) -> Optional[ToolResult]:
+        if year != kst_today().year or data.get("season_data_available") is not False:
+            return None
+
+        message = (
+            f"MANUAL_BASEBALL_DATA_REQUIRED: {year}년 {required_data}를 내부 DB에서 "
+            f"확인할 수 없습니다. 필요 항목: {required_fields}. "
+            "신뢰된 내부 DB 또는 승인된 내부 동기화 경로로 자료를 제공해 주세요."
+        )
+        result_data = dict(data)
+        result_data["error"] = "MANUAL_BASEBALL_DATA_REQUIRED"
+        result_data["message"] = message
+        result_data["manual_data_required"] = {
+            "year": year,
+            "required_data": required_data,
+            "required_fields": required_fields,
+            "expected_source": "trusted_internal_database_or_approved_internal_sync",
+        }
+        return ToolResult(success=False, data=result_data, message=message)
+
     async def _tool_get_leaderboard(
         self,
         stat_name: str,
@@ -2350,6 +2412,25 @@ class BaseballStatisticsAgent:
     ) -> ToolResult:
         """리더보드 조회 도구"""
         try:
+            if (
+                not isinstance(limit, int)
+                or isinstance(limit, bool)
+                or not _LEADERBOARD_LIMIT_MIN <= limit <= _LEADERBOARD_LIMIT_MAX
+            ):
+                return ToolResult(
+                    success=False,
+                    data={
+                        "error": "INVALID_LEADERBOARD_LIMIT",
+                        "minimum": _LEADERBOARD_LIMIT_MIN,
+                        "maximum": _LEADERBOARD_LIMIT_MAX,
+                    },
+                    message=(
+                        "도구 가드레일: 리더보드 조회 limit은 "
+                        f"{_LEADERBOARD_LIMIT_MIN}~{_LEADERBOARD_LIMIT_MAX} 사이의 "
+                        "정수여야 합니다."
+                    ),
+                )
+
             normalized_position = self._normalize_leaderboard_position(position)
             if not normalized_position:
                 result = {
@@ -2368,6 +2449,40 @@ class BaseballStatisticsAgent:
                     message="도구 가드레일: get_leaderboard position은 batting 또는 pitching만 허용됩니다.",
                 )
 
+            normalized_stat = "".join(
+                character for character in str(stat_name).lower() if character.isalnum()
+            )
+            if normalized_position == "batting" and normalized_stat in {
+                "득점권타율",
+                "scoringpositionavg",
+                "rispavg",
+                "rispbattingaverage",
+            }:
+                message = (
+                    "MANUAL_BASEBALL_DATA_REQUIRED: 득점권 타율 리더보드는 현재 "
+                    "내부 DB에서 지원되지 않습니다. 필요 자료: 선수 식별자, 시즌·리그 "
+                    "범위, 득점권 타수와 안타. 자료는 신뢰된 내부 DB 또는 승인된 내부 "
+                    "동기화 경로로 제공해 주세요."
+                )
+                result = {
+                    "stat_name": stat_name,
+                    "year": year,
+                    "position": normalized_position,
+                    "team_filter": team_filter,
+                    "leaderboard": [],
+                    "found": False,
+                    "total_qualified_players": 0,
+                    "error": "MANUAL_BASEBALL_DATA_REQUIRED",
+                    "message": message,
+                    "manual_data_required": {
+                        "year": year,
+                        "required_data": "득점권 타율 리더보드",
+                        "required_fields": "선수 ID/이름, 시즌·리그 범위, 득점권 타수와 안타",
+                        "expected_source": "trusted_internal_database_or_approved_internal_sync",
+                    },
+                }
+                return ToolResult(success=False, data=result, message=message)
+
             result = await self.db_query_tool.get_team_leaderboard(
                 stat_name, year, normalized_position, team_filter, limit
             )
@@ -2380,20 +2495,42 @@ class BaseballStatisticsAgent:
                 )
 
             if not result["found"] or not result["leaderboard"]:
+                manual_result = self._manual_current_season_data_result(
+                    result,
+                    year,
+                    f"정규시즌 {normalized_position} {stat_name} 리더보드",
+                    "선수 ID/이름, 소속 팀, 요청 지표 값, 지표 자격 기준 기록",
+                )
+                if manual_result is not None:
+                    return manual_result
                 return ToolResult(
                     success=True,
                     data=result,
                     message=f"{year}년 {stat_name} {normalized_position} 리더보드 데이터를 찾을 수 없습니다.",
                 )
 
+            is_team_home_win_rate = any(
+                isinstance(entry, dict)
+                and isinstance(entry.get("details"), dict)
+                and entry["details"].get("type") == "team_home_win_rate"
+                for entry in result["leaderboard"]
+            )
+            if is_team_home_win_rate:
+                qualified_count = result.get("total_qualified_players")
+                if not isinstance(qualified_count, int):
+                    qualified_count = len(result["leaderboard"])
+                count_label = f"총 {qualified_count}개 팀"
+            else:
+                count_label = f"총 {len(result['leaderboard'])}명"
+
             return ToolResult(
                 success=True,
                 data=result,
-                message=f"{year}년 {stat_name} {normalized_position} 리더보드를 성공적으로 조회했습니다 (총 {len(result['leaderboard'])}명).",
+                message=f"{year}년 {stat_name} {normalized_position} 리더보드를 성공적으로 조회했습니다 ({count_label}).",
             )
 
         except Exception as e:
-            logger.error(f"Leaderboard tool error: {e}")
+            logger.error("Leaderboard tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2425,7 +2562,9 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Player validation tool error: {e}")
+            logger.error(
+                "Player validation tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2442,6 +2581,15 @@ class BaseballStatisticsAgent:
                     message=f"DB 조회 오류: {result['error']}",
                 )
 
+            manual_result = self._manual_current_season_data_result(
+                result,
+                year,
+                f"{team_name} 팀 시즌 요약",
+                "팀 식별자, 소속 선수, 시즌 타격·투구 요약 지표",
+            )
+            if manual_result is not None:
+                return manual_result
+
             if not result["found"]:
                 return ToolResult(
                     success=True,
@@ -2456,7 +2604,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Team summary tool error: {e}")
+            logger.error("Team summary tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2486,7 +2634,9 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Team advanced metrics tool error: {e}")
+            logger.error(
+                "Team advanced metrics tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2517,7 +2667,9 @@ class BaseballStatisticsAgent:
                 message=f"{year}년 {team_name}의 까다로운 상대전적 팀을 조회했습니다.",
             )
         except Exception as e:
-            logger.error(f"Team tough matchup tool error: {e}")
+            logger.error(
+                "Team tough matchup tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2548,7 +2700,9 @@ class BaseballStatisticsAgent:
                 message=f"{year}년 {team_name} 실책 관련 경기 요약을 조회했습니다.",
             )
         except Exception as e:
-            logger.error(f"Team fielding error tool error: {e}")
+            logger.error(
+                "Team fielding error tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2579,7 +2733,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Position info tool error: {e}")
+            logger.error("Position info tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2610,7 +2764,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Team basic info tool error: {e}")
+            logger.error("Team basic info tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2645,7 +2799,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Defensive stats tool error: {e}")
+            logger.error("Defensive stats tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2680,7 +2834,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Velocity data tool error: {e}")
+            logger.error("Velocity data tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2711,7 +2865,9 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Regulation search tool error: {e}")
+            logger.error(
+                "Regulation search tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2744,7 +2900,9 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Regulation category tool error: {e}")
+            logger.error(
+                "Regulation category tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2783,7 +2941,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Game box score tool error: {e}")
+            logger.error("Game box score tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2816,7 +2974,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Games by date tool error: {e}")
+            logger.error("Games by date tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2852,11 +3010,16 @@ class BaseballStatisticsAgent:
                 message=(
                     f"{start_date}부터 {end_date}까지 "
                     f"{result['total_games']}개 경기를 조회했습니다."
+                    + (
+                        " 500건까지만 표시했으며 나머지 결과가 있습니다."
+                        if result.get("truncated")
+                        else ""
+                    )
                 ),
             )
 
         except Exception as e:
-            logger.error(f"Schedule range tool error: {e}")
+            logger.error("Schedule range tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2894,7 +3057,9 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Team recent games tool error: {e}")
+            logger.error(
+                "Team recent games tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -2908,12 +3073,29 @@ class BaseballStatisticsAgent:
                 player_name, year, position
             )
 
-            if "error" in result and result["error"]:
+            if result.get("error") == "MANUAL_BASEBALL_DATA_REQUIRED":
+                return ToolResult(
+                    success=False,
+                    data=result,
+                    message=result.get("message")
+                    or "MANUAL_BASEBALL_DATA_REQUIRED: 내부 선수 식별 자료가 필요합니다.",
+                )
+
+            if result.get("error"):
                 return ToolResult(
                     success=False,
                     data=result,
                     message=f"고급 통계 조회 중 오류 발생: {result['error']}",
                 )
+
+            manual_result = self._manual_current_season_data_result(
+                result,
+                year,
+                f"선수 {player_name}의 {position} 고급 시즌 지표",
+                "player_id, player_name, team_code, 요청 포지션의 시즌 지표와 표본 기록",
+            )
+            if manual_result is not None:
+                return manual_result
 
             if not result["found"]:
                 return ToolResult(
@@ -2929,7 +3111,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Advanced stats tool error: {e}")
+            logger.error("Advanced stats tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"고급 통계 도구 실행 중 오류 발생: {e}"
             )
@@ -2947,6 +3129,23 @@ class BaseballStatisticsAgent:
                 year,
                 min_plate_appearances=min_plate_appearances,
             )
+            manual_result = self._manual_current_season_data_result(
+                result,
+                year,
+                f"선수 {player_name}의 같은 포지션 시즌 비교",
+                "player_id, player_name, team_code, 주 포지션, 시즌 타격 기록과 표본 기준",
+            )
+            if manual_result is not None:
+                return manual_result
+
+            if result.get("error") == "MANUAL_BASEBALL_DATA_REQUIRED":
+                return ToolResult(
+                    success=False,
+                    data=result,
+                    message=result.get("message")
+                    or "MANUAL_BASEBALL_DATA_REQUIRED: 내부 선수 식별 자료가 필요합니다.",
+                )
+
             if result.get("error"):
                 return ToolResult(
                     success=False,
@@ -2965,7 +3164,10 @@ class BaseballStatisticsAgent:
                 message=f"{year}년 {player_name}의 같은 포지션 평균 비교를 조회했습니다.",
             )
         except Exception as e:
-            logger.error(f"Player position average comparison tool error: {e}")
+            logger.error(
+                "Player position average comparison tool error: error_type=%s",
+                type(e).__name__,
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -3002,7 +3204,7 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Head to head tool error: {e}")
+            logger.error("Head to head tool error: error_type=%s", type(e).__name__)
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -3020,7 +3222,8 @@ class BaseballStatisticsAgent:
                 return ToolResult(
                     success=False,
                     data=result,
-                    message=f"선수 경기 성적 조회 오류: {result['error']}",
+                    message=result.get("message")
+                    or f"선수 경기 성적 조회 오류: {result['error']}",
                 )
 
             if not result["found"]:
@@ -3039,7 +3242,9 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Player game performance tool error: {e}")
+            logger.error(
+                "Player game performance tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"도구 실행 중 오류 발생: {e}"
             )
@@ -3079,7 +3284,37 @@ class BaseballStatisticsAgent:
                 comparison_label = "통산"
 
             # 오류 처리
-            if player1_result["error"] or player2_result["error"]:
+            manual_identity_result = next(
+                (
+                    player_result
+                    for player_result in (player1_result, player2_result)
+                    if player_result.get("error") == "MANUAL_BASEBALL_DATA_REQUIRED"
+                ),
+                None,
+            )
+            if manual_identity_result is not None:
+                comparison_error = {
+                    "error": "MANUAL_BASEBALL_DATA_REQUIRED",
+                    "player1_result": player1_result,
+                    "player2_result": player2_result,
+                }
+                for contract_field in (
+                    "message",
+                    "manual_data_required",
+                    "identity_candidates",
+                ):
+                    if contract_field in manual_identity_result:
+                        comparison_error[contract_field] = manual_identity_result[
+                            contract_field
+                        ]
+                return ToolResult(
+                    success=False,
+                    data=comparison_error,
+                    message=manual_identity_result.get("message")
+                    or "MANUAL_BASEBALL_DATA_REQUIRED: 선수 식별 자료가 필요합니다.",
+                )
+
+            if player1_result.get("error") or player2_result.get("error"):
                 return ToolResult(
                     success=False,
                     data={
@@ -3127,7 +3362,9 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"Player comparison tool error: {e}")
+            logger.error(
+                "Player comparison tool error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"선수 비교 도구 실행 중 오류 발생: {e}"
             )
@@ -3154,6 +3391,13 @@ class BaseballStatisticsAgent:
                     team_name, year
                 )
 
+                if rank_result.get("error"):
+                    return ToolResult(
+                        success=False,
+                        data=rank_result,
+                        message=f"DB 조회 오류: {rank_result['error']}",
+                    )
+
                 if rank_result["found"]:
                     return ToolResult(
                         success=True,
@@ -3170,14 +3414,32 @@ class BaseballStatisticsAgent:
                         message=f"{rank_result['team_name']}의 {year}년 정규시즌 최종 순위: {rank_result['rank']}위 ({rank_result['wins']}승 {rank_result['losses']}패)",
                     )
                 else:
+                    result_data = {
+                        "team_name": team_name,
+                        "year": year,
+                        "found": False,
+                        "season_data_available": rank_result.get(
+                            "season_data_available"
+                        ),
+                    }
+                    manual_result = self._manual_current_season_data_result(
+                        result_data,
+                        year,
+                        f"{team_name} 팀의 시즌 순위·승패 기록",
+                        "시즌 순위, 승·패·무, 경기 수 또는 기준일별 순위 스냅샷",
+                    )
+                    if manual_result is not None:
+                        return manual_result
                     return ToolResult(
                         success=True,
-                        data={"team_name": team_name, "year": year, "found": False},
+                        data=result_data,
                         message=f"{team_name}의 {year}년 순위 정보를 찾을 수 없습니다",
                     )
 
         except Exception as e:
-            logger.error(f"[BaseballAgent] Team rank query error: {e}")
+            logger.error(
+                "[BaseballAgent] Team rank query error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"팀 순위 조회 중 오류 발생: {e}"
             )
@@ -3230,7 +3492,10 @@ class BaseballStatisticsAgent:
             )
 
         except Exception as e:
-            logger.error(f"[BaseballAgent] Team by rank query error: {e}")
+            logger.error(
+                "[BaseballAgent] Team by rank query error: error_type=%s",
+                type(e).__name__,
+            )
             return ToolResult(
                 success=False, data={}, message=f"순위 기반 팀 조회 중 오류 발생: {e}"
             )
@@ -3265,7 +3530,10 @@ class BaseballStatisticsAgent:
                 ),
             )
         except Exception as e:
-            logger.error(f"[BaseballAgent] Team standings query error: {e}")
+            logger.error(
+                "[BaseballAgent] Team standings query error: error_type=%s",
+                type(e).__name__,
+            )
             return ToolResult(
                 success=False, data={}, message=f"팀 순위표 조회 중 오류 발생: {e}"
             )
@@ -3308,7 +3576,10 @@ class BaseballStatisticsAgent:
                 ),
             )
         except Exception as e:
-            logger.error(f"[BaseballAgent] Team metric leaderboard error: {e}")
+            logger.error(
+                "[BaseballAgent] Team metric leaderboard error: error_type=%s",
+                type(e).__name__,
+            )
             return ToolResult(
                 success=False,
                 data={},
@@ -3340,7 +3611,8 @@ class BaseballStatisticsAgent:
                 return ToolResult(
                     success=False,
                     data=result,
-                    message=f"팀 흐름 표 조회 오류: {result['error']}",
+                    message=result.get("message")
+                    or f"팀 흐름 표 조회 오류: {result['error']}",
                 )
             if not result.get("found"):
                 return ToolResult(
@@ -3356,7 +3628,9 @@ class BaseballStatisticsAgent:
                 ),
             )
         except Exception as e:
-            logger.error(f"[BaseballAgent] Team form table error: {e}")
+            logger.error(
+                "[BaseballAgent] Team form table error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"팀 흐름 조회 중 오류 발생: {e}"
             )
@@ -3382,7 +3656,8 @@ class BaseballStatisticsAgent:
                 return ToolResult(
                     success=False,
                     data=result,
-                    message=f"팀 비교 조회 오류: {result['error']}",
+                    message=result.get("message")
+                    or f"팀 비교 조회 오류: {result['error']}",
                 )
             if not result.get("found"):
                 return ToolResult(
@@ -3396,124 +3671,100 @@ class BaseballStatisticsAgent:
                 message=f"{year}년 {team1}/{team2} 팀 비교 정보를 조회했습니다.",
             )
         except Exception as e:
-            logger.error(f"[BaseballAgent] Team comparison error: {e}")
+            logger.error(
+                "[BaseballAgent] Team comparison error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"팀 비교 조회 중 오류 발생: {e}"
             )
 
     async def _tool_get_team_last_game(self, team_name: str, year: int) -> ToolResult:
-        """지능적 팀별 마지막 경기 조회 도구"""
+        """모든 대회에서 팀의 마지막 완료 경기를 조회합니다."""
         try:
-            # 1단계: 팀 순위 조회로 포스트시즌 진출 여부 확인
-            rank_result = await self._tool_get_team_rank(team_name, year)
-            rank_found = (
-                bool(rank_result.data.get("found")) if rank_result.data else False
+            game_result = await self.game_query_tool.get_team_last_game_date(
+                team_name, year, "all"
             )
-
-            if not rank_result.success or not rank_found:
-                # 순위 정보를 찾을 수 없는 경우, 기본적으로 한국시리즈로 시도
-                logger.warning(
-                    f"[BaseballAgent] 팀 순위를 찾을 수 없어 한국시리즈로 조회: {team_name}"
-                )
-                league_type = "korean_series"
-                team_rank = None
-            else:
-                team_rank = rank_result.data.get("team_rank")
-                # 상위 5팀은 포스트시즌 진출, 6위 이하는 정규시즌에서 마무리
-                league_type = (
-                    "korean_series"
-                    if isinstance(team_rank, int) and team_rank <= 5
-                    else "regular_season"
-                )
-
-            logger.info(
-                f"[BaseballAgent] {team_name} {year}년 순위: {team_rank}, 리그 타입: {league_type}"
-            )
-
-            # 2단계: 해당 팀의 실제 마지막 경기 날짜 조회
-            final_date_result = await self.game_query_tool.get_team_last_game_date(
-                team_name, year, league_type
-            )
-
-            if not final_date_result.get("found"):
-                # 팀별 마지막 날짜를 못 찾으면 전체 시즌 마지막 날짜로 폴백
-                logger.warning(
-                    f"[BaseballAgent] 팀별 마지막 경기 날짜를 못 찾음 ({team_name}, {year}). 전체 시즌 날짜로 시도."
-                )
-                final_game_result = (
-                    await self.game_query_tool.get_season_final_game_date(
-                        year, league_type
-                    )
-                )
-                if not final_game_result.get("found"):
-                    return ToolResult(
-                        success=True,
-                        data={"team_name": team_name, "year": year, "found": False},
-                        message=f"{team_name}의 {year}년 {league_type} 마지막 경기 정보를 찾을 수 없습니다",
-                    )
-                final_date = final_game_result["final_game_date"]
-            else:
-                final_date = final_date_result["last_game_date"]
-
-            # 3단계: 해당 날짜의 경기 결과 조회
-            games_result = await self.game_query_tool.get_games_by_date(final_date)
-
-            if not games_result.get("found"):
+            if game_result.get("error"):
                 return ToolResult(
-                    success=True,
+                    success=False,
+                    data=game_result,
+                    message=f"팀 마지막 경기 조회 오류: {game_result['error']}",
+                )
+
+            game = game_result.get("game")
+            league_type_code = game_result.get(
+                "league_type_code",
+                game.get("league_type_code") if isinstance(game, dict) else None,
+            )
+            if (
+                not game_result.get("found")
+                or not isinstance(game, dict)
+                or league_type_code is None
+            ):
+                message = (
+                    f"MANUAL_BASEBALL_DATA_REQUIRED: {year}년 {team_name}의 완료 경기 기록을 "
+                    "내부 데이터에서 확인할 수 없습니다. 팀 식별자, 경기 ID, 경기 날짜, "
+                    "대회 코드와 경기 결과가 포함된 신뢰된 내부 자료를 제공해 주세요."
+                )
+                return ToolResult(
+                    success=False,
                     data={
                         "team_name": team_name,
                         "year": year,
-                        "team_rank": team_rank,
-                        "final_date": final_date,
                         "found": False,
+                        "error": "MANUAL_BASEBALL_DATA_REQUIRED",
+                        "manual_data_required": {
+                            "year": year,
+                            "team_name": team_name,
+                            "required_fields": [
+                                "team_id",
+                                "game_id",
+                                "game_date",
+                                "league_type_code",
+                                "completed_game_result",
+                            ],
+                            "expected_source": "trusted_internal_database_or_approved_internal_sync",
+                        },
                     },
-                    message=f"{team_name}의 {year}년 {league_type} 마지막 경기({final_date}) 결과 조회 실패",
+                    message=message,
                 )
 
-            # 3단계: 해당 팀의 경기만 필터링
-            games = games_result.get("games", [])
-            team_games = []
-
-            # 팀명을 동적으로 매핑
-            from ..core.entity_extractor import extract_team
-
-            team_id = extract_team(team_name)
-
-            if not team_id:
-                team_id = team_name  # 매핑 실패시 원본 사용
-
-            for game in games:
-                if game.get("home_team") == team_id or game.get("away_team") == team_id:
-                    team_games.append(game)
-
-            # 결과 구성
+            final_date = game_result.get("last_game_date") or game.get("game_date")
+            competition_name = {0: "정규시즌", 5: "한국시리즈"}.get(
+                league_type_code,
+                (
+                    f"대회 코드 {league_type_code}"
+                    if league_type_code is not None
+                    else "대회 범위 확인 불가"
+                ),
+            )
             combined_data = {
                 "team_name": team_name,
+                "team_id": game_result.get("team_id"),
                 "year": year,
-                "team_rank": team_rank,
-                "league_type": league_type,
+                "last_game_date": final_date,
                 "final_date": final_date,
-                "team_games": team_games,
-                "all_games": games,
-                "postseason_qualified": team_rank <= 5 if team_rank else None,
+                "found": True,
+                "resolved_league_type": game_result.get("resolved_league_type", "all"),
+                "league_type_code": league_type_code,
+                "competition_name": competition_name,
+                "game": game,
+                "team_games": [game],
             }
-
-            # 메시지 생성
-            league_name = "한국시리즈" if league_type == "korean_series" else "정규시즌"
-            rank_info = f"최종 순위 {team_rank}등" if team_rank else "순위 정보 없음"
-
-            if team_games:
-                game_count = len(team_games)
-                game_summary = f"{game_count}경기"
-                message = f"{team_name}의 {year}년 {league_name} 마지막 경기 조회 완료 ({rank_info}, {game_summary})"
-            else:
-                message = f"{team_name}의 {year}년 {league_name} 마지막 경기를 찾을 수 없습니다 ({rank_info})"
-
-            return ToolResult(success=True, data=combined_data, message=message)
+            return ToolResult(
+                success=True,
+                data=combined_data,
+                message=(
+                    f"{team_name}의 {year}년 전체 대회 중 마지막 완료 경기 조회 완료 "
+                    f"({competition_name}, {final_date})"
+                ),
+            )
 
         except Exception as e:
-            logger.error(f"[BaseballAgent] Team last game query error: {e}")
+            logger.error(
+                "[BaseballAgent] Team last game query error: error_type=%s",
+                type(e).__name__,
+            )
             return ToolResult(
                 success=False, data={}, message=f"팀 마지막 경기 조회 중 오류 발생: {e}"
             )
@@ -3608,7 +3859,10 @@ class BaseballStatisticsAgent:
             return ToolResult(success=True, data=result_data, message=message)
 
         except Exception as e:
-            logger.error(f"[BaseballAgent] Korean Series winner query error: {e}")
+            logger.error(
+                "[BaseballAgent] Korean Series winner query error: error_type=%s",
+                type(e).__name__,
+            )
             return ToolResult(
                 success=False,
                 data={},
@@ -3697,7 +3951,9 @@ class BaseballStatisticsAgent:
                 message=f"{year}년 {display_award} 수상 기록 {len(awards)}건을 조회했습니다.",
             )
         except Exception as e:
-            logger.error(f"[BaseballAgent] Award query error: {e}")
+            logger.error(
+                "[BaseballAgent] Award query error: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False,
                 data={},
@@ -3817,7 +4073,9 @@ class BaseballStatisticsAgent:
                 )
 
         except Exception as e:
-            logger.error(f"Player comparison analysis error: {e}")
+            logger.error(
+                "Player comparison analysis error: error_type=%s", type(e).__name__
+            )
             analysis["summary"] = "비교 분석 중 오류 발생"
 
         return analysis
@@ -3955,9 +4213,7 @@ class BaseballStatisticsAgent:
         if "작년" in query_lower:
             return current_year - 1
 
-        if any(word in query_lower for word in ["올해", "이번 시즌", "최신"]):
-            if now.month <= 3:
-                return current_year - 1
+        if any(word in query_lower for word in ["올해", "이번 시즌"]):
             return current_year
 
         if now.month <= 3:
@@ -4175,8 +4431,11 @@ class BaseballStatisticsAgent:
         model_usage_records.append(record)
         try:
             record_model_usage_estimate(record)
-        except Exception:  # noqa: BLE001
-            logger.debug("[ModelRouting] usage metric recording failed", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "[ModelRouting] usage metric recording failed error_type=%s",
+                type(exc).__name__,
+            )
 
     @staticmethod
     def _generator_supports_keyword(generator: Any, keyword: str) -> bool:
@@ -4547,6 +4806,14 @@ class BaseballStatisticsAgent:
                 normalized_year = int(match.group(0))
 
         if normalized_year not in (None, ""):
+            if isinstance(normalized_year, int) and not is_supported_season_year(
+                normalized_year
+            ):
+                normalized_parameters = dict(call.parameters)
+                normalized_parameters["year"] = reference_year
+                return ToolCall(
+                    tool_name=call.tool_name, parameters=normalized_parameters
+                )
             if (
                 isinstance(normalized_year, int)
                 and reference_year < current_year
@@ -4585,7 +4852,10 @@ class BaseballStatisticsAgent:
         for raw_call in tool_calls:
             coerced_calls = self._coerce_tool_calls(raw_call)
             if not coerced_calls:
-                logger.warning("[Planner] skip invalid tool_call format: %s", raw_call)
+                logger.warning(
+                    "[Planner] skip invalid tool_call format call_chars=%d",
+                    len(str(raw_call)),
+                )
                 continue
             for call in coerced_calls:
                 key = (
@@ -5266,7 +5536,7 @@ class BaseballStatisticsAgent:
         else:
             date_patterns = [
                 r"(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일",
-                r"(\d{4})-(\d{1,2})-(\d{1,2})",
+                r"(\d{4})-(\d{2})-(\d{2})",
             ]
             for pattern in date_patterns:
                 match = re.search(pattern, query)
@@ -5276,6 +5546,8 @@ class BaseballStatisticsAgent:
                         f"{year_str}-{month_str.zfill(2)}-{day_str.zfill(2)}"
                     )
                     break
+        if extracted_date and parse_strict_iso_date(extracted_date) is None:
+            extracted_date = None
 
         game_id_match = re.search(r"\b\d{8}[A-Z]{4}\d\b", query)
         game_flow_narrative_keywords = [
@@ -5656,7 +5928,8 @@ class BaseballStatisticsAgent:
             coerced_calls = self._coerce_tool_calls(raw_call)
             if not coerced_calls:
                 logger.warning(
-                    "[Planner] skip invalid llm tool_call format: %s", raw_call
+                    "[Planner] skip invalid llm tool_call format call_chars=%d",
+                    len(str(raw_call)),
                 )
                 continue
             for call in coerced_calls:
@@ -6248,7 +6521,9 @@ class BaseballStatisticsAgent:
         """
         통계 질문을 처리하고 진행 상황(이벤트)을 스트리밍합니다.
         """
-        logger.info(f"[BaseballAgent] Processing query stream: {query}")
+        logger.info(
+            "[BaseballAgent] Processing query stream query_chars=%d", len(query)
+        )
         if context is None:
             context = {}
         elif not isinstance(context, dict):
@@ -6318,10 +6593,10 @@ class BaseballStatisticsAgent:
                     "tool_calls": [],
                     "tool_results": [],
                     "visualizations": [],
-                    "verified": True,
+                    "verified": bool(analysis_result.get("verified", True)),
                     "data_sources": [],
                     "intent": intent,
-                    "error": None,
+                    "error": analysis_result.get("error"),
                     "planner_mode": planner_mode,
                     "planner_cache_hit": planner_cache_hit,
                     "tool_execution_mode": "none",
@@ -6339,9 +6614,9 @@ class BaseballStatisticsAgent:
         if analysis_result["error"]:
             internal_error = str(analysis_result["error"])
             logger.warning(
-                "[BaseballAgent] Analysis failed query=%s error=%s",
-                query[:120],
-                internal_error,
+                "[BaseballAgent] Analysis failed query_chars=%d error_present=%s",
+                len(query),
+                bool(internal_error),
             )
             heuristic_answer = self._build_known_explainer_answer(
                 query,
@@ -6721,8 +6996,8 @@ class BaseballStatisticsAgent:
                         )
                         if recovery:
                             logger.warning(
-                                "[AnswerWatchdog] timeout_recovered query=%s",
-                                query[:120],
+                                "[AnswerWatchdog] timeout_recovered query_chars=%d",
+                                len(query),
                             )
                             first_token_timeout_reason = "first_token_timeout_recovered"
                             answer_error = None
@@ -6738,9 +7013,8 @@ class BaseballStatisticsAgent:
                                 "답변 첫 토큰 지연으로 재시도 한도를 초과했습니다."
                             )
                             logger.warning(
-                                "[AnswerWatchdog] timeout_exhausted query=%s detail=%s",
-                                query[:120],
-                                timeout_message,
+                                "[AnswerWatchdog] timeout_exhausted query_chars=%d",
+                                len(query),
                             )
                             first_token_timeout_reason = "first_token_timeout_exhausted"
                             answer_error = "temporary_generation_issue"
@@ -6754,8 +7028,8 @@ class BaseballStatisticsAgent:
                     answer_iterator = None
                 except asyncio.CancelledError:
                     logger.info(
-                        "[BaseballAgent] Answer stream prefetch cancelled query=%s",
-                        query[:120],
+                        "[BaseballAgent] Answer stream prefetch cancelled query_chars=%d",
+                        len(query),
                     )
                     raise
                 except Exception as exc:
@@ -6763,15 +7037,16 @@ class BaseballStatisticsAgent:
                         answer_attempt += 1
                         retry_triggered = True
                         logger.warning(
-                            "[AnswerWatchdog] first_token_error retry=%d/%d error=%s mode=%s",
+                            "[AnswerWatchdog] first_token_error retry=%d/%d error_type=%s mode=%s",
                             answer_attempt,
                             effective_retry_max_attempts,
-                            exc,
+                            type(exc).__name__,
                             request_mode,
                         )
                     else:
                         logger.error(
-                            "[BaseballAgent] Answer stream prefetch failed: %s", exc
+                            "[BaseballAgent] Answer stream prefetch failed error_type=%s",
+                            type(exc).__name__,
                         )
                         recovery = self._build_answer_generation_recovery_answer(
                             query,
@@ -6812,11 +7087,19 @@ class BaseballStatisticsAgent:
         public_answer_error = None
         if answer_error:
             logger.warning(
-                "[BaseballAgent] user_error_hidden query=%s error=%s",
-                query[:120],
-                answer_error,
+                "[BaseballAgent] user_error_hidden query_chars=%d error_code=%s",
+                len(query),
+                (
+                    answer_error
+                    if answer_error == "MANUAL_BASEBALL_DATA_REQUIRED"
+                    else "temporary_generation_issue"
+                ),
             )
-            public_answer_error = "temporary_generation_issue"
+            public_answer_error = (
+                "MANUAL_BASEBALL_DATA_REQUIRED"
+                if answer_error == "MANUAL_BASEBALL_DATA_REQUIRED"
+                else "temporary_generation_issue"
+            )
 
         def _build_metadata() -> Dict[str, Any]:
             request_context = self._maybe_current_request_context()
@@ -6912,12 +7195,15 @@ class BaseballStatisticsAgent:
                     yield {"type": "answer_chunk", "content": chunk}
             except asyncio.CancelledError:
                 logger.info(
-                    "[BaseballAgent] Answer stream iteration cancelled query=%s",
-                    query[:120],
+                    "[BaseballAgent] Answer stream iteration cancelled query_chars=%d",
+                    len(query),
                 )
                 raise
             except Exception as exc:
-                logger.error("[BaseballAgent] Answer stream iteration failed: %s", exc)
+                logger.error(
+                    "[BaseballAgent] Answer stream iteration failed error_type=%s",
+                    type(exc).__name__,
+                )
                 raise
 
     async def process_query(
@@ -9264,6 +9550,22 @@ class BaseballStatisticsAgent:
             return self.chat_answer_max_tokens_long
         return self.chat_answer_max_tokens_short
 
+    @staticmethod
+    def _build_invalid_season_year_plan(year: int) -> Dict[str, Any]:
+        answer = build_invalid_season_year_message(year)
+        return {
+            "analysis": answer,
+            "direct_answer": answer,
+            "tool_calls": [],
+            "expected_result": "",
+            "error": None,
+            "verified": False,
+            "planner_mode": "invalid_explicit_season_year",
+            "grounding_mode": "unsupported",
+            "source_tier": "none",
+            "fallback_reason": "invalid_explicit_season_year",
+        }
+
     async def _analyze_query_and_plan_tools(
         self, query: str, context: Dict[str, Any] = None
     ) -> Dict[str, Any]:
@@ -9278,6 +9580,11 @@ class BaseballStatisticsAgent:
             context = {}
 
         entity_filter = extract_entities_from_query(query)
+        if entity_filter.invalid_season_year is not None:
+            return self._build_invalid_season_year_plan(
+                entity_filter.invalid_season_year
+            )
+
         fast_path_plan = self._build_fast_path_plan(query, entity_filter, context)
         if fast_path_plan:
             logger.info(
@@ -9329,7 +9636,10 @@ class BaseballStatisticsAgent:
         사용자 질문을 분석하고 필요한 도구 호출을 계획합니다.
         '작년', '올해' 등 상대적인 시간 표현을 미리 처리합니다.
         """
-        logger.info(f"[BaseballAgent] Analyzing query for tool planning: {query}")
+        logger.info(
+            "[BaseballAgent] Analyzing query for tool planning query_chars=%d",
+            len(query),
+        )
 
         # 시간 표현 전처리
         now = kst_now()
@@ -9344,6 +9654,27 @@ class BaseballStatisticsAgent:
         from ..core.entity_extractor import extract_entities_from_query
 
         entity_filter = extract_entities_from_query(processed_query)
+        if entity_filter.invalid_season_year is not None:
+            return self._build_invalid_season_year_plan(
+                entity_filter.invalid_season_year
+            )
+
+        if ChatIntentRouter._is_team_standings_table_query(processed_query.lower()):
+            standings_year = self._resolve_reference_year(
+                processed_query, entity_filter
+            )
+            return {
+                "analysis": "전체 팀 순위표 질문으로 판단되어 standings fast-path를 사용합니다.",
+                "tool_calls": [
+                    ToolCall(
+                        "get_team_standings",
+                        {"year": standings_year},
+                    )
+                ],
+                "expected_result": "팀별 순위, 승패, 승률, 승차",
+                "error": None,
+                "planner_mode": "fast_path",
+            }
 
         # 추출된 엔티티를 프롬프트에 제공할 컨텍스트로 포맷팅
         entity_context_parts = []
@@ -9379,9 +9710,9 @@ class BaseballStatisticsAgent:
             entity_context=entity_context,
         )
         logger.info(
-            "[Planner] selected llm planner mode=%s query=%s",
+            "[Planner] selected llm planner mode=%s query_chars=%d",
             planner_mode,
-            query_text,
+            len(query_text),
         )
 
         try:
@@ -9415,10 +9746,10 @@ class BaseballStatisticsAgent:
                             raw_response += chunk
             except TimeoutError:
                 logger.warning(
-                    "[Planner] timeout mode=%s timeout=%.1fs query=%s",
+                    "[Planner] timeout mode=%s timeout=%.1fs query_chars=%d",
                     planner_mode,
                     analysis_timeout_seconds,
-                    query_text[:120],
+                    len(query_text),
                 )
                 return {
                     "analysis": "",
@@ -9428,7 +9759,10 @@ class BaseballStatisticsAgent:
                     "planner_mode": planner_mode,
                 }
 
-            logger.info(f"[BaseballAgent] Raw LLM response: {raw_response[:200]}...")
+            logger.info(
+                "[BaseballAgent] Planner response received response_chars=%d",
+                len(raw_response),
+            )
 
             # JSON 블록 추출 (```json ... ``` 형태인 경우)
             if "```json" in raw_response:
@@ -9453,7 +9787,9 @@ class BaseballStatisticsAgent:
                             tool_name="get_leaderboard",
                             parameters={
                                 "stat_name": "ops",
-                                "year": current_year,
+                                "year": self._resolve_reference_year(
+                                    query, entity_filter
+                                ),
                                 "position": "batting",
                                 "limit": 10,
                             },
@@ -9477,7 +9813,7 @@ class BaseballStatisticsAgent:
                     now = kst_now()
                     current_year = now.year
 
-                    # 명시적으로 추출된 연도가 있는 경우 (예: "작년" -> 2025)
+                    # 작년 등 추출된 과거 연도를 planner가 현재 연도로 바꾸는 경우를 보정합니다.
                     if entity_filter.season_year:
                         extracted_year = entity_filter.season_year
                         for call_data in analysis_data.get("tool_calls", []):
@@ -9487,7 +9823,6 @@ class BaseballStatisticsAgent:
                                 if isinstance(llm_year, str) and llm_year.isdigit():
                                     llm_year = int(llm_year)
                                     params["year"] = llm_year
-                                # 1. LLM이 현재/미래 연도를 제시했으나 추출된 연도는 과거인 경우 보정 (예: "작년" -> 2025)
                                 if (
                                     isinstance(llm_year, int)
                                     and llm_year >= current_year
@@ -9497,42 +9832,75 @@ class BaseballStatisticsAgent:
                                         f"[BaseballAgent] Correcting year {llm_year} -> {extracted_year} based on entity extraction"
                                     )
                                     params["year"] = extracted_year
-
-                                # 2. Pre-season 로직: 1-3월인데 올해(2026)를 조회하려는 경우 (데이터가 없으므로 2025로 강제 보정)
-                                # 단, 명시적으로 미래를 묻는 쿼리가 아닐 때만
                                 elif (
                                     isinstance(llm_year, int)
                                     and llm_year == current_year
                                     and now.month <= 3
-                                ):
-                                    # 통계 관련 도구인 경우에만 적용
-                                    stat_related_tools = [
+                                    and call_data.get("tool_name")
+                                    in {
                                         "get_leaderboard",
                                         "get_player_stats",
                                         "get_team_summary",
                                         "get_team_rank",
+                                    }
+                                    and extracted_year == current_year
+                                    and not any(
+                                        word in query
+                                        for word in [
+                                            "내년",
+                                            "다가오는",
+                                            "올해",
+                                            "이번 시즌",
+                                            str(current_year),
+                                        ]
+                                    )
+                                ):
+                                    logger.info(
+                                        "[BaseballAgent] Using the latest completed season %s for an unqualified preseason query",
+                                        current_year - 1,
+                                    )
+                                    params["year"] = current_year - 1
+
+                    elif now.month <= 3:
+                        # 연도 표현이 없는 시즌 통계 질문은 완료된 최신 시즌을 기본으로 합니다.
+                        for call_data in analysis_data.get("tool_calls", []):
+                            params = call_data.get("parameters", {})
+                            llm_year = params.get("year")
+                            if isinstance(llm_year, str) and llm_year.isdigit():
+                                llm_year = int(llm_year)
+                            if (
+                                llm_year == current_year
+                                and call_data.get("tool_name")
+                                in {
+                                    "get_leaderboard",
+                                    "get_player_stats",
+                                    "get_team_summary",
+                                    "get_team_rank",
+                                }
+                                and not any(
+                                    word in query
+                                    for word in [
+                                        "내년",
+                                        "다가오는",
+                                        "올해",
+                                        "이번 시즌",
+                                        str(current_year),
                                     ]
-                                    if call_data.get("tool_name") in stat_related_tools:
-                                        # "내년", "2026년" 같은 명시적 표현이 없는지 확인
-                                        if not any(
-                                            word in query
-                                            for word in [
-                                                "내년",
-                                                "다가오는",
-                                                str(current_year),
-                                            ]
-                                        ):
-                                            logger.info(
-                                                f"[BaseballAgent] Pre-season override: {llm_year} -> {current_year - 1}"
-                                            )
-                                            params["year"] = current_year - 1
+                                )
+                            ):
+                                params["year"] = current_year - 1
                 except Exception as e:
-                    logger.warning(f"[BaseballAgent] Year correction failed: {e}")
+                    logger.warning(
+                        "[BaseballAgent] Year correction failed error_type=%s",
+                        type(e).__name__,
+                    )
                 # -----------------------------
             except json.JSONDecodeError as e:
-                logger.error(f"[BaseballAgent] JSON parsing error: {e}")
-                logger.error(f"[BaseballAgent] Original content: {json_content}")
-                logger.error(f"[BaseballAgent] Cleaned content: {cleaned_json}")
+                logger.error(
+                    "[BaseballAgent] Planner JSON parsing error line=%d column=%d",
+                    e.lineno,
+                    e.colno,
+                )
                 raise
 
             # ToolCall 객체들로 변환
@@ -9552,14 +9920,22 @@ class BaseballStatisticsAgent:
             }
 
         except json.JSONDecodeError as e:
-            logger.error(f"[BaseballAgent] JSON parsing error in query analysis: {e}")
-            logger.error(f"[BaseballAgent] Failed response content: {raw_response}")
+            logger.error(
+                "[BaseballAgent] JSON parsing error in query analysis line=%d column=%d response_chars=%d",
+                e.lineno,
+                e.colno,
+                len(raw_response),
+            )
 
             # 현재 연도 계산 및 엔티티 추출
             from ..core.entity_extractor import extract_entities_from_query
 
             current_year = kst_today().year
             entity_filter = extract_entities_from_query(query)
+            if entity_filter.invalid_season_year is not None:
+                return self._build_invalid_season_year_plan(
+                    entity_filter.invalid_season_year
+                )
 
             # 질문 유형에 따른 스마트 폴백
             query_lower = query.lower()
@@ -9738,7 +10114,7 @@ class BaseballStatisticsAgent:
 
                 date_patterns = [
                     r"(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일",  # 2025년 5월 5일
-                    r"(\d{4})-(\d{1,2})-(\d{1,2})",  # 2025-05-05
+                    r"(\d{4})-(\d{2})-(\d{2})",  # 2025-05-05
                 ]
                 extracted_date = None
                 for pattern in date_patterns:
@@ -9747,6 +10123,8 @@ class BaseballStatisticsAgent:
                         year, month, day = match.groups()
                         extracted_date = f"{year}-{month.zfill(2)}-{day.zfill(2)}"
                         break
+                if extracted_date and parse_strict_iso_date(extracted_date) is None:
+                    extracted_date = None
                 if extracted_date:
                     fallback_tool = ToolCall(
                         tool_name="get_games_by_date",
@@ -9883,7 +10261,10 @@ class BaseballStatisticsAgent:
                 "planner_mode": planner_mode,
             }
         except Exception as e:
-            logger.exception(f"[BaseballAgent] Error in query analysis: {e}")
+            logger.error(
+                "[BaseballAgent] Error in query analysis error_type=%s",
+                type(e).__name__,
+            )
             return {
                 "analysis": "",
                 "tool_calls": [],
@@ -10054,6 +10435,60 @@ class BaseballStatisticsAgent:
         leaderboard = data.get("leaderboard")
         if not isinstance(leaderboard, list) or not leaderboard:
             return None
+
+        is_team_home_win_rate = any(
+            isinstance(entry, dict)
+            and isinstance(entry.get("details"), dict)
+            and entry["details"].get("type") == "team_home_win_rate"
+            for entry in leaderboard
+        )
+        if is_team_home_win_rate:
+            top_entries = leaderboard[:3]
+            leader = top_entries[0]
+            leader_name = leader.get("team_name") or "1위 팀"
+            leader_value = self._format_deterministic_metric(leader.get("stat_value"))
+            rows = []
+            for idx, entry in enumerate(top_entries, start=1):
+                details = entry.get("details")
+                details = details if isinstance(details, dict) else {}
+                rows.append(
+                    "| "
+                    + f"{idx}위 | "
+                    + f"{self._format_deterministic_metric(entry.get('team_name'))} | "
+                    + f"{self._format_deterministic_metric(entry.get('stat_value'))} | "
+                    + f"{self._format_deterministic_metric(details.get('games'))} | "
+                    + f"{self._format_deterministic_metric(details.get('wins'))} |"
+                )
+
+            year = self._format_deterministic_metric(data.get("year"))
+            team_count = self._format_deterministic_metric(
+                data.get("total_qualified_players")
+            )
+            team_filter = data.get("team_filter")
+            detail_lines = [
+                f"- 조회 지표는 {year}년 정규시즌 팀 홈 승률 기준입니다.",
+                f"- 표에는 상위 {len(top_entries)}개 팀을 요약했고, 전체 대상 팀은 {team_count}개 팀입니다.",
+            ]
+            if team_filter:
+                detail_lines[1] = (
+                    f"- 팀 필터는 {team_filter}로 적용됐고, 조회 대상은 {team_count}개 팀입니다."
+                )
+
+            return (
+                "## 요약\n"
+                f"{year}년 정규시즌 팀 홈 승률 리더보드 상단은 "
+                f"{leader_name}({leader_value})가 잡힙니다.\n\n"
+                "## 상세 내역\n"
+                f"{chr(10).join(detail_lines)}\n\n"
+                "## 핵심 지표\n"
+                "| 순위 | 팀 | 홈 승률 | 홈 경기 | 홈 승리 |\n"
+                "| --- | --- | --- | --- | --- |\n"
+                f"{chr(10).join(rows)}\n\n"
+                "## 인사이트\n"
+                "- 홈 승률 계산에서 무승부는 승패 결정 경기의 분모에서 제외됩니다.\n"
+                "- 홈 경기 수와 홈 승리 수를 함께 표시해 승률의 표본 규모를 확인할 수 있습니다.\n"
+                "출처: DB 조회 결과"
+            )
 
         stat_name = self._format_deterministic_metric(data.get("stat_name"))
         year = self._format_deterministic_metric(data.get("year"))
@@ -10264,14 +10699,21 @@ class BaseballStatisticsAgent:
                 "현재 일정 자료상 해당 기간에는 편성된 경기가 없는 상태입니다."
             )
 
+        truncated = bool(data.get("truncated"))
+        count_summary = (
+            f"최대 {len(games)}건까지만 반환됐고, 추가 일정이 있어 "
+            "전체 건수는 확인되지 않습니다."
+            if truncated
+            else f"총 {len(games)}경기 잡혀 있습니다."
+        )
         intro = (
             f"{start_date}부터 {end_date}까지 DB 기준으로 KBO 경기는 "
-            f"총 {len(games)}경기 잡혀 있습니다."
+            f"{count_summary}"
         )
         if team_filter != "확인 불가":
             intro = (
                 f"{start_date}부터 {end_date}까지 {team_filter} 일정은 "
-                f"총 {len(games)}경기 잡혀 있습니다."
+                f"{count_summary}"
             )
 
         lines = [intro]
@@ -10295,9 +10737,15 @@ class BaseballStatisticsAgent:
                     f"{game_date} {away_team} 대 {home_team}: {stadium}, {status}"
                 )
         if len(games) > 5:
-            lines.append(
-                f"나머지 {len(games) - 5}경기도 같은 기간 일정에 포함돼 있습니다."
-            )
+            if truncated:
+                lines.append(
+                    f"조회된 {len(games)}건 중 나머지 {len(games) - 5}건도 포함됐으며, "
+                    "추가 일정은 결과 상한으로 생략됐습니다."
+                )
+            else:
+                lines.append(
+                    f"나머지 {len(games) - 5}경기도 같은 기간 일정에 포함돼 있습니다."
+                )
         return "\n\n".join(lines)
 
     def _build_team_standings_chat_answer(self, data: Dict[str, Any]) -> Optional[str]:
@@ -10905,18 +11353,32 @@ class BaseballStatisticsAgent:
         self, data: Dict[str, Any]
     ) -> Optional[str]:
         last_game_date = data.get("last_game_date") or data.get("final_date")
-        if not last_game_date:
+        team_games = data.get("team_games")
+        if (
+            not last_game_date
+            or not isinstance(team_games, list)
+            or not team_games
+            or not isinstance(team_games[0], dict)
+        ):
             return None
 
         team_name = self._format_team_display_name(data.get("team_name"))
         year = self._format_deterministic_metric(data.get("year"))
-        team_games = data.get("team_games") or data.get("all_games") or []
-        first_game = (
-            team_games[0] if isinstance(team_games, list) and team_games else {}
+        first_game = team_games[0]
+        league_type_code = data.get(
+            "league_type_code", first_game.get("league_type_code")
         )
-
-        if not isinstance(first_game, dict) or not first_game:
-            return f"{year} {team_name}의 마지막 경기는 {last_game_date}입니다."
+        competition_name = data.get("competition_name") or {
+            0: "정규시즌",
+            5: "한국시리즈",
+        }.get(
+            league_type_code,
+            (
+                f"대회 코드 {league_type_code}"
+                if league_type_code is not None
+                else "대회 범위 확인 불가"
+            ),
+        )
 
         home_team = self._format_team_display_name(first_game.get("home_team"))
         away_team = self._format_team_display_name(first_game.get("away_team"))
@@ -10939,28 +11401,27 @@ class BaseballStatisticsAgent:
         elif away_team != "확인 불가":
             opponent_team = away_team if away_team != team_name else home_team
 
-        lead = f"{year} {team_name}의 마지막 경기는 {last_game_date}이었습니다."
+        lead = (
+            f"{year} {team_name}의 {competition_name} 마지막 완료 경기는 "
+            f"{last_game_date}이었습니다."
+        )
         if stadium != "확인 불가":
-            lead = f"{year} {team_name}의 마지막 경기는 {last_game_date} {stadium}에서 열렸습니다."
+            lead = (
+                f"{year} {team_name}의 {competition_name} 마지막 완료 경기는 "
+                f"{last_game_date} {stadium}에서 열렸습니다."
+            )
 
         if isinstance(team_score, (int, float)) and isinstance(
             opponent_score, (int, float)
         ):
             if team_score > opponent_score:
-                result_text = f"{opponent_team}를 상대로 {team_score}-{opponent_score}로 이기고 시즌을 마쳤습니다."
+                result_text = f"{opponent_team}를 상대로 {team_score}-{opponent_score}로 이겼습니다."
             elif team_score < opponent_score:
                 result_text = f"{opponent_team}를 상대로 {team_score}-{opponent_score}로 졌습니다."
             else:
                 result_text = (
                     f"{opponent_team}와 {team_score}-{opponent_score} 무승부였습니다."
                 )
-
-            if (
-                data.get("league_type") == "korean_series"
-                and data.get("team_rank") == 1
-                and team_score > opponent_score
-            ):
-                result_text = f"{opponent_team}를 상대로 {team_score}-{opponent_score}로 이기면서 우승으로 시즌을 마쳤습니다."
 
             return f"{lead} {result_text}"
 
@@ -11136,8 +11597,8 @@ class BaseballStatisticsAgent:
         )
         if multi_player_answer:
             logger.info(
-                "[BaseballAgent] Using multi-player narrative renderer query=%s",
-                query[:120],
+                "[BaseballAgent] Using multi-player narrative renderer query_chars=%d",
+                len(query),
             )
             return multi_player_answer
         if self._should_defer_incomplete_multi_player_answer(query, tool_results):
@@ -11465,6 +11926,30 @@ class BaseballStatisticsAgent:
             f"[BaseballAgent] Generating verified answer with {len(tool_results)} tool results"
         )
 
+        manual_data_result = next(
+            (
+                result
+                for result in tool_results
+                if not result.success
+                and isinstance(result.data, dict)
+                and result.data.get("error") == "MANUAL_BASEBALL_DATA_REQUIRED"
+            ),
+            None,
+        )
+        if manual_data_result is not None:
+            return {
+                "answer": manual_data_result.message,
+                "verified": False,
+                "data_sources": [
+                    {
+                        "tool": "failed",
+                        "verified": False,
+                        "error": manual_data_result.message,
+                    }
+                ],
+                "error": "MANUAL_BASEBALL_DATA_REQUIRED",
+            }
+
         # 시간 컨텍스트 생성
         now = kst_now()
         current_year = now.year
@@ -11540,7 +12025,10 @@ class BaseballStatisticsAgent:
                     data_json = self._serialize_tool_data_for_prompt(prompt_data)
                     tool_data_summary.append(f"데이터: {data_json}")
                 except Exception as e:
-                    logger.error(f"[BaseballAgent] JSON serialization error: {e}")
+                    logger.error(
+                        "[BaseballAgent] JSON serialization error: error_type=%s",
+                        type(e).__name__,
+                    )
                     tool_data_summary.append(f"데이터: (직렬화 실패)")
 
                 found_flag = (
@@ -11736,10 +12224,28 @@ class BaseballStatisticsAgent:
         has_meaningful_data = self._has_meaningful_tool_results(tool_results)
         if not has_meaningful_data:
             logger.info(
-                "[AnswerQuality] insufficient_data_fallback query=%s tool_count=%d",
-                query[:120],
+                "[AnswerQuality] insufficient_data_fallback query_chars=%d tool_count=%d",
+                len(query),
                 len(tool_results),
             )
+            intent = (
+                str(context.get("intent") or "").strip().lower()
+                if isinstance(context, dict)
+                else ""
+            )
+            if intent == "match_prediction":
+                return {
+                    "answer": (
+                        "맞대결 예측에 필요한 내부 기록을 확인하지 못해 예측을 보류합니다.\n\n"
+                        "승률이나 우열을 추정하지 않겠습니다. 조회 오류라면 잠시 후 다시 시도해 주세요. "
+                        "내부 기록 누락이 확인되면 `MANUAL_BASEBALL_DATA_REQUIRED`에 따라 "
+                        "신뢰된 내부 자료를 보완해 주세요."
+                    ),
+                    "verified": False,
+                    "data_sources": data_sources,
+                    "error": None,
+                }
+
             query_lower = query.lower()
             team_tokens = [
                 "lg",
@@ -11985,8 +12491,8 @@ class BaseballStatisticsAgent:
                         fast_path_answer
                     )
                 logger.info(
-                    "[BaseballAgent] Using deterministic fast-path answer renderer query=%s",
-                    query[:120],
+                    "[BaseballAgent] Using deterministic fast-path answer renderer query_chars=%d",
+                    len(query),
                 )
                 return {
                     "answer": fast_path_answer,
@@ -12004,8 +12510,8 @@ class BaseballStatisticsAgent:
             )
             if chat_reference_answer:
                 logger.info(
-                    "[BaseballAgent] Using chat reference answer renderer query=%s planner_mode=%s",
-                    query[:120],
+                    "[BaseballAgent] Using chat reference answer renderer query_chars=%d planner_mode=%s",
+                    len(query),
                     planner_mode or "unknown",
                 )
                 return {
@@ -12020,8 +12526,8 @@ class BaseballStatisticsAgent:
                     deterministic_answer
                 )
             logger.info(
-                "[BaseballAgent] Using structured deterministic answer renderer query=%s planner_mode=%s",
-                query[:120],
+                "[BaseballAgent] Using structured deterministic answer renderer query_chars=%d planner_mode=%s",
+                len(query),
                 planner_mode or "unknown",
             )
             return {
@@ -12033,14 +12539,9 @@ class BaseballStatisticsAgent:
 
         try:
             # 검증된 데이터 기반 답변 생성
-            answer_prompt_preview = (
-                answer_prompt
-                if len(answer_prompt) <= 1200
-                else f"{answer_prompt[:1200]}...(truncated)"
-            )
             logger.info(
-                "[BaseballAgent] Final Answer Prompt (preview): %s",
-                answer_prompt_preview,
+                "[BaseballAgent] Final answer prompt prepared prompt_chars=%d",
+                len(answer_prompt),
             )
             answer_messages = [{"role": "user", "content": answer_prompt}]
             answer_max_tokens = self._resolve_answer_max_tokens(query, tool_results)
@@ -12157,7 +12658,10 @@ class BaseballStatisticsAgent:
             }
 
         except Exception as e:
-            logger.error(f"[BaseballAgent] Error generating verified answer: {e}")
+            logger.error(
+                "[BaseballAgent] Error generating verified answer: error_type=%s",
+                type(e).__name__,
+            )
             error_answer = (
                 "## 요약\n"
                 "방금 답변 생성 타이밍이 흔들려서 정식 분석 문장을 완성하지 못했습니다.\n\n"
@@ -12204,7 +12708,9 @@ class BaseballStatisticsAgent:
                 message=f"{year}년 WPA 순위를 성공적으로 조회했습니다.",
             )
         except Exception as e:
-            logger.error(f"Error in _tool_get_player_wpa_leaders: {e}")
+            logger.error(
+                "Error in _tool_get_player_wpa_leaders: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"WPA 순위 조회 실패: {e}"
             )
@@ -12223,7 +12729,9 @@ class BaseballStatisticsAgent:
                 message=f"경기 {game_id}의 결정적 순간들을 성공적으로 조회했습니다.",
             )
         except Exception as e:
-            logger.error(f"Error in _tool_get_clutch_moments: {e}")
+            logger.error(
+                "Error in _tool_get_clutch_moments: error_type=%s", type(e).__name__
+            )
             return ToolResult(success=False, data={}, message=f"승부처 조회 실패: {e}")
 
     async def _tool_get_player_wpa_stats(
@@ -12245,7 +12753,9 @@ class BaseballStatisticsAgent:
                 message=f"{year}년 {player_name} 선수의 WPA 통계를 성공적으로 조회했습니다.",
             )
         except Exception as e:
-            logger.error(f"Error in _tool_get_player_wpa_stats: {e}")
+            logger.error(
+                "Error in _tool_get_player_wpa_stats: error_type=%s", type(e).__name__
+            )
             return ToolResult(
                 success=False, data={}, message=f"선수 WPA 통계 조회 실패: {e}"
             )

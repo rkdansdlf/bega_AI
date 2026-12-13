@@ -11,7 +11,7 @@ from app.core.ratelimit import OVERFLOW_KEY, InMemoryRateLimiter, _extract_clien
 
 
 class _Clock:
-    """time.time 을 대체하는 수동 시계."""
+    """단조 시계를 대체하는 수동 시계."""
 
     def __init__(self) -> None:
         self.now = 1_000.0
@@ -23,7 +23,7 @@ class _Clock:
 @pytest.fixture
 def clock(monkeypatch) -> _Clock:
     fake = _Clock()
-    monkeypatch.setattr(ratelimit.time, "time", fake)
+    monkeypatch.setattr(ratelimit.time, "monotonic", fake)
     return fake
 
 
@@ -62,7 +62,7 @@ def test_rejection_carries_retry_after_header(clock):
         _check(limiter, "a")
 
     assert caught.value.status_code == 429
-    assert caught.value.headers["Retry-After"] == "50"
+    assert caught.value.headers["Retry-After"] == "51"
 
 
 def test_requests_are_allowed_again_after_the_window(clock):

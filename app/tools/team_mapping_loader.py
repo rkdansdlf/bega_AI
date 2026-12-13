@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Callable, Dict, List
 
-from psycopg import AsyncConnection as PgConnection
 from psycopg.rows import dict_row
+
+from app.core.baseball_query import adapt_baseball_connection
 
 TEAM_MAPPING_ROWS_QUERY = """
     SELECT
@@ -25,7 +26,7 @@ TEAM_MAPPING_ROWS_QUERY = """
         CASE WHEN t.team_id = tf.current_code THEN 0 ELSE 1 END,
         t.is_active DESC,
         t.founded_year DESC,
-        t.team_id ASC;
+        t.team_id ASC
 """
 
 _TEAM_MAPPING_CACHE_TTL_SECONDS = 300.0
@@ -62,16 +63,17 @@ def load_cached_team_mapping_rows(
         return [dict(row) for row in _team_mapping_cache_rows]
 
 
-async def fetch_team_mapping_rows(connection: PgConnection) -> List[Dict[str, Any]]:
-    async with connection.cursor(row_factory=dict_row) as cursor:
+async def fetch_team_mapping_rows(connection: Any) -> List[Dict[str, Any]]:
+    adapted_connection = adapt_baseball_connection(connection)
+    async with adapted_connection.cursor(row_factory=dict_row) as cursor:
         await cursor.execute(TEAM_MAPPING_ROWS_QUERY)
         return await cursor.fetchall()
 
 
 async def load_team_mappings_with_retry(
     *,
-    connection: PgConnection,
-    fetch_rows: Callable[[PgConnection], Any],
+    connection: Any,
+    fetch_rows: Callable[[Any], Any],
     apply_rows: Callable[[List[Dict[str, Any]], str], None],
     apply_snapshot_rows: Callable[[List[Dict[str, Any]]], None],
     load_snapshot: Callable[[], List[Dict[str, Any]] | None],
@@ -90,7 +92,7 @@ async def load_team_mappings_with_retry(
             update_cached_team_mapping_rows(rows)
         return TeamMappingLoadResult(degraded=False, reason=None)
     except Exception as exc:
-        logger.warning(primary_failure_message, exc)
+        logger.warning(primary_failure_message, type(exc).__name__)
 
     try:
         # teams 는 야구 도메인 테이블이다.
@@ -106,7 +108,7 @@ async def load_team_mappings_with_retry(
                 reason="oci_retry_recovered",
             )
     except Exception as retry_exc:
-        logger.warning(retry_failure_message, retry_exc)
+        logger.warning(retry_failure_message, type(retry_exc).__name__)
 
     snapshot_rows = load_snapshot()
     if snapshot_rows:

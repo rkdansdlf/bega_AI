@@ -416,7 +416,10 @@ async def get_semantic_cached_response(
             limit=limit,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[ChatSemanticCache] lookup failed: %s", exc)
+        logger.warning(
+            "[ChatSemanticCache] lookup failed (error_type=%s)",
+            type(exc).__name__,
+        )
         _record_semantic_cache("lookup", "error")
         return None
     _record_semantic_cache("lookup", "hit" if result is not None else "miss")
@@ -453,7 +456,9 @@ async def save_semantic_cache(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "[ChatSemanticCache] save failed for key %.8s: %s", cache_key, exc
+            "[ChatSemanticCache] save failed for key %.8s (error_type=%s)",
+            cache_key,
+            type(exc).__name__,
         )
         _record_semantic_cache("store", "error")
         return
@@ -464,7 +469,10 @@ async def update_semantic_hit_count(conn, cache_key: str) -> None:
     try:
         await _update_semantic_hit_count_sync(conn, cache_key)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[ChatSemanticCache] hit_count update failed: %s", exc)
+        logger.warning(
+            "[ChatSemanticCache] hit_count update failed (error_type=%s)",
+            type(exc).__name__,
+        )
 
 
 async def record_semantic_shadow_observation(
@@ -490,7 +498,10 @@ async def record_semantic_shadow_observation(
             similarity=similarity,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[ChatSemanticCache] shadow observation save failed: %s", exc)
+        logger.warning(
+            "[ChatSemanticCache] shadow observation save failed (error_type=%s)",
+            type(exc).__name__,
+        )
         return False
     return True
 
@@ -508,7 +519,10 @@ async def complete_semantic_shadow_observation(
             fresh_answer=fresh_answer,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[ChatSemanticCache] shadow observation update failed: %s", exc)
+        logger.warning(
+            "[ChatSemanticCache] shadow observation update failed (error_type=%s)",
+            type(exc).__name__,
+        )
         return 0
 
 
@@ -521,6 +535,8 @@ async def delete_semantic_by_key(conn, cache_key: str) -> int:
         return await _delete_semantic_by_key_sync(conn, cache_key)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "[ChatSemanticCache] delete failed for key %.8s: %s", cache_key, exc
+            "[ChatSemanticCache] delete failed for key %.8s (error_type=%s)",
+            cache_key,
+            type(exc).__name__,
         )
         return 0

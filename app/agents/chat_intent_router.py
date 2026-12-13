@@ -8,10 +8,12 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from ..core.entity_extractor import (
+    STAT_MAPPING,
     TEAM_MAPPING,
     extract_entities_from_query,
     extract_team,
 )
+from ..tools.game_query import MAX_SCHEDULE_RANGE_DAYS, parse_strict_iso_date
 from .tool_caller import ToolCall
 
 
@@ -158,6 +160,66 @@ class ChatIntentRouter:
         )
         game_id_match = re.search(r"\b\d{8}[A-Z]{4}\d\b", query)
         extracted_date = self._extract_date(query, query_lower)
+        if (
+            extracted_date is None
+            and self._contains_date_expression(query_lower)
+            and not self._is_schedule_range_query(query_lower)
+            and any(
+                token in query_lower
+                for token in (
+                    "경기",
+                    "일정",
+                    "라인업",
+                    "박스스코어",
+                    "결과",
+                    "점수",
+                    "중계",
+                    "몇 시",
+                    "몇시",
+                )
+            )
+        ):
+            return IntentDecision(
+                intent=ChatIntent.SCHEDULE_LOOKUP,
+                planner_mode="fast_path",
+                tool_calls=[],
+                subject_type="date_clarification",
+                season_year=season_year,
+                metric_policy="game_date_validation",
+                confidence=0.99,
+                analysis="달력상 유효하지 않은 경기 날짜로 판단되어 DB 조회를 중단합니다.",
+                direct_answer=(
+                    "요청하신 날짜는 유효한 날짜가 아닙니다. 달력에서 날짜를 확인해 "
+                    "연도·월·일을 다시 알려주세요."
+                ),
+                grounding_mode="clarification_required",
+                source_tier="none",
+                fallback_reason="invalid_game_date",
+            )
+        if self._is_scoring_position_average_query(query_lower):
+            return IntentDecision(
+                intent=ChatIntent.UNSUPPORTED,
+                planner_mode="fast_path",
+                tool_calls=[],
+                subject_type="leaderboard",
+                season_year=season_year,
+                metric_policy="manual_baseball_data_required",
+                confidence=0.99,
+                analysis=(
+                    "득점권 타율은 내부 리더보드에서 지원되지 않아 조회를 중단하고 "
+                    "운영자 제공 데이터를 요청합니다."
+                ),
+                direct_answer=(
+                    "MANUAL_BASEBALL_DATA_REQUIRED: 득점권 타율 리더보드는 현재 "
+                    "내부 DB에서 지원되지 않습니다. 필요 자료: 선수 식별자, 시즌·리그 "
+                    "범위, 득점권 타수와 안타. 자료는 신뢰된 내부 DB 또는 승인된 내부 "
+                    "동기화 경로로 제공해 주세요."
+                ),
+                grounding_mode="manual_data_request",
+                source_tier="none",
+                fallback_reason="manual_baseball_data_required",
+            )
+
         explicit_metric = self._resolve_leaderboard_spec(query_lower)
         clarification_answer = self._build_clarification_answer(
             query_lower=query_lower,
@@ -334,8 +396,28 @@ class ChatIntentRouter:
                 analysis="두 선수 비교 질의로 판단되어 compare_players fast-path를 사용합니다.",
             )
 
-        date_range = self._extract_date_range(query_lower)
-        if date_range and self._is_schedule_range_query(query_lower):
+        raw_date_range = self._extract_raw_date_range(query_lower)
+        if raw_date_range and self._is_schedule_range_query(query_lower):
+            date_range = self._normalize_date_range(*raw_date_range)
+            if date_range is None:
+                return IntentDecision(
+                    intent=ChatIntent.SCHEDULE_LOOKUP,
+                    planner_mode="fast_path",
+                    tool_calls=[],
+                    subject_type="clarification",
+                    season_year=season_year,
+                    metric_policy="schedule_range_validation",
+                    confidence=0.99,
+                    analysis="잘못된 경기 일정 날짜 범위로 판단되어 DB 조회를 중단합니다.",
+                    direct_answer=(
+                        "유효한 날짜를 사용하고 시작일이 종료일보다 늦지 않도록 해 주세요. "
+                        "조회 기간은 시작일과 종료일을 포함해 최대 31일입니다. "
+                        "날짜 범위를 확인해 다시 알려주세요."
+                    ),
+                    grounding_mode="clarification_required",
+                    source_tier="none",
+                    fallback_reason="invalid_schedule_range",
+                )
             start_date, end_date = date_range
             parameters: dict[str, Any] = {
                 "start_date": start_date,
@@ -999,29 +1081,34 @@ class ChatIntentRouter:
         ):
             return now.strftime("%Y-%m-%d")
 
+        if any(keyword in query_lower for keyword in ["모레", "내일 모레"]):
+            return (now + timedelta(days=2)).strftime("%Y-%m-%d")
+
         if "내일" in query_lower and any(
             keyword in query_lower for keyword in ["경기", "일정", "중계", "예매"]
         ):
             return (now + timedelta(days=1)).strftime("%Y-%m-%d")
 
-        if any(keyword in query_lower for keyword in ["모레", "내일 모레"]):
-            return (now + timedelta(days=2)).strftime("%Y-%m-%d")
-
+        iso_date_pattern = r"(\d{4})-(\d{1,2})-(\d{1,2})"
         for pattern in [
             r"(20\d{2})년.*?(\d{1,2})월\s*(\d{1,2})일",
             r"(\d{1,2})월\s*(\d{1,2})일",
-            r"(\d{4})-(\d{1,2})-(\d{1,2})",
+            iso_date_pattern,
         ]:
             match = re.search(pattern, query)
             if match:
                 if pattern == r"(\d{1,2})월\s*(\d{1,2})일":
                     year_str = str(now.year)
                     month_str, day_str = match.groups()
-                elif pattern == r"(\d{4})-(\d{1,2})-(\d{1,2})":
+                elif pattern == iso_date_pattern:
                     year_str, month_str, day_str = match.groups()
+                    if len(month_str) != 2 or len(day_str) != 2:
+                        return None
                 else:
                     year_str, month_str, day_str = match.groups()
-                return f"{year_str}-{month_str.zfill(2)}-{day_str.zfill(2)}"
+                normalized_date = f"{year_str}-{month_str.zfill(2)}-{day_str.zfill(2)}"
+                parsed_date = parse_strict_iso_date(normalized_date)
+                return parsed_date.isoformat() if parsed_date is not None else None
         return None
 
     def _contains_date_expression(self, query_lower: str) -> bool:
@@ -1073,13 +1160,19 @@ class ChatIntentRouter:
         return int(match.group(1)), "regular"
 
     def _extract_date_range(self, query_lower: str) -> Optional[tuple[str, str]]:
+        raw_range = self._extract_raw_date_range(query_lower)
+        if raw_range is None:
+            return None
+        return self._normalize_date_range(*raw_range)
+
+    def _extract_raw_date_range(self, query_lower: str) -> Optional[tuple[str, str]]:
         iso_match = re.search(
-            r"\b(20\d{2}-\d{1,2}-\d{1,2})\b\s*(?:부터|에서|~)\s*"
-            r"\b(20\d{2}-\d{1,2}-\d{1,2})\b",
+            r"\b(20\d{2}-\d{1,2}-\d{1,2})(?=\s*(?:부터|에서|~))\s*"
+            r"(?:부터|에서|~)\s*(20\d{2}-\d{1,2}-\d{1,2})(?!\d)",
             query_lower,
         )
         if iso_match:
-            return self._normalize_date_range(iso_match.group(1), iso_match.group(2))
+            return iso_match.group(1), iso_match.group(2)
 
         korean_match = re.search(
             r"\b(20\d{2})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일\s*"
@@ -1097,22 +1190,21 @@ class ChatIntentRouter:
         )
         end_year = end_year or start_year
         end_month = end_month or start_month
-        return self._normalize_date_range(
-            f"{start_year}-{start_month}-{start_day}",
-            f"{end_year}-{end_month}-{end_day}",
+        return (
+            f"{start_year}-{start_month.zfill(2)}-{start_day.zfill(2)}",
+            f"{end_year}-{end_month.zfill(2)}-{end_day.zfill(2)}",
         )
 
     def _normalize_date_range(
         self, start_raw: str, end_raw: str
     ) -> Optional[tuple[str, str]]:
-        try:
-            start_date = datetime.strptime(start_raw, "%Y-%m-%d").date()
-            end_date = datetime.strptime(end_raw, "%Y-%m-%d").date()
-        except ValueError:
+        start_date = parse_strict_iso_date(start_raw)
+        end_date = parse_strict_iso_date(end_raw)
+        if start_date is None or end_date is None:
             return None
         if end_date < start_date:
-            start_date, end_date = end_date, start_date
-        if (end_date - start_date).days > 31:
+            return None
+        if (end_date - start_date).days + 1 > MAX_SCHEDULE_RANGE_DAYS:
             return None
         return start_date.isoformat(), end_date.isoformat()
 
@@ -1132,7 +1224,8 @@ class ChatIntentRouter:
             )
         )
 
-    def _is_team_standings_table_query(self, query_lower: str) -> bool:
+    @staticmethod
+    def _is_team_standings_table_query(query_lower: str) -> bool:
         return any(
             token in query_lower
             for token in (
@@ -1140,6 +1233,7 @@ class ChatIntentRouter:
                 "kbo 순위",
                 "순위표",
                 "전체 순위",
+                "전체 팀 순위",
                 "팀별 승패",
                 "팀별 승률",
                 "팀별 승차",
@@ -1161,7 +1255,15 @@ class ChatIntentRouter:
             return "어떤 팀 기준인지 팀명을 같이 알려주세요. 예: LG, KIA, KT처럼 팀명을 붙이면 바로 DB 기준으로 조회하겠습니다."
 
         comparison_tokens = ["두 선수", "선수 비교", "비교하면", "비교해"]
-        if not player_name and any(token in query_lower for token in comparison_tokens):
+        has_team_metric_or_form_intent = (
+            self._resolve_team_metric_spec(query_lower) is not None
+            or self._resolve_team_form_spec(query_lower) is not None
+        )
+        if (
+            not player_name
+            and not has_team_metric_or_form_intent
+            and any(token in query_lower for token in comparison_tokens)
+        ):
             if not re.search(
                 r"[가-힣A-Za-z]{2,}\s*(?:과|와|vs|VS)\s*[가-힣A-Za-z]{2,}", query_lower
             ):
@@ -1260,10 +1362,7 @@ class ChatIntentRouter:
         return None
 
     def _resolve_team_form_spec(self, query_lower: str) -> Optional[tuple[str, int]]:
-        if any(
-            token in query_lower
-            for token in ["홈 승률", "원정 승률", "홈/원정", "홈 원정"]
-        ):
+        if any(token in query_lower for token in ["원정 승률", "홈/원정", "홈 원정"]):
             return "home_away", 10
         if any(token in query_lower for token in ["연승", "연패"]):
             return "streak", 10
@@ -1285,6 +1384,7 @@ class ChatIntentRouter:
 
     def _resolve_leaderboard_spec(self, query_lower: str) -> Optional[tuple[str, str]]:
         stat_specs = [
+            (("홈경기 승률", "홈 경기 승률", "홈 승률"), ("batting", "home_win_rate")),
             (("도루 성공률", "도루성공률"), ("batting", "sb_success_rate")),
             (("장타율", "slg"), ("batting", "slg")),
             (("출루율", "obp"), ("batting", "obp")),
@@ -1318,6 +1418,17 @@ class ChatIntentRouter:
             if any(token in query_lower for token in tokens):
                 return spec
         return None
+
+    def _is_scoring_position_average_query(self, query_lower: str) -> bool:
+        compact_query = re.sub(r"\s+", "", query_lower)
+        has_scoring_position = "득점권" in compact_query or bool(
+            re.search(r"\brisp\b", query_lower)
+        )
+        has_batting_average = any(
+            token in compact_query
+            for token in ("타율", "battingaverage", "batting_avg", "avg")
+        )
+        return has_scoring_position and has_batting_average
 
     def _resolve_player_lookup_position(self, query_lower: str) -> str:
         pitching_stat_tokens = [
@@ -1602,8 +1713,19 @@ class ChatIntentRouter:
             "데이터",
             "기록",
             "성적",
+            "볼넷",
+            "고의사구",
+            "기준",
+            "실책",
+            "폭투",
+            "포일",
+            "출루율",
+            "ops",
+            "득점",
+            "홀드",
+            "조건",
         }
-        if normalized in blocked_exact:
+        if normalized.casefold() in blocked_exact or normalized in STAT_MAPPING:
             return True
         return normalized.endswith(("경기", "패턴", "흐름", "생산력", "포지션"))
 

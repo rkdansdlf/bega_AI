@@ -13,11 +13,13 @@ from ..config import get_settings
 from ..core.chunking import smart_chunks
 from ..core.embeddings import EmbeddingError, async_embed_texts
 from ..core.ingest_runs import IngestRunMode, IngestRunRequest, IngestRunStatus
+from ..core.ingest_sources import TRUSTED_INGEST_SOURCE_SET
 from ..observability.metrics import (
     AI_INGEST_SUBMISSIONS_TOTAL,
     normalize_ingest_trigger_source,
 )
 from ..core.rag_storage import (
+    OFFICIAL_KNOWLEDGE_TABLES,
     RAG_CHUNKS_UPSERT_SQL,
     base_source_row_id,
     build_chunk_storage_fields,
@@ -50,6 +52,10 @@ router = APIRouter(prefix="/ai/ingest", tags=["ingest"])
 PGVECTOR_SEARCH_PATH = "public, extensions, security"
 logger = logging.getLogger(__name__)
 
+ALLOWED_MANUAL_INGEST_SOURCE_TABLES = (
+    TRUSTED_INGEST_SOURCE_SET | OFFICIAL_KNOWLEDGE_TABLES | {"markdown_docs"}
+)
+
 
 class IngestPayload(BaseModel):
     title: str
@@ -62,6 +68,16 @@ class IngestPayload(BaseModel):
     source_row_id: str
     source_type: Optional[str] = None
     source_uri: Optional[str] = None
+
+    @field_validator("source_table")
+    @classmethod
+    def _validate_source_table(cls, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        if not normalized:
+            raise ValueError("source_table must not be empty")
+        if normalized not in ALLOWED_MANUAL_INGEST_SOURCE_TABLES:
+            raise ValueError(f"unauthorized source_table for ingestion: {value}")
+        return normalized
 
     @field_validator("league_type_code", mode="before")
     @classmethod
@@ -135,10 +151,11 @@ async def _ingest_document(payload: IngestPayload, conn):
             )
         except ValueError as exc:
             logger.warning(
-                "Skipping blocked RAG ingest chunk source_table=%s source_row_id=%s reason=%s",
+                "Skipping blocked RAG ingest chunk source_table=%s source_row_id=%s "
+                "error_type=%s",
                 payload.source_table,
                 source_row_id,
-                exc,
+                type(exc).__name__,
             )
             continue
         records.append((idx, source_row_id, title, chunk, storage_fields))

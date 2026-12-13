@@ -83,6 +83,7 @@ def test_get_rag_pipeline_uses_shared_runtime(monkeypatch):
     captured: dict[str, object] = {}
     fake_runtime = object()
     fake_pool = object()
+    fake_general_pool = object()
 
     class _FakePipeline:
         def __init__(self, **kwargs):
@@ -92,16 +93,15 @@ def test_get_rag_pipeline_uses_shared_runtime(monkeypatch):
     monkeypatch.setattr(deps, "RAGPipeline", _FakePipeline)
     monkeypatch.setattr(deps, "get_rag_connection_pool", lambda: fake_pool)
     monkeypatch.setattr(deps, "get_baseball_connection_pool", lambda: fake_pool)
+    monkeypatch.setattr(deps, "get_connection_pool", lambda: fake_general_pool)
 
     pipeline = deps.get_rag_pipeline()
 
     assert pipeline is not None
     assert captured["agent_runtime"] is fake_runtime
-    assert captured["pool"] is fake_pool
-    # Neither pool declares an "oracle" backend here, so both split-pool
-    # kwargs stay None — GameQueryTool/RAG retrieval keep using `pool`.
-    assert captured["rag_pool"] is None
-    assert captured["baseball_pool"] is None
+    assert captured["pool"] is fake_general_pool
+    assert captured["rag_pool"] is fake_pool
+    assert captured["baseball_pool"] is fake_pool
 
 
 def test_get_rag_pipeline_passes_the_oracle_baseball_pool_through(monkeypatch):

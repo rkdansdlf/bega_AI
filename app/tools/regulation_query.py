@@ -348,6 +348,10 @@ class RegulationQueryTool:
                     END as similarity_score
                 FROM rag_chunks 
                 WHERE source_table IN ('kbo_regulations', 'markdown_docs')
+                AND COALESCE(is_active, true) = true
+                AND (expires_at IS NULL OR expires_at > now())
+                AND (valid_from IS NULL OR valid_from <= now())
+                AND (valid_to IS NULL OR valid_to > now())
                 AND (
                     content ILIKE %s 
                     OR title ILIKE %s
@@ -411,6 +415,7 @@ class RegulationQueryTool:
                 retry_warning_message=self._retry_warning_message(
                     ACTION_SEARCH_REGULATION
                 ),
+                domain="rag",
             )
 
             if rows is None:
@@ -537,6 +542,7 @@ class RegulationQueryTool:
                 retry_warning_message=self._retry_warning_message(
                     ACTION_GET_REGULATION_BY_CATEGORY
                 ),
+                domain="rag",
             )
 
             if rows is None:
@@ -712,6 +718,7 @@ class RegulationQueryTool:
                 retry_warning_message=self._retry_warning_message(
                     ACTION_VALIDATE_REGULATION_REFERENCE
                 ),
+                domain="rag",
             )
 
             if row:

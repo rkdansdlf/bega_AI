@@ -183,10 +183,16 @@ class TestTeamMappingRobustness:
         mock_cursor = db_tool.connection.cursor.return_value
 
         # Test get_team_leaderboard
-        asyncio.run(db_tool.get_team_leaderboard("ops", 2024, "batting", team_filter="KIA"))
+        asyncio.run(
+            db_tool.get_team_leaderboard("ops", 2024, "batting", team_filter="KIA")
+        )
 
-        call_args = mock_cursor.execute.call_args
-        query, params = call_args[0]
+        leaderboard_query_call = next(
+            call
+            for call in mock_cursor.execute.call_args_list
+            if "team_code = ANY(%s)" in call.args[0]
+        )
+        query, params = leaderboard_query_call.args
 
         # Verify ANY clause is used regardless of the selected SQL alias.
         assert "team_code = ANY(%s)" in query
@@ -331,7 +337,9 @@ class TestTeamMappingRobustness:
             "_fetch_team_mapping_rows",
             _fake_fetch,
         )
-        monkeypatch.setattr("app.deps.get_baseball_connection_pool", lambda: _FakePool())
+        monkeypatch.setattr(
+            "app.deps.get_baseball_connection_pool", lambda: _FakePool()
+        )
 
         tool = DatabaseQueryTool(mock_db_connection)
 
@@ -376,7 +384,9 @@ class TestTeamMappingRobustness:
             "_fetch_team_mapping_rows",
             _fake_fetch,
         )
-        monkeypatch.setattr("app.deps.get_baseball_connection_pool", lambda: _FakePool())
+        monkeypatch.setattr(
+            "app.deps.get_baseball_connection_pool", lambda: _FakePool()
+        )
 
         tool = GameQueryTool(mock_db_connection)
 
@@ -415,7 +425,9 @@ class TestTeamMappingRobustness:
             raise RuntimeError("oci closed")
 
         monkeypatch.setattr(GameQueryTool, "_fetch_team_mapping_rows", _always_fail)
-        monkeypatch.setattr("app.deps.get_baseball_connection_pool", lambda: _FakePool())
+        monkeypatch.setattr(
+            "app.deps.get_baseball_connection_pool", lambda: _FakePool()
+        )
         monkeypatch.setattr(
             "app.tools.game_query.load_team_mapping_snapshot",
             lambda: snapshot_rows,
@@ -458,7 +470,9 @@ class TestTeamMappingRobustness:
             raise RuntimeError("oci closed")
 
         monkeypatch.setattr(DatabaseQueryTool, "_fetch_team_mapping_rows", _always_fail)
-        monkeypatch.setattr("app.deps.get_baseball_connection_pool", lambda: _FakePool())
+        monkeypatch.setattr(
+            "app.deps.get_baseball_connection_pool", lambda: _FakePool()
+        )
         monkeypatch.setattr(
             "app.tools.database_query.load_team_mapping_snapshot",
             lambda: snapshot_rows,
@@ -491,7 +505,9 @@ class TestTeamMappingRobustness:
             raise RuntimeError("oci closed")
 
         monkeypatch.setattr(DatabaseQueryTool, "_fetch_team_mapping_rows", _always_fail)
-        monkeypatch.setattr("app.deps.get_baseball_connection_pool", lambda: _FakePool())
+        monkeypatch.setattr(
+            "app.deps.get_baseball_connection_pool", lambda: _FakePool()
+        )
         monkeypatch.setattr(
             "app.tools.database_query.load_team_mapping_snapshot",
             lambda: [],
