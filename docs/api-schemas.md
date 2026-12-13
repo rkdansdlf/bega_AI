@@ -148,7 +148,7 @@ Unsupported property status metadata:
 
 | Name | Required | Schema | Description | Constraints |
 | --- | --- | --- | --- | --- |
-| `file` | yes | `string` |  |  |
+| `file` | yes | `string (binary)` |  |  |
 
 Unsupported property file metadata:
 
@@ -168,7 +168,7 @@ Unsupported property file metadata:
 
 | Name | Required | Schema | Description | Constraints |
 | --- | --- | --- | --- | --- |
-| `file` | yes | `string` |  |  |
+| `file` | yes | `string (binary)` |  |  |
 
 Unsupported property file metadata:
 
@@ -188,7 +188,7 @@ Unsupported property file metadata:
 
 | Name | Required | Schema | Description | Constraints |
 | --- | --- | --- | --- | --- |
-| `file` | yes | `string` |  |  |
+| `file` | yes | `string (binary)` |  |  |
 
 Unsupported property file metadata:
 
@@ -208,7 +208,7 @@ Unsupported property file metadata:
 
 | Name | Required | Schema | Description | Constraints |
 | --- | --- | --- | --- | --- |
-| `file` | yes | `string` |  |  |
+| `file` | yes | `string (binary)` |  |  |
 
 Unsupported property file metadata:
 
@@ -228,7 +228,7 @@ Unsupported property file metadata:
 
 | Name | Required | Schema | Description | Constraints |
 | --- | --- | --- | --- | --- |
-| `file` | yes | `string` |  |  |
+| `file` | yes | `string (binary)` |  |  |
 
 Unsupported property file metadata:
 

@@ -10,8 +10,26 @@ from app.config import get_settings
 from app.internal_auth import require_ai_internal_token
 
 
+def _iter_api_routes(app) -> list[tuple[str, APIRoute]]:
+    try:
+        from fastapi.routing import iter_route_contexts
+    except ImportError:
+        iter_route_contexts = None
+
+    if iter_route_contexts is not None:
+        return [
+            (ctx.path or ctx.route.path, ctx.route)
+            for ctx in iter_route_contexts(app.routes)
+            if isinstance(ctx.route, APIRoute)
+        ]
+
+    return [(route.path, route) for route in app.routes if isinstance(route, APIRoute)]
+
+
 def _route_paths(app) -> set[str]:
-    return {getattr(route, "path", "") for route in app.routes}
+    paths = {getattr(route, "path", "") for route in app.routes}
+    paths.update(path for path, _route in _iter_api_routes(app))
+    return paths
 
 
 def _has_cors_middleware(app) -> bool:
@@ -198,21 +216,21 @@ def test_create_app_registers_every_business_router_with_internal_auth(monkeypat
         if router is not main_module.chat_stream.router
     )
     assembled_chat_routes = [
-        route
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/ai/chat/")
+        (path, route)
+        for path, route in _iter_api_routes(app)
+        if path.startswith("/ai/chat/")
     ]
     assert assembled_chat_routes
     assert all(
         require_ai_internal_token
         in [dependency.call for dependency in route.dependant.dependencies]
-        for route in assembled_chat_routes
+        for _path, route in assembled_chat_routes
     )
-    for path in ("/ai/chat/completion", "/ai/chat/stream"):
+    for target_path in ("/ai/chat/completion", "/ai/chat/stream"):
         route = next(
             route
-            for route in assembled_chat_routes
-            if route.path == path and "POST" in route.methods
+            for path, route in assembled_chat_routes
+            if path == target_path and "POST" in route.methods
         )
         dependencies = [dependency.call for dependency in route.dependant.dependencies]
         assert dependencies[:4] == [

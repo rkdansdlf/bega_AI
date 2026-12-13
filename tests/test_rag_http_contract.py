@@ -593,16 +593,29 @@ def test_assembled_chat_routes_preserve_admission_order_and_cache_auth(
     from fastapi.routing import APIRoute
     from app.routers import chat_stream
 
+    try:
+        from fastapi.routing import iter_route_contexts
+    except ImportError:
+        iter_route_contexts = None
+
+    if iter_route_contexts is not None:
+        api_routes = [
+            (ctx.path or ctx.route.path, ctx.route)
+            for ctx in iter_route_contexts(app.routes)
+            if isinstance(ctx.route, APIRoute)
+        ]
+    else:
+        api_routes = [
+            (route.path, route) for route in app.routes if isinstance(route, APIRoute)
+        ]
+
     routes = {
-        (method, route.path): route
-        for route in app.routes
-        if isinstance(route, APIRoute)
+        (method, path): route
+        for path, route in api_routes
         for method in route.methods or ()
     }
     chat_routes = {
-        route.path: route
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/ai/chat/")
+        path: route for path, route in api_routes if path.startswith("/ai/chat/")
     }
     assert chat_routes
     assert all(

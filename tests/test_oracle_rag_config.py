@@ -11,7 +11,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _compose_default(compose_file: str, key: str) -> str:
-    content = (REPO_ROOT / compose_file).read_text(encoding="utf-8")
+    compose_path = REPO_ROOT / compose_file
+    if not compose_path.exists():
+        pytest.skip(
+            f"monorepo compose file is not present in this checkout: {compose_file}"
+        )
+    content = compose_path.read_text(encoding="utf-8")
     pattern = re.compile(
         rf"^\s*(?:-\s*)?{re.escape(key)}(?:=|:\s*)"
         rf"\$\{{{re.escape(key)}:-([^}}]*)\}}\s*$",
