@@ -57,6 +57,7 @@ from ..core.ratelimit import (
     rate_limit_chat_voice_dependency,
 )
 from ..core.fingerprint import build_response_fingerprint
+from ..core.answer_provenance import fill_db_answer_sources
 from ..core.cache_provenance import (
     build_cache_provenance,
     is_cacheable_provenance,
@@ -547,6 +548,8 @@ async def _build_static_chat_result(question: str) -> Optional[Dict[str, Any]]:
 async def _make_static_sse_response(
     result: Dict[str, Any], style: str, event_version: int = 1
 ) -> EventSourceResponse:
+    result = fill_db_answer_sources(result)
+
     async def static_generator():
         answer = await _render_answer(result, style)
         answer = _ensure_quality_answer_text(answer)
@@ -1559,6 +1562,7 @@ async def _chat_event_generator(
         "cancelled": stream_cancelled,
     }
 
+    meta_payload_raw = fill_db_answer_sources(meta_payload_raw)
     if stream_cancelled:
         if cache_key and full_response_text:
             logger.info(
@@ -1864,6 +1868,7 @@ async def _chat_live_event_generator_body(
         "cancelled": stream_cancelled,
     }
 
+    meta_payload_raw = fill_db_answer_sources(meta_payload_raw)
     if stream_cancelled:
         if cache_key and full_response_text:
             logger.info(
@@ -2323,7 +2328,7 @@ async def chat_completion(
     static_result = await _build_static_chat_result(question)
     if static_result is not None:
         logger.info("[ChatStatic] completion fast-path")
-        return JSONResponse(_safe_serialize(static_result))
+        return JSONResponse(_safe_serialize(fill_db_answer_sources(static_result)))
     assert agent is not None, "non-static chat requests require an agent"
 
     cacheable = (
@@ -2479,6 +2484,9 @@ async def chat_completion(
 
     if isinstance(result.get("answer"), str):
         result["answer"] = _ensure_quality_answer_text(result["answer"])
+
+    if isinstance(result, dict):
+        result = fill_db_answer_sources(result)
 
     # 정상 응답은 completion 경로에서도 캐시에 저장합니다.
     if isinstance(result, dict):
