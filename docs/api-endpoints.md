@@ -1027,6 +1027,9 @@ Validation Error
 Health
 
 애플리케이션의 상태를 확인하는 헬스 체크 엔드포인트.
+
+배포 리비전(git_sha)을 함께 보고해 인증 없는 프로브로 현재 어떤
+빌드가 서비스 중인지 확인할 수 있게 한다 (KBO API와 동일 계약).
 - Operation ID: `health_health_get`
 - Tags: `system`
 - Security: Not specified in OpenAPI

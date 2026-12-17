@@ -24,6 +24,7 @@ from app.config import get_settings  # noqa: E402
 from app.core import embedding_generations as eg  # noqa: E402
 from app.core import retrieval  # noqa: E402
 from app.core.retrieval_contract import RetrievalContractViolation  # noqa: E402
+from app.core.rag_storage import content_hash as ai_content_hash  # noqa: E402
 
 URL = os.getenv("TEST_PGVECTOR_URL")
 pytestmark = [
@@ -73,6 +74,8 @@ async def conn():
 async def insert_chunk(conn, i, *, inline=True, model="m1", version=1, dim=DIM_A):
     """Chunk i; inline embedding is one-hot at position i (model m1, 1536-d)."""
     emb = lit(vec(dim, i)) if inline else None
+    title = f"title {i}"
+    content = f"chunk number {i} about baseball"
     cur = await conn.execute(
         """
         INSERT INTO rag_chunks
@@ -84,9 +87,9 @@ async def insert_chunk(conn, i, *, inline=True, model="m1", version=1, dim=DIM_A
         """,
         (
             f"row-{i}",
-            f"title {i}",
-            f"chunk number {i} about baseball",
-            f"hash-{i}",
+            title,
+            content,
+            ai_content_hash(content),
             emb,
             model if inline else None,
             dim if inline else None,
@@ -250,8 +253,9 @@ async def test_stale_embeddings_are_never_served_and_trigger_heals_them(conn):
 
     # Content changed but not re-embedded: the old vector describes old text.
     await conn.execute(
-        "UPDATE rag_chunks SET content_hash = 'changed', "
-        "content = 'rewritten' WHERE source_row_id = 'row-3'"
+        "UPDATE rag_chunks SET content_hash = %s, "
+        "content = 'rewritten' WHERE source_row_id = 'row-3'",
+        (ai_content_hash("rewritten"),),
     )
     rows = await search(conn, 3, DIM_A)
     assert "row-3" not in [r["source_row_id"] for r in rows]
@@ -401,7 +405,12 @@ async def test_real_ingest_upsert_keeps_the_active_generation_correct(conn):
     # 1) Content changes and is re-embedded in the same write: mirrored, fresh.
     await conn.execute(
         RAG_CHUNKS_UPSERT_SQL,
-        upsert("row-3", "new text about baseball", "hash-3b", lit(vec(DIM_A, 3))),
+        upsert(
+            "row-3",
+            "new text about baseball",
+            ai_content_hash("new text about baseball"),
+            lit(vec(DIM_A, 3)),
+        ),
     )
     assert (await search(conn, 3, DIM_A))[0]["source_row_id"] == "row-3"
 
@@ -409,7 +418,7 @@ async def test_real_ingest_upsert_keeps_the_active_generation_correct(conn):
     #    cleared by the writer and the generation row is stale -> not served.
     await conn.execute(
         RAG_CHUNKS_UPSERT_SQL,
-        upsert("row-3", "different again", "hash-3c", None),
+        upsert("row-3", "different again", ai_content_hash("different again"), None),
     )
     rows = await search(conn, 3, DIM_A)
     assert "row-3" not in [r["source_row_id"] for r in rows]
@@ -421,7 +430,12 @@ async def test_real_ingest_upsert_keeps_the_active_generation_correct(conn):
     # 3) A later embed pass (same content hash) restores it.
     await conn.execute(
         RAG_CHUNKS_UPSERT_SQL,
-        upsert("row-3", "different again", "hash-3c", lit(vec(DIM_A, 3))),
+        upsert(
+            "row-3",
+            "different again",
+            ai_content_hash("different again"),
+            lit(vec(DIM_A, 3)),
+        ),
     )
     assert (await search(conn, 3, DIM_A))[0]["source_row_id"] == "row-3"
 
@@ -568,32 +582,36 @@ async def test_write_embeddings_is_compare_and_set_on_the_chunk_hash(conn):
         embedding_version=1,
     )
     report: dict = {}
-    # Embedded from hash-0, chunk still has hash-0 -> written.
+    current_hash = ai_content_hash("chunk number 0 about baseball")
+    rewritten_hash = ai_content_hash("rewritten row 0")
+    # Embedded from the current hash -> written.
     assert (
         await eg.write_embeddings(
-            conn, "g2", [(cid, vec(DIM_B, 1), "hash-0")], report=report
+            conn, "g2", [(cid, vec(DIM_B, 1), current_hash)], report=report
         )
         == 1
     )
     assert report == {"written": 1, "stale_skipped": 0}
 
-    # The chunk is rewritten while a slow writer still holds a vector for hash-0.
+    # The chunk is rewritten while a slow writer still holds the prior hash.
     await conn.execute(
-        "UPDATE rag_chunks SET content_hash = 'hash-0-v2' WHERE id = %s", (cid,)
+        "UPDATE rag_chunks SET content_hash = %s, content = 'rewritten row 0' "
+        "WHERE id = %s",
+        (rewritten_hash, cid),
     )
-    await eg.write_embeddings(conn, "g2", [(cid, vec(DIM_B, 2), "hash-0-v2")])
+    await eg.write_embeddings(conn, "g2", [(cid, vec(DIM_B, 2), rewritten_hash)])
     fresh = await conn.execute(
         "SELECT content_hash, embedding::text FROM rag_chunk_embeddings "
         "WHERE generation_id='g2' AND chunk_id=%s",
         (cid,),
     )
     fresh_row = await fresh.fetchone()
-    assert fresh_row[0] == "hash-0-v2"
+    assert fresh_row[0] == rewritten_hash
 
     report = {}
     assert (
         await eg.write_embeddings(
-            conn, "g2", [(cid, vec(DIM_B, 3), "hash-0")], report=report  # outdated
+            conn, "g2", [(cid, vec(DIM_B, 3), current_hash)], report=report  # outdated
         )
         == 0
     )

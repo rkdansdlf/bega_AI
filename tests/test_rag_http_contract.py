@@ -426,13 +426,19 @@ def test_chat_routes_map_native_oracle_operational_error_to_503(
     assert "oracle.example" not in response.text
 
 
-def test_health_is_process_liveness_only(app_and_client) -> None:
+def test_health_is_process_liveness_only(
+    app_and_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _app, client, _main = app_and_client
+    monkeypatch.setenv("BEGA_GIT_SHA", "def456")
 
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "UP"}
+    body = response.json()
+    assert body["status"] == "UP"
+    assert body["git_sha"] == "def456"
+    assert body["build_source"] == "env"
 
 
 def test_ready_returns_component_level_not_ready_contract(

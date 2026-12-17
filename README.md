@@ -5,29 +5,29 @@
 
 <em>BEGA 플랫폼의 지능형 기능</em>
 
-<!-- BADGES --> <img src="https://img.shields.io/github/last-commit/737genie/ai-service?style=flat&logo=git&logoColor=white&color=0080ff" alt="last-commit"> <img src="https://img.shields.io/github/languages/top/737genie/ai-service?style=flat&color=0080ff" alt="repo-top-language"> <img src="https://img.shields.io/github/languages/count/737genie/ai-service?style=flat&color=0080ff" alt="repo-language-count">
+<!-- BADGES --> <img src="https://img.shields.io/github/last-commit/rkdansdlf/bega_AI?style=flat&logo=git&logoColor=white&color=0080ff" alt="last-commit"> <img src="https://img.shields.io/github/languages/top/rkdansdlf/bega_AI?style=flat&color=0080ff" alt="repo-top-language"> <img src="https://img.shields.io/github/languages/count/rkdansdlf/bega_AI?style=flat&color=0080ff" alt="repo-language-count">
 
 <em>사용된 기술 스택:</em>
 
-<img src="https://img.shields.io/badge/Python-3776AB.svg?style=flat&logo=Python&logoColor=white" alt="Python"> <img src="https://img.shields.io/badge/FastAPI-009688.svg?style=flat&logo=FastAPI&logoColor=white" alt="FastAPI"> <img src="https://img.shields.io/badge/OpenAI-412991.svg?style=flat&logo=OpenAI&logoColor=white" alt="OpenAI"> <img src="https://img.shields.io/badge/Docker-2496ED.svg?style=flat&logo=Docker&logoColor=white" alt="Docker"> <img src="https://img.shields.io/badge/Amazon%20AWS-232F3E.svg?style=flat&logo=Amazon-AWS&logoColor=white" alt="AWS"> <img src="https://img.shields.io/badge/Nginx-009639.svg?style=flat&logo=NGINX&logoColor=white" alt="Nginx"> </div> <br>
+<img src="https://img.shields.io/badge/Python-3776AB.svg?style=flat&logo=Python&logoColor=white" alt="Python"> <img src="https://img.shields.io/badge/FastAPI-009688.svg?style=flat&logo=FastAPI&logoColor=white" alt="FastAPI"> <img src="https://img.shields.io/badge/OpenAI-412991.svg?style=flat&logo=OpenAI&logoColor=white" alt="OpenAI"> <img src="https://img.shields.io/badge/Docker-2496ED.svg?style=flat&logo=Docker&logoColor=white" alt="Docker"> </div> <br>
 
 ----------
 
 ## 목차
 
--   [개요](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EA%B0%9C%EC%9A%94)
--   [주요 기능](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EC%A3%BC%EC%9A%94-%EA%B8%B0%EB%8A%A5)
--   [프로젝트 구조](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8-%EA%B5%AC%EC%A1%B0)
--   [아키텍처](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EC%95%84%ED%82%A4%ED%85%8D%EC%B2%98)
--   [시작하기](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EC%8B%9C%EC%9E%91%ED%95%98%EA%B8%B0)
-    -   [사전 요구사항](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EC%82%AC%EC%A0%84-%EC%9A%94%EA%B5%AC%EC%82%AC%ED%95%AD)
-    -   [설치](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EC%84%A4%EC%B9%98)
-    -   [환경 설정](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%ED%99%98%EA%B2%BD-%EC%84%A4%EC%A0%95)
-    -   [실행](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EC%8B%A4%ED%96%89)
--   [API 문서](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#api-%EB%AC%B8%EC%84%9C)
--   [RAG 흐름](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#rag-%ED%9D%90%EB%A6%84)
--   [벡터 스키마 및 데이터 수집](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EB%B2%A1%ED%84%B0-%EC%8A%A4%ED%82%A4%EB%A7%88-%EB%B0%8F-%EB%8D%B0%EC%9D%B4%ED%84%B0-%EC%88%98%EC%A7%91)
--   [배포](https://claude.ai/chat/b41b67c5-88a7-4ded-a9a2-4bed83ecd0c6#%EB%B0%B0%ED%8F%AC)
+-   [개요](#%EA%B0%9C%EC%9A%94)
+-   [주요 기능](#%EC%A3%BC%EC%9A%94-%EA%B8%B0%EB%8A%A5)
+-   [프로젝트 구조](#%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8-%EA%B5%AC%EC%A1%B0)
+-   [아키텍처](#%EC%95%84%ED%82%A4%ED%85%8D%EC%B2%98)
+-   [시작하기](#%EC%8B%9C%EC%9E%91%ED%95%98%EA%B8%B0)
+    -   [사전 요구사항](#%EC%82%AC%EC%A0%84-%EC%9A%94%EA%B5%AC%EC%82%AC%ED%95%AD)
+    -   [설치](#%EC%84%A4%EC%B9%98)
+    -   [환경 설정](#%ED%99%98%EA%B2%BD-%EC%84%A4%EC%A0%95)
+    -   [실행](#%EC%8B%A4%ED%96%89)
+-   [API 문서](#api-%EB%AC%B8%EC%84%9C)
+-   [RAG 흐름](#rag-%ED%9D%90%EB%A6%84)
+-   [벡터 스키마 및 데이터 수집](#%EB%B2%A1%ED%84%B0-%EC%8A%A4%ED%82%A4%EB%A7%88-%EB%B0%8F-%EB%8D%B0%EC%9D%B4%ED%84%B0-%EC%88%98%EC%A7%91)
+-   [배포](#%EB%B0%B0%ED%8F%AC)
 
 ----------
 
@@ -205,13 +205,13 @@ FastAPI 애플리케이션 (8001)
 1.  **저장소 클론:**
     
     ```sh
-    ❯ git clone https://github.com/737genie/ai-service
+    ❯ git clone https://github.com/rkdansdlf/bega_AI.git
     ```
     
 2.  **프로젝트 디렉토리로 이동:**
     
     ```sh
-    ❯ cd ai-service
+    ❯ cd bega_AI
     ```
     
 3.  **가상 환경 생성 및 활성화:**
@@ -296,14 +296,13 @@ FastAPI 애플리케이션 (8001)
 ❯ PYTHONPATH=. .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
 ```
 
-**Docker 사용:**
+**Docker Compose 사용:**
 
-```sh
-❯ docker build -t 737genie/ai-service .
-❯ docker run -p 8001:8001 737genie/ai-service
-```
-
-API는 `http://localhost:8001`에서 사용 가능합니다
+AI 서비스는 단독 공개 컨테이너가 아니라 monorepo 통합 스택의 일부입니다.
+저장소 루트의 `docker-compose.local.yml`을 사용하고, `AI_DB_SCHEMA_MODE=managed`로
+시작하기 전에 `bega_AI/app/db/schema.sql`, `bega_AI/scripts/migrate_ai_runtime_schema.sh`,
+`bega_AI/scripts/validate_ai_runtime_schema.py` 순서로 로컬 DB를 준비하세요.
+통합 스택 실행과 포트는 [`../docs/PORTS.md`](../docs/PORTS.md)를 참고하세요.
 
 ----------
 
@@ -314,7 +313,8 @@ PR 차단 게이트와 실서비스 스모크를 분리한 하이브리드 검�
 ### 1) PR 게이트 (오프라인/모킹)
 
 외부 LLM/OpenRouter 호출 없이 API 구조와 핵심 필드를 검증합니다.
-현재 **3042 tests / 약 7초** 목표 (모두 오프라인, DB·LLM 호출 없음).
+기본 pytest 게이트는 외부 LLM/API 호출 없이 실행합니다. 실제 PostgreSQL+pgvector
+테스트는 `TEST_PGVECTOR_URL`로 별도 disposable DB를 지정해야 실행됩니다.
 
 - `test_batch_coach_matchup_cache.py` — lazy import 리팩터로 `--ignore` 불필요
 - `test_observability_metrics.py` — `pytest.importorskip` 적용 완료 → prometheus_client 미설치 시 graceful SKIP
@@ -564,7 +564,7 @@ SSE v2가 필요하면 `X-AI-Event-Version: 2`를 전송합니다. 버전 협상
 
 ```bash
 # 채팅 완성 요청
-curl -X POST http://localhost:8001/chat/completion \
+curl -X POST http://localhost:8001/ai/chat/completion \
   -H "Content-Type: application/json" \
   -d '{"question":"2024년 LG에서 OPS가 가장 높은 선수 5명 알려줘"}'
 
@@ -705,159 +705,38 @@ export AI_DB_SCHEMA_MODE=managed
 `vector` extension은 DB/DBA 사전 조건이며 위 migration이 설치하지 않습니다.
 운영 스키마 계약 검증은 `scripts/validate_ai_runtime_schema.py`를 사용합니다.
 
-기존 아래 AWS EC2/Nginx 절차는 과거 수동 설치 참고자료이며 현재 OCI
-Compose 운영 경로의 source of truth가 아닙니다.
+### 로컬 통합 Docker Compose
 
-### AWS EC2 배포 (역사적 참고)
+로컬 전체 스택의 source of truth는 monorepo 루트의 `docker-compose.local.yml`입니다.
+서비스 포트는 loopback에만 바인딩됩니다. 새 DB volume을 사용할 때는 AI를 managed 모드로
+기동하기 전에 다음 순서로 스키마를 준비하세요.
 
-1.  **서버 설정:**
-    
-    ```sh
-    # 시스템 업데이트
-    sudo apt update && sudo apt upgrade -y
-    
-    # Python 설치
-    sudo apt install python3.14 python3.14-venv python3-pip -y
-    
-    # 외부 야구 크롤링은 사용하지 않으므로 추가 웹 드라이버는 필요하지 않습니다.
-    ```
-    
-2.  **PostgreSQL pgvector 설정:**
-    
-    ```sh
-    # PostgreSQL 설치 (이미 설치되어 있다면 생략)
-    sudo apt install postgresql postgresql-contrib
-    
-    # pgvector 확장 설치
-    sudo apt install postgresql-14-pgvector
-    
-    # PostgreSQL에서 확장 활성화
-    sudo -u postgres psql -d your_database -c "CREATE EXTENSION IF NOT EXISTS vector;"
-    ```
-    
-3.  **애플리케이션 설치:**
-    
-    ```sh
-    cd /var/www/ai-service
-    python3.14 -m venv .venv
-    source .venv/bin/activate
-    pip install -r requirements.txt
-    ```
-    
-4.  **Nginx 설정:**
-    
-    ```nginx
-    server {
-        listen 443 ssl;
-        server_name ai.begabaseball.xyz;
-        
-        ssl_certificate /etc/letsencrypt/live/ai.begabaseball.xyz/fullchain.pem;
-        ssl_certificate_key /etc/letsencrypt/live/ai.begabaseball.xyz/privkey.pem;
-        
-        # SSE 스트리밍을 위한 설정
-        location / {
-            proxy_pass http://localhost:8001;
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            
-            # SSE 타임아웃 설정
-            proxy_read_timeout 3600s;
-            proxy_connect_timeout 3600s;
-            proxy_send_timeout 3600s;
-            
-            # SSE 버퍼링 비활성화
-            proxy_buffering off;
-            proxy_cache off;
-        }
-    }
-    ```
-    
-5.  **systemd 서비스 설정:**
-    
-    ```ini
-    # /etc/systemd/system/ai-service.service
-    [Unit]
-    Description=BEGA AI Service
-    After=network.target postgresql.service
-    
-    [Service]
-    Type=simple
-    User=www-data
-    WorkingDirectory=/var/www/ai-service
-    Environment="PATH=/var/www/ai-service/.venv/bin"
-    Environment="PYTHONPATH=/var/www/ai-service"
-    ExecStart=/var/www/ai-service/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8001
-    Restart=always
-    
-    [Install]
-    WantedBy=multi-user.target
-    ```
-    
-6.  **서비스 시작:**
-    
-    ```sh
-    sudo systemctl daemon-reload
-    sudo systemctl enable ai-service
-    sudo systemctl start ai-service
-    sudo systemctl status ai-service
-    ```
-    
+```bash
+# monorepo 루트에서
+AI_DB_SCHEMA_MODE=managed LOCAL_EMBED_PROVIDER=local \
+  docker compose --env-file /dev/null -f docker-compose.local.yml up -d postgres redis
 
-### Docker Compose 배포
+docker compose --env-file /dev/null -f docker-compose.local.yml exec -T postgres \
+  psql -v ON_ERROR_STOP=1 -U postgres -d bega_backend < bega_AI/app/db/schema.sql
 
-```yaml
-version: '3.8'
-services:
-  ai-service:
-    build: .
-    ports:
-      - "8001:8001"
-    environment:
-      - LLM_PROVIDER=${LLM_PROVIDER}
-      - EMBED_PROVIDER=${EMBED_PROVIDER}
-      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
-      - POSTGRES_DB_URL=${POSTGRES_DB_URL}
-    volumes:
-      - ./data:/app/data
-      - ./docs:/app/docs
-    restart: unless-stopped
-    depends_on:
-      - postgres
-    
-  postgres:
-    image: pgvector/pgvector:pg14
-    environment:
-      - POSTGRES_DB=bega
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=${DB_PASSWORD}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
+AI_SCHEMA_DB_URL=postgresql://postgres:postgres@localhost:55437/bega_backend \
+  ./bega_AI/scripts/migrate_ai_runtime_schema.sh
+PYTHONPATH=./bega_AI \
+AI_SCHEMA_DB_URL=postgresql://postgres:postgres@localhost:55437/bega_backend \
+  ./bega_AI/.venv/bin/python bega_AI/scripts/validate_ai_runtime_schema.py
 
-volumes:
-  postgres_data:
+AI_DB_SCHEMA_MODE=managed LOCAL_EMBED_PROVIDER=local \
+  docker compose --env-file /dev/null -f docker-compose.local.yml up -d ai-chatbot backend frontend
 ```
 
-**실행:**
+`55437`은 기본 로컬 PostgreSQL 포트입니다. 포트를 바꿨다면 `AI_SCHEMA_DB_URL`도 함께
+바꾸세요. 운영체제/운영 DB에 migrations를 직접 적용하지 말고, 운영 배포 절차는
+[`../docs/deploy-playbook.md`](../docs/deploy-playbook.md)와
+[`../docker-compose.prod.yml`](../docker-compose.prod.yml)을 따르세요.
 
-```sh
-docker-compose up -d
-```
-
-**Free-threaded 실험 프로필 실행(운영 기본 경로와 분리):**
-
-```sh
-docker compose \
-  -f docker-compose.yml \
-  -f docker-compose.free_threaded.yml \
-  --profile free-threaded-experiment \
-  up -d ai-chatbot
-```
-
-- 실험 이미지는 `bega_AI/Dockerfile.free_threaded`를 사용합니다.
-- 성능/안정성 기준 미달 시 실험 프로필은 즉시 중단하고 기본 이미지(`bega_AI/Dockerfile`)로 유지합니다.
+managed 모드는 시작 시 DDL을 수행하지 않습니다. 빈 RAG corpus는 `/ready`를 503으로
+유지합니다. 내부 승인 데이터나 운영자 제공 데이터가 준비되기 전까지 임의 사실을 넣어
+readiness를 통과시키지 마세요.
 
 ### 성능 최적화
 
@@ -894,7 +773,7 @@ docker compose \
 
 -   **대량 데이터 수집**: `scripts/ingest_from_kbo.py`를 템플릿으로 사용
 -   **오프라인 개발**: `EMBED_PROVIDER=local`로 설정하여 API 호출 없이 개발 가능
--   **SSE 프록시**: Nginx 설정에서 버퍼링과 타임아웃 규칙 주의
+-   **SSE 프록시**: 현재 배포의 ingress/proxy 설정에서 버퍼링과 타임아웃을 함께 점검
 -   **임베딩 프로바이더**: 용도에 맞게 OpenRouter, Gemini, OpenAI 중 선택
 
 ----------
