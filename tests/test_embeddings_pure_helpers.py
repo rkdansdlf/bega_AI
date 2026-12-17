@@ -4,6 +4,7 @@ _is_non_retryable_openai_error, _normalize_query, _embed_signature,
 _ensure_dimension, _estimate_tokens, _ensure_token_limit 를
 DB/LLM/네트워크 없이 검증한다.
 """
+
 from __future__ import annotations
 
 import logging
@@ -50,6 +51,7 @@ class _EmbeddingClient:
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
+
 def _settings(**kwargs) -> SimpleNamespace:
     defaults = {
         "embed_provider": "openai",
@@ -66,14 +68,20 @@ def _settings(**kwargs) -> SimpleNamespace:
 
 # ── TestIsNonRetryableOpenaiError ─────────────────────────────────────────────
 
+
 class TestIsNonRetryableOpenaiError:
     def test_insufficient_quota_returns_true(self):
-        assert _is_non_retryable_openai_error(EmbeddingError("insufficient_quota")) is True
+        assert (
+            _is_non_retryable_openai_error(EmbeddingError("insufficient_quota")) is True
+        )
 
     def test_exceeded_quota_returns_true(self):
-        assert _is_non_retryable_openai_error(
-            EmbeddingError("exceeded your current quota for the month")
-        ) is True
+        assert (
+            _is_non_retryable_openai_error(
+                EmbeddingError("exceeded your current quota for the month")
+            )
+            is True
+        )
 
     def test_network_error_returns_false(self):
         assert _is_non_retryable_openai_error(EmbeddingError("network error")) is False
@@ -89,6 +97,7 @@ class TestIsNonRetryableOpenaiError:
 
 
 # ── TestNormalizeQuery ────────────────────────────────────────────────────────
+
 
 class TestNormalizeQuery:
     def test_empty_string_returns_empty(self):
@@ -114,6 +123,7 @@ class TestNormalizeQuery:
 
 
 # ── TestEmbedSignature ────────────────────────────────────────────────────────
+
 
 class TestEmbedSignature:
     def test_openai_default_model(self):
@@ -179,6 +189,7 @@ async def test_openrouter_perplexity_requests_schema_dimension(monkeypatch):
 
 # ── TestEnsureDimension ───────────────────────────────────────────────────────
 
+
 class TestEnsureDimension:
     def test_empty_vectors_no_op(self):
         _ensure_dimension([], 128)  # must not raise
@@ -230,6 +241,7 @@ class TestEmbeddingModelHelpers:
 
 # ── TestEstimateTokens ────────────────────────────────────────────────────────
 
+
 class TestEstimateTokens:
     def test_empty_string_returns_zero(self):
         assert _estimate_tokens("") == 0
@@ -248,6 +260,7 @@ class TestEstimateTokens:
 
 
 # ── TestEnsureTokenLimit ──────────────────────────────────────────────────────
+
 
 class TestEnsureTokenLimit:
     def test_zero_max_tokens_no_trim(self):

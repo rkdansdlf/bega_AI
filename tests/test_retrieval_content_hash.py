@@ -22,7 +22,9 @@ def test_canonical_hashed_row_is_kept():
 def test_ai_service_hashed_row_is_kept():
     row = _row(ai_service_content_hash(CONTENT))
     # Precondition: the two algorithms genuinely disagree on this text.
-    assert ai_service_content_hash(CONTENT) != _canonical_chunk_content_hash(TITLE, CONTENT)
+    assert ai_service_content_hash(CONTENT) != _canonical_chunk_content_hash(
+        TITLE, CONTENT
+    )
     assert _drop_stale_hash_rows([row]) == [row]
 
 

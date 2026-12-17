@@ -308,7 +308,11 @@ def create_app() -> FastAPI:
         from .core.build_info import get_build_info
 
         build = get_build_info()
-        return {"status": "UP", "git_sha": build["git_sha"], "build_source": build["source"]}
+        return {
+            "status": "UP",
+            "git_sha": build["git_sha"],
+            "build_source": build["source"],
+        }
 
     @app.get(
         "/ready",

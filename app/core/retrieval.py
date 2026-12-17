@@ -474,9 +474,12 @@ def _drop_stale_hash_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     dropped = 0
     for row in rows:
         stored = row.get("content_hash")
-        if stored and stored != _canonical_chunk_content_hash(
-            row.get("title"), row.get("content") or ""
-        ) and stored != _ai_service_content_hash(row.get("content") or ""):
+        if (
+            stored
+            and stored
+            != _canonical_chunk_content_hash(row.get("title"), row.get("content") or "")
+            and stored != _ai_service_content_hash(row.get("content") or "")
+        ):
             dropped += 1
             continue
         kept.append(row)

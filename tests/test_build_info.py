@@ -18,7 +18,9 @@ def test_build_info_file_fallback(tmp_path, monkeypatch):
     monkeypatch.delenv("BEGA_GIT_SHA", raising=False)
     monkeypatch.delenv("GIT_SHA", raising=False)
     monkeypatch.delenv("KBO_GIT_SHA", raising=False)
-    (tmp_path / "BUILD_INFO.json").write_text('{"git_sha": "file789"}', encoding="utf-8")
+    (tmp_path / "BUILD_INFO.json").write_text(
+        '{"git_sha": "file789"}', encoding="utf-8"
+    )
     assert get_build_info(project_root=tmp_path) == {
         "git_sha": "file789",
         "source": "build_info_file",

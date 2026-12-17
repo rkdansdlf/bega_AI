@@ -39,7 +39,9 @@ def get_build_info(
         if sha:
             return {"git_sha": sha, "source": "env"}
     try:
-        payload = json.loads((build_info_path or root / "BUILD_INFO.json").read_text(encoding="utf-8"))
+        payload = json.loads(
+            (build_info_path or root / "BUILD_INFO.json").read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         payload = None
     if isinstance(payload, dict):
