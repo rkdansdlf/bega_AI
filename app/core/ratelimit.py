@@ -6,9 +6,12 @@ import os
 import time
 from collections import deque
 from typing import Callable, Deque
-from .security_metrics import record_security_event
 
 from fastapi import HTTPException, Request
+
+from app.config import get_settings
+from .security_metrics import record_security_event
+from .redis_ratelimit import RedisRateLimiter
 
 MAX_CLIENT_KEYS_PER_LIMITER = 10_000
 
@@ -146,11 +149,42 @@ class InMemoryRateLimiter:
                 self._schedule_expiry(resolved_key, bucket)
 
 
-CHAT_RATE_LIMITER = InMemoryRateLimiter(max_requests=1000, window_seconds=60)
-CHAT_VOICE_RATE_LIMITER = InMemoryRateLimiter(max_requests=20, window_seconds=60)
-COACH_RATE_LIMITER = InMemoryRateLimiter(max_requests=25, window_seconds=60)
-VISION_RATE_LIMITER = InMemoryRateLimiter(max_requests=15, window_seconds=60)
-DEBUG_RATE_LIMITER = InMemoryRateLimiter(max_requests=30, window_seconds=60)
+_settings = get_settings()
+
+
+def _build_rate_limiter(
+    namespace: str, max_requests: int
+) -> InMemoryRateLimiter | RedisRateLimiter:
+    if _settings.rate_limit_backend == "memory":
+        return InMemoryRateLimiter(max_requests=max_requests, window_seconds=60)
+    url = _settings.rate_limit_redis_url
+    secret = _settings.rate_limit_key_secret
+    if (
+        not url
+        or not url.get_secret_value()
+        or not secret
+        or len(secret.get_secret_value().encode("utf-8")) < 32
+    ):
+        raise ValueError(
+            "Redis rate limits require a URL and a key secret of at least 32 bytes"
+        )
+    return RedisRateLimiter(
+        max_requests=max_requests,
+        window_seconds=60,
+        namespace=namespace,
+        key_secret=secret.get_secret_value(),
+    )
+
+
+CHAT_RATE_LIMITER = _build_rate_limiter("chat", _settings.chat_rate_limit_per_minute)
+CHAT_VOICE_RATE_LIMITER = _build_rate_limiter(
+    "chat_voice", _settings.chat_voice_rate_limit_per_minute
+)
+COACH_RATE_LIMITER = _build_rate_limiter("coach", _settings.coach_rate_limit_per_minute)
+VISION_RATE_LIMITER = _build_rate_limiter(
+    "vision", _settings.vision_rate_limit_per_minute
+)
+DEBUG_RATE_LIMITER = _build_rate_limiter("debug", _settings.debug_rate_limit_per_minute)
 
 
 def _client_ip_from_forwarded_for(
@@ -206,7 +240,7 @@ def _extract_client_key(
 
 
 def _dependency_factory(
-    limiter: InMemoryRateLimiter,
+    limiter: InMemoryRateLimiter | RedisRateLimiter,
     *,
     trust_x_forwarded_for: bool = False,
     trusted_proxy_count: int = TRUSTED_PROXY_COUNT,

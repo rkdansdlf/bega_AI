@@ -50,10 +50,10 @@ def test_pool_factories_use_configured_limits(monkeypatch) -> None:
         rag_db_pool_max_size=7,
         db_connection_budget=25,
     )
-    created: list[tuple[int, int, str | None]] = []
+    created: list[tuple[int, int, str | None, bool]] = []
 
-    def fake_create(*, min_size: int, max_size: int, conninfo=None):
-        created.append((min_size, max_size, conninfo))
+    def fake_create(*, min_size: int, max_size: int, conninfo=None, read_only=False):
+        created.append((min_size, max_size, conninfo, read_only))
         return object()
 
     monkeypatch.setattr(deps, "get_settings", lambda: settings)
@@ -72,6 +72,88 @@ def test_pool_factories_use_configured_limits(monkeypatch) -> None:
     deps.get_rag_connection_pool()
 
     assert [entry[1] for entry in created] == [11, 2, 5, 7]
+    assert [entry[3] for entry in created] == [False, False, True, False]
+
+
+def test_read_only_async_pool_sets_postgresql_session_option(monkeypatch) -> None:
+    from app import deps
+
+    captured: dict[str, object] = {}
+
+    class FakePool:
+        check_connection = object()
+
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(deps, "AsyncConnectionPool", FakePool)
+    monkeypatch.setattr(
+        deps,
+        "get_settings",
+        lambda: SimpleNamespace(database_url="postgresql://local:local@db/test"),
+    )
+
+    deps._create_async_connection_pool(min_size=1, max_size=1, read_only=True)
+
+    pool_kwargs = captured["kwargs"]
+    assert isinstance(pool_kwargs, dict)
+    assert pool_kwargs["options"] == "-c default_transaction_read_only=on"
+    assert pool_kwargs["target_session_attrs"] == "read-only"
+    assert pool_kwargs["autocommit"] is True
+
+
+def test_read_only_async_pool_preserves_existing_postgresql_options(
+    monkeypatch,
+) -> None:
+    from app import deps
+
+    captured: dict[str, object] = {}
+
+    class FakePool:
+        check_connection = object()
+
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(deps, "AsyncConnectionPool", FakePool)
+    monkeypatch.setattr(
+        deps,
+        "get_settings",
+        lambda: SimpleNamespace(database_url="postgresql://local:local@db/test"),
+    )
+
+    deps._create_async_connection_pool(
+        min_size=1,
+        max_size=1,
+        conninfo=(
+            "postgresql://reader:secret@db.example:5432/kbo"
+            "?options=-c%20statement_timeout%3D5000"
+        ),
+        read_only=True,
+    )
+
+    pool_kwargs = captured["kwargs"]
+    assert isinstance(pool_kwargs, dict)
+    assert pool_kwargs["options"] == (
+        "-c statement_timeout=5000 -c default_transaction_read_only=on"
+    )
+
+
+def test_local_stack_rejects_oracle_baseball_url(monkeypatch) -> None:
+    from app import deps
+
+    monkeypatch.setenv("APP_ENV", "local")
+    monkeypatch.setenv("LOCAL_STACK_POSTGRES_ONLY", "true")
+    monkeypatch.setenv(
+        "AI_BASEBALL_DB_URL",
+        "oracle+oracledb://reader:secret@db.example/service",
+    )
+    settings = Settings()
+    monkeypatch.setattr(deps, "get_settings", lambda: settings)
+    monkeypatch.setattr(deps, "_baseball_connection_pool", None)
+
+    with pytest.raises(RuntimeError, match="requires a PostgreSQL"):
+        deps.get_baseball_connection_pool()
 
 
 @pytest.mark.asyncio

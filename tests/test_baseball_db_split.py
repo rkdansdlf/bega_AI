@@ -218,11 +218,14 @@ def test_postgres_baseball_url_keeps_the_existing_psycopg_pool(monkeypatch) -> N
     import app.deps as deps
 
     monkeypatch.setattr(deps, "_baseball_connection_pool", None)
-    created: list[str] = []
+    created: list[tuple[str, bool]] = []
     monkeypatch.setattr(
         deps,
         "_create_async_connection_pool",
-        lambda *, min_size, max_size, conninfo: created.append(conninfo) or object(),
+        lambda *, min_size, max_size, conninfo, read_only=False: created.append(
+            (conninfo, read_only)
+        )
+        or object(),
     )
     monkeypatch.setattr(
         deps,
@@ -236,5 +239,5 @@ def test_postgres_baseball_url_keeps_the_existing_psycopg_pool(monkeypatch) -> N
 
     pool = deps.get_baseball_connection_pool()
 
-    assert created == ["postgresql://user:pw@pgvector-db:5432/bega_backend"]
+    assert created == [("postgresql://user:pw@pgvector-db:5432/bega_backend", True)]
     assert pool is not None
