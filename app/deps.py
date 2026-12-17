@@ -11,6 +11,7 @@ from time import perf_counter
 from typing import Any, NoReturn, Optional
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from fastapi import Depends, HTTPException, status
 
@@ -254,22 +255,31 @@ def _create_async_connection_pool(
     min_size: int,
     max_size: int,
     conninfo: Optional[str] = None,
+    read_only: bool = False,
 ) -> AsyncConnectionPool:
     settings = get_settings()
+    connection_info = conninfo or settings.database_url
+    connection_kwargs = {
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+        "autocommit": True,
+        "target_session_attrs": "read-write",
+    }
+    if read_only:
+        existing_options = conninfo_to_dict(connection_info).get("options", "")
+        connection_kwargs["options"] = (
+            f"{existing_options} -c default_transaction_read_only=on".strip()
+        )
+        connection_kwargs["target_session_attrs"] = "read-only"
     return AsyncConnectionPool(
-        conninfo=conninfo or settings.database_url,
+        conninfo=connection_info,
         min_size=min_size,
         max_size=max_size,
         check=AsyncConnectionPool.check_connection,
         open=False,
-        kwargs={
-            "keepalives": 1,
-            "keepalives_idle": 30,
-            "keepalives_interval": 10,
-            "keepalives_count": 5,
-            "autocommit": True,
-            "target_session_attrs": "read-write",
-        },
+        kwargs=connection_kwargs,
     )
 
 
@@ -350,6 +360,14 @@ def get_baseball_connection_pool() -> Any:
         max_size = getattr(
             settings, "baseball_db_pool_max_size", BASEBALL_DB_POOL_MAX_SIZE
         )
+        if getattr(
+            settings, "local_stack_postgres_only", False
+        ) and not settings.baseball_db_url.lower().startswith(
+            ("postgres://", "postgresql://", "postgresql+psycopg://")
+        ):
+            raise RuntimeError(
+                "The local Docker stack requires a PostgreSQL AI_BASEBALL_DB_URL"
+            )
         if is_oracle_rag_url(settings.baseball_db_url):
             _baseball_connection_pool = OracleBaseballPool(
                 settings.baseball_db_url,
@@ -360,6 +378,7 @@ def get_baseball_connection_pool() -> Any:
                 min_size=BASEBALL_DB_POOL_MIN_SIZE,
                 max_size=max_size,
                 conninfo=settings.baseball_db_url,
+                read_only=True,
             )
         logger.info(
             "[DB] Baseball connection pool created (open pending) separated=%s pool_stats=%s",

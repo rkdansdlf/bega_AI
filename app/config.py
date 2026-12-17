@@ -11,7 +11,7 @@ from functools import lru_cache
 from typing import List, Literal, Optional
 from urllib.parse import urlparse
 
-from pydantic import Field, PrivateAttr, field_validator
+from pydantic import Field, PrivateAttr, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.chat_model_usage import ModelPricingCatalog
@@ -51,6 +51,30 @@ class Settings(BaseSettings):
     # --- 기본 애플리케이션 설정 ---
     app_name: str = "KBO AI Service"
     debug: bool = False
+    rate_limit_backend: Literal["memory", "redis"] = Field(
+        "memory", validation_alias="AI_RATE_LIMIT_BACKEND"
+    )
+    rate_limit_redis_url: Optional[SecretStr] = Field(
+        None, validation_alias="AI_RATE_LIMIT_REDIS_URL"
+    )
+    rate_limit_key_secret: Optional[SecretStr] = Field(
+        None, validation_alias="AI_RATE_LIMIT_KEY_SECRET"
+    )
+    chat_rate_limit_per_minute: int = Field(
+        1000, ge=1, validation_alias="AI_CHAT_RATE_LIMIT_PER_MINUTE"
+    )
+    chat_voice_rate_limit_per_minute: int = Field(
+        20, ge=1, validation_alias="AI_CHAT_VOICE_RATE_LIMIT_PER_MINUTE"
+    )
+    coach_rate_limit_per_minute: int = Field(
+        25, ge=1, validation_alias="AI_COACH_RATE_LIMIT_PER_MINUTE"
+    )
+    vision_rate_limit_per_minute: int = Field(
+        15, ge=1, validation_alias="AI_VISION_RATE_LIMIT_PER_MINUTE"
+    )
+    debug_rate_limit_per_minute: int = Field(
+        30, ge=1, validation_alias="AI_DEBUG_RATE_LIMIT_PER_MINUTE"
+    )
     # 배포 환경 명시 신호. prod 배포에서 APP_ENV=production 으로 설정하면
     # 로컬 전용 내부 토큰 폴백이 비활성화되고 기동 시 토큰 검증 가드가 작동한다.
     # 미설정(빈 값)이면 CORS origin 휴리스틱으로 로컬 여부를 추론한다. 운영으로 추정되는
@@ -84,6 +108,9 @@ class Settings(BaseSettings):
     # 그대로 쓰므로 단일 DB 배포에서 동작이 바뀌지 않는다.
     ai_baseball_db_url: Optional[str] = Field(
         None, validation_alias="AI_BASEBALL_DB_URL"
+    )
+    local_stack_postgres_only: bool = Field(
+        False, validation_alias="LOCAL_STACK_POSTGRES_ONLY"
     )
     # rag_chunks 를 별도 호스트에 둘 때만 설정한다. 자체 캐시(chat/coach)는
     # 요청마다 쓰기가 발생하므로 여기로 따라가지 않고 database_url 에 남는다.

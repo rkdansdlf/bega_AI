@@ -50,6 +50,7 @@ test_rag_search.py
 !/tests/test_llm_provider_sse.py
 !/tests/test_moderation_fallback.py
 !/tests/test_ai_optimization_ops_scripts.py
+!/tests/test_chat_voice_config.py
 !/tests/test_kst_render_dates.py
 !/tests/test_database_query_metadata_retry.py
 !/tests/test_database_query_safe_logging.py
@@ -112,6 +113,8 @@ test_rag_search.py
 !/tests/test_ingest_results.py
 !/tests/test_ingest_worker.py
 !/tests/test_ratelimit.py
+!/tests/test_ratelimit_configuration.py
+!/tests/test_redis_ratelimit.py
 !/tests/test_rag_retrieval_lifecycle.py
 !/tests/test_rag_lifecycle_pg.py
 !/tests/test_game_status_contract.py
