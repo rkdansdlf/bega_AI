@@ -1,0 +1,891 @@
+{
+  "postgres_version": "16.16 (Debian 16.16-1.pgdg13+1)",
+  "pgvector_version": "1.0.0",
+  "rows": 10000,
+  "dimensions": 1536,
+  "queries_per_case": 8,
+  "results": {
+    "unfiltered/default/ef_search=40": {
+      "queries": 8,
+      "p50_ms": 38.9459,
+      "p95_ms": 39.3526,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Seq Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk"
+        ],
+        "execution_ms": 39.187,
+        "shared_hit_blocks": 83443,
+        "shared_read_blocks": 0
+      }
+    },
+    "unfiltered/default/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 39.1884,
+      "p95_ms": 42.8283,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Seq Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk"
+        ],
+        "execution_ms": 40.395,
+        "shared_hit_blocks": 83443,
+        "shared_read_blocks": 0
+      }
+    },
+    "unfiltered/default/ef_search=400": {
+      "queries": 8,
+      "p50_ms": 38.9395,
+      "p95_ms": 39.2739,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Seq Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk"
+        ],
+        "execution_ms": 39.331,
+        "shared_hit_blocks": 83443,
+        "shared_read_blocks": 0
+      }
+    },
+    "unfiltered/sort_disabled/ef_search=40": {
+      "queries": 8,
+      "p50_ms": 1.6238,
+      "p95_ms": 1.9024,
+      "mean_recall": 0.1875,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_emb_bench_a",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 0.787,
+        "shared_hit_blocks": 1685,
+        "shared_read_blocks": 0
+      }
+    },
+    "unfiltered/sort_disabled/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 2.2282,
+      "p95_ms": 2.295,
+      "mean_recall": 0.4,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_emb_bench_a",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 1.407,
+        "shared_hit_blocks": 3100,
+        "shared_read_blocks": 0
+      }
+    },
+    "unfiltered/sort_disabled/ef_search=400": {
+      "queries": 8,
+      "p50_ms": 4.3593,
+      "p95_ms": 4.434,
+      "mean_recall": 0.85,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_emb_bench_a",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 3.594,
+        "shared_hit_blocks": 7523,
+        "shared_read_blocks": 0
+      }
+    },
+    "unfiltered/sort_disabled_iterative/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 2.1702,
+      "p95_ms": 2.2263,
+      "mean_recall": 0.4,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_emb_bench_a",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 1.344,
+        "shared_hit_blocks": 3100,
+        "shared_read_blocks": 0
+      }
+    },
+    "season_team/default/ef_search=40": {
+      "queries": 8,
+      "p50_ms": 2.7489,
+      "p95_ms": 2.7928,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team"
+        ],
+        "execution_ms": 2.048,
+        "shared_hit_blocks": 4477,
+        "shared_read_blocks": 0
+      }
+    },
+    "season_team/default/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 2.733,
+      "p95_ms": 2.7638,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team"
+        ],
+        "execution_ms": 2.003,
+        "shared_hit_blocks": 4477,
+        "shared_read_blocks": 0
+      }
+    },
+    "season_team/default/ef_search=400": {
+      "queries": 8,
+      "p50_ms": 2.7427,
+      "p95_ms": 2.758,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team"
+        ],
+        "execution_ms": 1.987,
+        "shared_hit_blocks": 4477,
+        "shared_read_blocks": 0
+      }
+    },
+    "season_team/sort_disabled/ef_search=40": {
+      "queries": 8,
+      "p50_ms": 8.4537,
+      "p95_ms": 10.2162,
+      "mean_recall": 0.1875,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a"
+        ],
+        "execution_ms": 11.401,
+        "shared_hit_blocks": 8492,
+        "shared_read_blocks": 0
+      }
+    },
+    "season_team/sort_disabled/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 8.1153,
+      "p95_ms": 9.4094,
+      "mean_recall": 0.4125,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a"
+        ],
+        "execution_ms": 11.214,
+        "shared_hit_blocks": 8056,
+        "shared_read_blocks": 0
+      }
+    },
+    "season_team/sort_disabled/ef_search=400": {
+      "queries": 8,
+      "p50_ms": 8.3429,
+      "p95_ms": 12.4405,
+      "mean_recall": 0.7875,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a"
+        ],
+        "execution_ms": 9.19,
+        "shared_hit_blocks": 7989,
+        "shared_read_blocks": 0
+      }
+    },
+    "season_team/sort_disabled_iterative/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 8.0973,
+      "p95_ms": 9.3907,
+      "mean_recall": 0.4125,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a"
+        ],
+        "execution_ms": 11.319,
+        "shared_hit_blocks": 8056,
+        "shared_read_blocks": 0
+      }
+    },
+    "entity_filtered/default/ef_search=40": {
+      "queries": 8,
+      "p50_ms": 1.0954,
+      "p95_ms": 1.1319,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team"
+        ],
+        "execution_ms": 0.312,
+        "shared_hit_blocks": 736,
+        "shared_read_blocks": 0
+      }
+    },
+    "entity_filtered/default/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 1.0866,
+      "p95_ms": 1.1289,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team"
+        ],
+        "execution_ms": 0.301,
+        "shared_hit_blocks": 736,
+        "shared_read_blocks": 0
+      }
+    },
+    "entity_filtered/default/ef_search=400": {
+      "queries": 8,
+      "p50_ms": 1.0859,
+      "p95_ms": 1.1206,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team"
+        ],
+        "execution_ms": 0.298,
+        "shared_hit_blocks": 736,
+        "shared_read_blocks": 0
+      }
+    },
+    "entity_filtered/sort_disabled/ef_search=40": {
+      "queries": 8,
+      "p50_ms": 11.9394,
+      "p95_ms": 15.2643,
+      "mean_recall": 0.825,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a"
+        ],
+        "execution_ms": 10.852,
+        "shared_hit_blocks": 13352,
+        "shared_read_blocks": 0
+      }
+    },
+    "entity_filtered/sort_disabled/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 11.5049,
+      "p95_ms": 14.387,
+      "mean_recall": 0.85,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a"
+        ],
+        "execution_ms": 10.757,
+        "shared_hit_blocks": 13396,
+        "shared_read_blocks": 0
+      }
+    },
+    "entity_filtered/sort_disabled/ef_search=400": {
+      "queries": 8,
+      "p50_ms": 11.2241,
+      "p95_ms": 13.2207,
+      "mean_recall": 0.9375,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a"
+        ],
+        "execution_ms": 9.021,
+        "shared_hit_blocks": 12333,
+        "shared_read_blocks": 0
+      }
+    },
+    "entity_filtered/sort_disabled_iterative/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 11.446,
+      "p95_ms": 14.1799,
+      "mean_recall": 0.85,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a"
+        ],
+        "execution_ms": 10.691,
+        "shared_hit_blocks": 13396,
+        "shared_read_blocks": 0
+      }
+    },
+    "hybrid_filtered/default/ef_search=40": {
+      "queries": 8,
+      "p50_ms": 2.3876,
+      "p95_ms": 2.4694,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Sort",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Unique",
+          "Sort",
+          "Append",
+          "CTE Scan",
+          "CTE Scan",
+          "Index Scan",
+          "Index Scan",
+          "CTE Scan",
+          "CTE Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 1.416,
+        "shared_hit_blocks": 3623,
+        "shared_read_blocks": 0
+      }
+    },
+    "hybrid_filtered/default/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 2.3591,
+      "p95_ms": 2.3799,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Sort",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Unique",
+          "Sort",
+          "Append",
+          "CTE Scan",
+          "CTE Scan",
+          "Index Scan",
+          "Index Scan",
+          "CTE Scan",
+          "CTE Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 1.396,
+        "shared_hit_blocks": 3623,
+        "shared_read_blocks": 0
+      }
+    },
+    "hybrid_filtered/default/ef_search=400": {
+      "queries": 8,
+      "p50_ms": 2.3647,
+      "p95_ms": 2.3805,
+      "mean_recall": 1.0,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Sort",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Unique",
+          "Sort",
+          "Append",
+          "CTE Scan",
+          "CTE Scan",
+          "Index Scan",
+          "Index Scan",
+          "CTE Scan",
+          "CTE Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 1.387,
+        "shared_hit_blocks": 3623,
+        "shared_read_blocks": 0
+      }
+    },
+    "hybrid_filtered/sort_disabled/ef_search=40": {
+      "queries": 8,
+      "p50_ms": 206.0382,
+      "p95_ms": 221.7172,
+      "mean_recall": 0.1875,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Limit",
+          "WindowAgg",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Sort",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Aggregate",
+          "Append",
+          "CTE Scan",
+          "CTE Scan",
+          "Index Scan",
+          "Index Scan",
+          "CTE Scan",
+          "CTE Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 216.632,
+        "shared_hit_blocks": 11603,
+        "shared_read_blocks": 0
+      }
+    },
+    "hybrid_filtered/sort_disabled/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 209.5272,
+      "p95_ms": 210.9003,
+      "mean_recall": 0.4125,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Limit",
+          "WindowAgg",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Sort",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Aggregate",
+          "Append",
+          "CTE Scan",
+          "CTE Scan",
+          "Index Scan",
+          "Index Scan",
+          "CTE Scan",
+          "CTE Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 217.146,
+        "shared_hit_blocks": 11269,
+        "shared_read_blocks": 0
+      }
+    },
+    "hybrid_filtered/sort_disabled/ef_search=400": {
+      "queries": 8,
+      "p50_ms": 213.0052,
+      "p95_ms": 245.5436,
+      "mean_recall": 0.7875,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Limit",
+          "WindowAgg",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Sort",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Aggregate",
+          "Append",
+          "CTE Scan",
+          "CTE Scan",
+          "Index Scan",
+          "Index Scan",
+          "CTE Scan",
+          "CTE Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 214.756,
+        "shared_hit_blocks": 11168,
+        "shared_read_blocks": 0
+      }
+    },
+    "hybrid_filtered/sort_disabled_iterative/ef_search=100": {
+      "queries": 8,
+      "p50_ms": 209.858,
+      "p95_ms": 219.6723,
+      "mean_recall": 0.4125,
+      "empty_results": 0,
+      "short_results": 0,
+      "exact_empty": 0,
+      "first_plan": {
+        "nodes": [
+          "Limit",
+          "Limit",
+          "WindowAgg",
+          "Nested Loop",
+          "Index Scan",
+          "Materialize",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Limit",
+          "WindowAgg",
+          "Sort",
+          "Nested Loop",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan",
+          "Index Scan",
+          "Sort",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Nested Loop",
+          "Aggregate",
+          "Append",
+          "CTE Scan",
+          "CTE Scan",
+          "Index Scan",
+          "Index Scan",
+          "CTE Scan",
+          "CTE Scan"
+        ],
+        "indexes": [
+          "idx_rag_chunk_embeddings_chunk",
+          "idx_rag_chunks_season_team",
+          "idx_rag_emb_bench_a",
+          "rag_chunks_pkey"
+        ],
+        "execution_ms": 211.994,
+        "shared_hit_blocks": 11269,
+        "shared_read_blocks": 0
+      }
+    }
+  }
+}

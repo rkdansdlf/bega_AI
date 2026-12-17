@@ -50,6 +50,9 @@ test_rag_search.py
 !/tests/test_llm_provider_sse.py
 !/tests/test_moderation_fallback.py
 !/tests/test_ai_optimization_ops_scripts.py
+!/tests/test_answer_provenance.py
+!/tests/test_benchmark_pgvector_indexes.py
+!/tests/test_benchmark_rag_query_plans.py
 !/tests/test_chat_voice_config.py
 !/tests/test_kst_render_dates.py
 !/tests/test_database_query_metadata_retry.py

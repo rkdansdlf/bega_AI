@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -53,7 +54,10 @@ def _vec_literal(vec: list[float]) -> str:
 async def pg_conn():
     async with await psycopg.AsyncConnection.connect(URL, autocommit=True) as conn:
         await conn.execute(MIGRATION_010.read_text(encoding="utf-8"))
-        await conn.execute("TRUNCATE rag_chunks RESTART IDENTITY CASCADE")
+        await conn.execute(
+            "TRUNCATE rag_chunk_embeddings, rag_embedding_generation_events, "
+            "rag_embedding_generations, rag_chunks RESTART IDENTITY CASCADE"
+        )
         retrieval._rag_chunks_table_exists = None
         retrieval._rag_chunks_index_status_exists = None
         retrieval._rag_chunks_index_status_checked_at = 0.0
@@ -437,3 +441,155 @@ async def test_game_status_queries_on_real_postgres(pg_conn) -> None:
     assert rank["wins"] == 1
     assert rank["losses"] == 0
     assert rank["draws"] == 1
+
+
+async def test_pgvector_physical_generations_coexist_activate_and_rollback(
+    pg_conn,
+) -> None:
+    """Exercise blue/green generation switching on real pgvector tables/indexes."""
+    from app.core import embedding_generations as generations
+
+    suffix = uuid4().hex[:10]
+    blue_id = f"test-{suffix}-blue"
+    green_id = f"test-{suffix}-green"
+    generation_ids = [blue_id, green_id]
+    chunk_ids: list[int] = []
+    generations.reset_active_cache()
+
+    try:
+        registry_count = await pg_conn.execute(
+            "SELECT count(*) FROM rag_embedding_generations"
+        )
+        assert (
+            int((await registry_count.fetchone())[0]) == 0
+        ), "TEST_PGVECTOR_URL must point to a fresh disposable database"
+
+        await generations.register_generation(
+            pg_conn,
+            generation_id=blue_id,
+            embedding_model="physical-blue-test",
+            embedding_dim=1536,
+            embedding_version=1,
+            mirror_inline=True,
+        )
+
+        contents = [
+            "physical generation fixture alpha",
+            "physical generation fixture bravo",
+        ]
+        for index, content in enumerate(contents):
+            chunk_id = await _insert_chunk(
+                pg_conn,
+                source_row_id=f"{suffix}-{index}",
+                title="Physical generation fixture",
+                content=content,
+                source_table="test_generation_documents",
+                meta={"test_case": "physical_generation_cutover"},
+            )
+            chunk_ids.append(chunk_id)
+            await pg_conn.execute(
+                """
+                UPDATE rag_chunks
+                SET embedding_model = %s,
+                    embedding_dim = 1536,
+                    embedding_version = 1,
+                    embedding = embedding
+                WHERE id = %s
+                """,
+                ("physical-blue-test", chunk_id),
+            )
+
+        await generations.build_generation_index(pg_conn, blue_id)
+        blue_activation = await generations.activate_generation(
+            pg_conn,
+            blue_id,
+            min_coverage=1.0,
+            store=generations.STORE_GENERATIONS,
+        )
+        assert blue_activation["audit"]["matching"] == len(chunk_ids)
+
+        await generations.register_generation(
+            pg_conn,
+            generation_id=green_id,
+            embedding_model="physical-green-test",
+            embedding_dim=1536,
+            embedding_version=2,
+        )
+        written = await generations.write_embeddings(
+            pg_conn,
+            green_id,
+            [
+                (chunk_id, _unit_vec(1536, index + 1), content_hash(content))
+                for index, (chunk_id, content) in enumerate(
+                    zip(chunk_ids, contents, strict=True)
+                )
+            ],
+        )
+        assert written == len(chunk_ids)
+        await generations.build_generation_index(pg_conn, green_id)
+
+        green_activation = await generations.activate_generation(
+            pg_conn,
+            green_id,
+            min_coverage=1.0,
+            store=generations.STORE_GENERATIONS,
+        )
+        assert green_activation["previous_id"] == blue_id
+        assert green_activation["audit"]["matching"] == len(chunk_ids)
+
+        coexistence = await pg_conn.execute(
+            """
+            SELECT generation_id, count(*)
+            FROM rag_chunk_embeddings
+            WHERE generation_id = ANY(%s)
+            GROUP BY generation_id
+            """,
+            (generation_ids,),
+        )
+        assert dict(await coexistence.fetchall()) == {
+            blue_id: len(chunk_ids),
+            green_id: len(chunk_ids),
+        }
+
+        rollback = await generations.rollback_generation(
+            pg_conn, store=generations.STORE_GENERATIONS
+        )
+        assert rollback["generation_id"] == blue_id
+        assert rollback["audit"]["coverage"] == 1.0
+        active = await generations.get_active_generation(
+            pg_conn, use_cache=False, extended=True
+        )
+        assert active is not None and active.generation_id == blue_id
+
+        statuses = await pg_conn.execute(
+            """
+            SELECT generation_id, status, index_ready
+            FROM rag_embedding_generations
+            WHERE generation_id = ANY(%s)
+            """,
+            (generation_ids,),
+        )
+        assert dict(
+            (row[0], (row[1], row[2])) for row in await statuses.fetchall()
+        ) == {
+            blue_id: ("ACTIVE", True),
+            green_id: ("RETIRED", True),
+        }
+    finally:
+        await pg_conn.execute(
+            "DELETE FROM rag_embedding_generation_events "
+            "WHERE generation_id = ANY(%s) OR previous_id = ANY(%s)",
+            (generation_ids, generation_ids),
+        )
+        if chunk_ids:
+            await pg_conn.execute(
+                "DELETE FROM rag_chunks WHERE id = ANY(%s)", (chunk_ids,)
+            )
+        for generation_id in generation_ids:
+            index_name = generations.index_name_for(generation_id)
+            await pg_conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+        await pg_conn.execute(
+            "DELETE FROM rag_embedding_generations WHERE generation_id = ANY(%s)",
+            (generation_ids,),
+        )
+        generations.reset_active_cache()

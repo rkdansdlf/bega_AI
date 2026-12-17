@@ -1,0 +1,170 @@
+{
+  "postgres": "16",
+  "rows": 10000,
+  "dimensions": 1536,
+  "queries": 20,
+  "k": 10,
+  "hnsw": {
+    "m": 16,
+    "ef_construction": 64
+  },
+  "ivfflat": {
+    "lists": 100
+  },
+  "build_seconds": {
+    "hnsw": 10.056,
+    "ivfflat": 1.126
+  },
+  "sizes": {
+    "hnsw_bytes": 40968192,
+    "ivfflat_bytes": 41549824
+  },
+  "results": {
+    "hnsw.ef_search=40": {
+      "p50_ms": 1.1865,
+      "p95_ms": 2.5827,
+      "recall_at_10": 0.19,
+      "plan_nodes": [
+        "Limit",
+        "Index Scan"
+      ],
+      "index_used": true,
+      "plan_execution_ms": 0.908,
+      "shared_hit_blocks": 1217,
+      "shared_read_blocks": 156
+    },
+    "hnsw.ef_search=100": {
+      "p50_ms": 1.726,
+      "p95_ms": 1.9983,
+      "recall_at_10": 0.38,
+      "plan_nodes": [
+        "Limit",
+        "Index Scan"
+      ],
+      "index_used": true,
+      "plan_execution_ms": 1.431,
+      "shared_hit_blocks": 2894,
+      "shared_read_blocks": 0
+    },
+    "hnsw.ef_search=200": {
+      "p50_ms": 2.82,
+      "p95_ms": 3.4117,
+      "recall_at_10": 0.57,
+      "plan_nodes": [
+        "Limit",
+        "Index Scan"
+      ],
+      "index_used": true,
+      "plan_execution_ms": 2.492,
+      "shared_hit_blocks": 4870,
+      "shared_read_blocks": 0
+    },
+    "hnsw.ef_search=400": {
+      "p50_ms": 4.193,
+      "p95_ms": 4.4074,
+      "recall_at_10": 0.835,
+      "plan_nodes": [
+        "Limit",
+        "Index Scan"
+      ],
+      "index_used": true,
+      "plan_execution_ms": 3.979,
+      "shared_hit_blocks": 7473,
+      "shared_read_blocks": 0
+    },
+    "hnsw.ef_search=800": {
+      "p50_ms": 26.2135,
+      "p95_ms": 29.2049,
+      "recall_at_10": 1,
+      "plan_nodes": [
+        "Limit",
+        "Sort",
+        "Seq Scan"
+      ],
+      "index_used": false,
+      "plan_execution_ms": 21.961,
+      "shared_hit_blocks": 26868,
+      "shared_read_blocks": 3196
+    },
+    "ivfflat.probes=1": {
+      "p50_ms": 0.2545,
+      "p95_ms": 0.3701,
+      "recall_at_10": 0.02,
+      "plan_nodes": [
+        "Limit",
+        "Index Scan"
+      ],
+      "index_used": true,
+      "plan_execution_ms": 0.089,
+      "shared_hit_blocks": 141,
+      "shared_read_blocks": 0
+    },
+    "ivfflat.probes=5": {
+      "p50_ms": 0.4345,
+      "p95_ms": 0.5547,
+      "recall_at_10": 0.12,
+      "plan_nodes": [
+        "Limit",
+        "Index Scan"
+      ],
+      "index_used": true,
+      "plan_execution_ms": 0.218,
+      "shared_hit_blocks": 346,
+      "shared_read_blocks": 0
+    },
+    "ivfflat.probes=10": {
+      "p50_ms": 0.5565,
+      "p95_ms": 0.7236,
+      "recall_at_10": 0.215,
+      "plan_nodes": [
+        "Limit",
+        "Index Scan"
+      ],
+      "index_used": true,
+      "plan_execution_ms": 0.363,
+      "shared_hit_blocks": 590,
+      "shared_read_blocks": 0
+    },
+    "ivfflat.probes=20": {
+      "p50_ms": 0.932,
+      "p95_ms": 1.3027,
+      "recall_at_10": 0.38,
+      "plan_nodes": [
+        "Limit",
+        "Index Scan"
+      ],
+      "index_used": true,
+      "plan_execution_ms": 0.728,
+      "shared_hit_blocks": 1097,
+      "shared_read_blocks": 0
+    },
+    "ivfflat.probes=50": {
+      "p50_ms": 22.689,
+      "p95_ms": 28.0883,
+      "recall_at_10": 1,
+      "plan_nodes": [
+        "Limit",
+        "Sort",
+        "Seq Scan"
+      ],
+      "index_used": false,
+      "plan_execution_ms": 18.917,
+      "shared_hit_blocks": 28457,
+      "shared_read_blocks": 1607
+    },
+    "ivfflat.probes=100": {
+      "p50_ms": 26.1495,
+      "p95_ms": 26.4209,
+      "recall_at_10": 1,
+      "plan_nodes": [
+        "Limit",
+        "Sort",
+        "Seq Scan"
+      ],
+      "index_used": false,
+      "plan_execution_ms": 17.01,
+      "shared_hit_blocks": 30064,
+      "shared_read_blocks": 0
+    }
+  }
+}
