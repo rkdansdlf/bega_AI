@@ -1384,6 +1384,35 @@ def _temporary_generation_error_event() -> Dict[str, str]:
     }
 
 
+def _fill_stream_result_answer_sources(
+    source: Dict[str, Any],
+    *,
+    stream_cancelled: bool,
+    public_error: Optional[str],
+    answer_stream_error: Optional[str],
+) -> None:
+    """Fill DB answer sources on the result itself before meta/cache use.
+
+    Applies the same gates the stream meta payload uses (cancelled,
+    public/stream errors) so the cached provenance matches the emitted
+    meta without promoting cancelled or failed streams.
+    """
+    if not isinstance(source, dict) or source.get("answer_sources"):
+        return
+    probe = {
+        **source,
+        "verified": bool(source.get("verified", False))
+        and not bool(answer_stream_error),
+        "fallback_answer_used": bool(source.get("fallback_answer_used", False))
+        or bool(answer_stream_error),
+        "error": public_error or source.get("error"),
+        "cancelled": stream_cancelled or bool(source.get("cancelled")),
+    }
+    filled = fill_db_answer_sources(probe)
+    if filled.get("answer_sources"):
+        source["answer_sources"] = filled["answer_sources"]
+
+
 async def _chat_event_generator(
     *,
     request: Optional[Request],
@@ -1527,6 +1556,12 @@ async def _chat_event_generator(
     finish_reason = (
         "cancelled" if stream_cancelled else ("error" if public_error else "completed")
     )
+    _fill_stream_result_answer_sources(
+        result,
+        stream_cancelled=stream_cancelled,
+        public_error=public_error,
+        answer_stream_error=answer_stream_error,
+    )
     meta_payload_raw = {
         "tool_calls": tool_calls_serialized,
         "tool_results": tool_results_serialized,
@@ -1562,7 +1597,6 @@ async def _chat_event_generator(
         "cancelled": stream_cancelled,
     }
 
-    meta_payload_raw = fill_db_answer_sources(meta_payload_raw)
     if stream_cancelled:
         if cache_key and full_response_text:
             logger.info(
@@ -1833,6 +1867,12 @@ async def _chat_live_event_generator_body(
     finish_reason = (
         "cancelled" if stream_cancelled else ("error" if public_error else "completed")
     )
+    _fill_stream_result_answer_sources(
+        buffered_meta,
+        stream_cancelled=stream_cancelled,
+        public_error=public_error,
+        answer_stream_error=answer_stream_error,
+    )
     meta_payload_raw = {
         "tool_calls": tool_calls_serialized,
         "tool_results": tool_results_serialized,
@@ -1868,7 +1908,6 @@ async def _chat_live_event_generator_body(
         "cancelled": stream_cancelled,
     }
 
-    meta_payload_raw = fill_db_answer_sources(meta_payload_raw)
     if stream_cancelled:
         if cache_key and full_response_text:
             logger.info(
