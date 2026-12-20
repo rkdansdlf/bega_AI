@@ -7,6 +7,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -416,6 +417,73 @@ def test_load_failed_cache_keys_filters_failed_entries(tmp_path) -> None:
     )
 
     assert load_failed_cache_keys(str(report_path)) == {"a", "c"}
+
+
+@pytest.mark.parametrize(
+    "details",
+    [[], [{"status": "generated", "cache_key": "a"}], [{"status": "failed"}]],
+)
+def test_retry_report_without_failed_keys_stops_before_loading_targets(
+    tmp_path, monkeypatch, details
+) -> None:
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps({"details": details}), encoding="utf-8")
+    args = SimpleNamespace(
+        years="2025",
+        league_type="REGULAR",
+        mode="manual_detail",
+        focus=None,
+        order="asc",
+        status_bucket="ANY",
+        cache_state_filter="ANY",
+        question_override=None,
+        allow_postseason_stage_mismatch=True,
+        offset=0,
+        limit=None,
+        retry_failures_from_report=str(report_path),
+    )
+    monkeypatch.setattr(
+        batch_module,
+        "load_targets",
+        lambda **_kwargs: pytest.fail("empty retry report must not load targets"),
+    )
+
+    assert asyncio.run(batch_module._async_main_impl(args)) == 0
+
+
+def test_retry_report_filters_targets_to_failed_keys(tmp_path, monkeypatch) -> None:
+    report_path = tmp_path / "report.json"
+    report_path.write_text(
+        json.dumps({"details": [{"status": "failed", "cache_key": "failed-key"}]}),
+        encoding="utf-8",
+    )
+    args = SimpleNamespace(
+        years="2025",
+        league_type="REGULAR",
+        mode="manual_detail",
+        focus=None,
+        order="asc",
+        status_bucket="ANY",
+        cache_state_filter="ANY",
+        question_override=None,
+        allow_postseason_stage_mismatch=True,
+        offset=0,
+        limit=None,
+        retry_failures_from_report=str(report_path),
+    )
+    targets = [SimpleNamespace(cache_key=key) for key in ("failed-key", "other-key")]
+    seen = []
+    monkeypatch.setattr(batch_module, "load_targets", lambda **_kwargs: targets)
+
+    def capture_filtered_targets(filtered, _state):
+        seen.extend(target.cache_key for target in filtered)
+        return []
+
+    monkeypatch.setattr(
+        batch_module, "_filter_targets_by_cache_state", capture_filtered_targets
+    )
+    assert asyncio.run(batch_module._async_main_impl(args)) == 0
+    assert seen == ["failed-key"]
 
 
 def test_build_cache_verification_result_marks_completed_row_as_cache_hit() -> None:

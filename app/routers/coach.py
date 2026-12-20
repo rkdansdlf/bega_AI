@@ -2826,6 +2826,36 @@ def _emit_coach_latency_summary(
         pass
 
 
+def _emit_coach_failure_outcome(
+    logger_ref: Any,
+    *,
+    tracker: _CoachLatencyTracker,
+    cache_key: Optional[str],
+    game_id: Any,
+    request_mode: Optional[str],
+    game_status_bucket: Optional[str],
+    retryable_failure: bool,
+    preview_enabled: bool,
+    cache_enabled: bool,
+    fast_path: bool = True,
+) -> str:
+    failure_cache_state = "FAILED_RETRY_WAIT" if retryable_failure else "FAILED_LOCKED"
+    _emit_coach_latency_summary(
+        logger_ref,
+        tracker=tracker,
+        cache_key=cache_key,
+        game_id=game_id,
+        cache_state=failure_cache_state,
+        request_mode=request_mode,
+        game_status_bucket=game_status_bucket,
+        generation_mode="evidence_fallback",
+        fast_path=fast_path,
+        preview_enabled=preview_enabled,
+        cache_enabled=cache_enabled,
+    )
+    return failure_cache_state
+
+
 def _is_manual_recent_form_fast_path_eligible(
     request_mode: str,
     resolved_focus: Optional[List[str]],
@@ -12436,6 +12466,17 @@ async def analyze_team(
                             retryable_failure=False,
                             attempt_count=cache_attempt_count,
                         )
+                        failed_cache_state = _emit_coach_failure_outcome(
+                            logger,
+                            tracker=latency_tracker,
+                            cache_key=cache_key,
+                            game_id=game_evidence.game_id,
+                            request_mode=request_mode,
+                            game_status_bucket=game_evidence.game_status_bucket,
+                            retryable_failure=False,
+                            preview_enabled=_coach_stream_preview_enabled(),
+                            cache_enabled=_coach_prompt_cache_enabled(),
+                        )
                         yield {
                             "event": "meta",
                             "data": json.dumps(
@@ -12444,7 +12485,7 @@ async def analyze_team(
                                         "validation_status": "fallback",
                                         "fast_path": True,
                                         "cached": False,
-                                        "cache_state": "FAILED_LOCKED",
+                                        "cache_state": failed_cache_state,
                                         "in_progress": False,
                                         **failed_meta_defaults,
                                     }
@@ -12466,9 +12507,10 @@ async def analyze_team(
 
                 # 도구 실행
                 yield {
-                    "event": "tool_start",
+                    "event": "status",
                     "data": json.dumps(
-                        {"tool": "parallel_fetch_team_data"}, ensure_ascii=False
+                        {"status": "분석 자료를 조회하고 있습니다..."},
+                        ensure_ascii=False,
                     ),
                 }
 
@@ -12502,12 +12544,10 @@ async def analyze_team(
                     tool_results["matchup"] = sanitized_matchup
 
                 yield {
-                    "event": "tool_result",
+                    "event": "status",
                     "data": json.dumps(
                         {
-                            "tool": "parallel_fetch_team_data",
-                            "success": True,
-                            "message": "데이터 조회 완료",
+                            "status": "데이터 조회 완료",
                         },
                         ensure_ascii=False,
                     ),
@@ -13745,6 +13785,18 @@ async def analyze_team(
                 except:  # noqa: BLE001
                     failed_store_result = {"outcome": "finalize_conflict"}
                     pass
+                failure_cache_state = _emit_coach_failure_outcome(
+                    logger,
+                    tracker=latency_tracker,
+                    cache_key=cache_key,
+                    game_id=game_evidence.game_id,
+                    request_mode=request_mode,
+                    game_status_bucket=game_evidence.game_status_bucket,
+                    retryable_failure=retryable_failure,
+                    preview_enabled=_coach_stream_preview_enabled(),
+                    cache_enabled=_coach_prompt_cache_enabled(),
+                    fast_path=False,
+                )
                 failure_meta_defaults = _build_meta_payload_defaults(
                     generation_mode="evidence_fallback",
                     data_quality=_determine_data_quality(
@@ -13786,11 +13838,7 @@ async def analyze_team(
                                 "validation_status": "fallback",
                                 "fast_path": True,
                                 "cached": False,
-                                "cache_state": (
-                                    "FAILED_RETRY_WAIT"
-                                    if retryable_failure
-                                    else "FAILED_LOCKED"
-                                ),
+                                "cache_state": failure_cache_state,
                                 "in_progress": False,
                                 "focus_section_missing": False,
                                 "missing_focus_sections": [],

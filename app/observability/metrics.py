@@ -182,6 +182,27 @@ AI_COACH_REQUEST_TOTAL = Counter(
     ["cache_state", "mode"],
 )
 
+AI_COACH_FAILED_LOCKED_CACHE_ENTRIES = Gauge(
+    "ai_coach_failed_locked_cache_entries",
+    "Last successfully observed Coach FAILED_LOCKED cache rows by bounded failure reason.",
+    ["failure_reason"],
+)
+
+AI_COACH_FAILED_LOCKED_CACHE_POLL_SUCCESS = Gauge(
+    "ai_coach_failed_locked_cache_poll_success",
+    "Whether the most recent Coach FAILED_LOCKED cache backlog poll succeeded.",
+)
+
+AI_COACH_FAILED_LOCKED_CACHE_POLL_LAST_SUCCESS_TIMESTAMP_SECONDS = Gauge(
+    "ai_coach_failed_locked_cache_poll_last_success_timestamp_seconds",
+    "Unix timestamp of the last successful Coach FAILED_LOCKED cache backlog poll.",
+)
+
+AI_COACH_FAILED_LOCKED_CACHE_POLL_ERRORS_TOTAL = Counter(
+    "ai_coach_failed_locked_cache_poll_errors_total",
+    "Failed Coach FAILED_LOCKED cache backlog polls.",
+)
+
 AI_COACH_PAYLOAD_COMPRESSION_TOTAL = Counter(
     "ai_coach_payload_compression_total",
     "Coach payload compression invocations (B-PR effect tracking).",

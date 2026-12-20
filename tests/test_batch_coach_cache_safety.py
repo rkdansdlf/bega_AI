@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -952,3 +953,91 @@ def test_coach_cache_prompt_version_guard() -> None:
         batch_script.COACH_CACHE_PROMPT_VERSION
         is app.core.coach_cache_contract.COACH_CACHE_PROMPT_VERSION
     )
+
+
+def test_failed_cache_recovery_is_disabled_by_default(monkeypatch) -> None:
+    from app.config import Settings
+
+    monkeypatch.delenv("COACH_FAILED_RECOVERY_ENABLED", raising=False)
+    monkeypatch.delenv("COACH_FAILED_RECOVERY_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("COACH_FAILED_RECOVERY_COOLDOWN_SECONDS", raising=False)
+    monkeypatch.delenv("COACH_FAILED_RECOVERY_MAX_ROWS_PER_CYCLE", raising=False)
+    settings = Settings(_env_file=None)
+
+    assert settings.coach_failed_recovery_enabled is False
+    assert settings.coach_failed_recovery_interval_seconds == 1800
+    assert settings.coach_failed_recovery_cooldown_seconds == 3600
+    assert settings.coach_failed_recovery_max_rows_per_cycle == 50
+
+
+@pytest.mark.asyncio
+async def test_failed_cache_recovery_limits_deletion_to_cooldown_retryable_rows(
+    monkeypatch,
+) -> None:
+    from app import deps
+    from app.routers.coach import (
+        COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+        COACH_STREAM_CANCELLED_ERROR_CODE,
+        RETRYABLE_CACHE_ERROR_CODES,
+    )
+
+    class StopAfterOneCycle(Exception):
+        pass
+
+    class RecoveryConnection:
+        def __init__(self) -> None:
+            self.query = ""
+            self.params: tuple[object, ...] = ()
+            self.committed = False
+
+        async def execute(self, query: str, params: tuple[object, ...]) -> FakeCursor:
+            self.query = query
+            self.params = params
+            return FakeCursor(rows=[("failed-cache-key",)])
+
+        async def commit(self) -> None:
+            self.committed = True
+
+    connection = RecoveryConnection()
+
+    class RecoveryPool:
+        @contextlib.asynccontextmanager
+        async def connection(self):
+            yield connection
+
+    settings = SimpleNamespace(
+        coach_failed_recovery_interval_seconds=1800,
+        coach_failed_recovery_cooldown_seconds=3600,
+        coach_failed_recovery_max_rows_per_cycle=50,
+    )
+    sleep_calls = 0
+
+    async def stop_after_one_cycle(seconds: int) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls > 1:
+            raise StopAfterOneCycle
+
+    monkeypatch.setattr(deps, "get_settings", lambda: settings)
+    monkeypatch.setattr(deps, "get_connection_pool", lambda: RecoveryPool())
+    monkeypatch.setattr(deps.asyncio, "sleep", stop_after_one_cycle)
+
+    with pytest.raises(StopAfterOneCycle):
+        await deps._coach_failed_cache_recovery_loop()
+
+    normalized_query = " ".join(connection.query.split())
+    assert "status = 'FAILED'" in normalized_query
+    assert "LOWER(REGEXP_REPLACE( COALESCE(error_code, '')," in normalized_query
+    assert "'^[[:space:]]+|[[:space:]]+$', '', 'g' )) = ANY(%s)" in normalized_query
+    assert "attempt_count >= %s" in normalized_query
+    assert "updated_at < now() - make_interval(secs => %s)" in normalized_query
+    assert "ORDER BY updated_at ASC" in normalized_query
+    assert "LIMIT %s FOR UPDATE SKIP LOCKED" in normalized_query
+    assert "RETURNING cache_key" in normalized_query
+    assert connection.params == (
+        sorted(RETRYABLE_CACHE_ERROR_CODES - {COACH_STREAM_CANCELLED_ERROR_CODE}),
+        COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+        3600,
+        50,
+    )
+    assert connection.committed is True

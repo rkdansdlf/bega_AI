@@ -1871,6 +1871,11 @@ async def _async_main_impl(args: argparse.Namespace) -> int:
     cache_state_filter = parse_cache_state_filter(args.cache_state_filter)
     question_override = parse_question_override(args.question_override)
 
+    failed_cache_keys = load_failed_cache_keys(args.retry_failures_from_report)
+    if args.retry_failures_from_report is not None and not failed_cache_keys:
+        print("No failed cache keys in the report. Nothing to retry.")
+        return 0
+
     if (
         league_type in POSTSEASON_LEAGUE_TYPES
         and not args.allow_postseason_stage_mismatch
@@ -1888,7 +1893,6 @@ async def _async_main_impl(args: argparse.Namespace) -> int:
         order=target_order,
         status_bucket_filter=status_bucket_filter,
     )
-    failed_cache_keys = load_failed_cache_keys(args.retry_failures_from_report)
     if failed_cache_keys:
         targets = [
             target for target in targets if target.cache_key in failed_cache_keys

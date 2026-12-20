@@ -108,6 +108,7 @@ def _lifespan_settings(*, ingest_worker_enabled: bool) -> SimpleNamespace:
     return SimpleNamespace(
         coach_failed_recovery_enabled=False,
         ingest_worker_enabled=ingest_worker_enabled,
+        metrics_enabled=True,
     )
 
 

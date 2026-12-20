@@ -24,6 +24,29 @@ from tests.coach_test_support import (
 )
 
 
+def _extract_sse_event_payloads(sse_text):
+    events = []
+    event_name = "message"
+    data_lines = []
+    for line in sse_text.splitlines():
+        if not line:
+            if data_lines:
+                raw_data = "\n".join(data_lines)
+                if raw_data != "[DONE]":
+                    events.append((event_name, json.loads(raw_data)))
+            event_name = "message"
+            data_lines = []
+        elif line.startswith("event:"):
+            event_name = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line.split(":", 1)[1].strip())
+    if data_lines:
+        raw_data = "\n".join(data_lines)
+        if raw_data != "[DONE]":
+            events.append((event_name, json.loads(raw_data)))
+    return events
+
+
 def test_assess_game_evidence_requires_summary_for_review_only():
     from app.routers import coach as coach_router
 
@@ -179,10 +202,251 @@ def test_llm_skip_metric_increments_from_stream_meta():
             "data_quality": "sufficient",
             "supported_fact_count": 0,
         },
-        game_id="20260405LGKT0",
+        game_id="coach-contract-test-game",
     )
 
     assert metric._value.get() == before + 1
+
+
+@pytest.mark.asyncio
+async def test_endpoint_stream_cached_failed_locked_records_metric_and_meta(
+    monkeypatch,
+):
+    from app.observability.metrics import AI_COACH_REQUEST_TOTAL
+    from app.routers import coach as coach_router
+
+    evidence = _build_game_evidence(
+        game_row_found=True,
+        season_year=2026,
+        season_id=266,
+        game_id="20260405LGKT0",
+        game_date="2026-04-05",
+        game_status="SCHEDULED",
+        game_status_bucket="SCHEDULED",
+        league_type_code=0,
+        home_score=None,
+        away_score=None,
+        summary_items=["synthetic test fixture summary"],
+    )
+    agent = _install_coach_endpoint_cache_hit(monkeypatch, evidence)
+
+    async def claim_locked_cache(**kwargs):
+        return (
+            "FAILED_LOCKED",
+            None,
+            "synthetic cache failure",
+            coach_router.COACH_INTERNAL_ERROR_CODE,
+            3,
+        )
+
+    monkeypatch.setattr(coach_router, "_claim_cache_generation", claim_locked_cache)
+    metric = AI_COACH_REQUEST_TOTAL.labels(
+        cache_state="FAILED_LOCKED",
+        mode=coach_router.COACH_REQUEST_MODE_MANUAL,
+    )
+    before = metric._value.get()
+
+    response = await coach_router.analyze_team(
+        coach_router.AnalyzeRequest(
+            home_team_id="LG",
+            away_team_id="KT",
+            game_id="coach-contract-test-game",
+            request_mode=coach_router.COACH_REQUEST_MODE_MANUAL,
+            analysis_type=coach_router.COACH_ANALYSIS_TYPE_PREVIEW,
+            league_context={
+                "season": 266,
+                "season_year": 2026,
+                "game_date": "2026-04-05",
+                "league_type": "REGULAR",
+                "league_type_code": 0,
+            },
+        ),
+        agent,
+        None,
+        None,
+    )
+
+    sse_text = await _collect_sse_text(response)
+    meta_events = _extract_sse_meta_events(sse_text)
+
+    assert meta_events[-1]["cache_state"] == "FAILED_LOCKED"
+    assert metric._value.get() == before + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_version", [1, 2])
+@pytest.mark.parametrize(
+    ("failure", "expected_cache_state"),
+    [
+        (RuntimeError("synthetic generation failure"), "FAILED_LOCKED"),
+        (TimeoutError("synthetic generation timeout"), "FAILED_RETRY_WAIT"),
+    ],
+)
+async def test_endpoint_stream_generation_failure_records_metric_and_meta(
+    monkeypatch, event_version, failure, expected_cache_state
+):
+    from app.observability.metrics import AI_COACH_REQUEST_TOTAL
+    from app.routers import coach as coach_router
+
+    evidence = _build_game_evidence(
+        game_row_found=True,
+        season_year=2026,
+        season_id=266,
+        game_id="coach-contract-test-game",
+        game_date="2026-04-05",
+        game_status="SCHEDULED",
+        game_status_bucket="SCHEDULED",
+        league_type_code=0,
+        home_score=None,
+        away_score=None,
+        summary_items=["synthetic test fixture summary"],
+    )
+    agent = _install_coach_endpoint_cache_hit(monkeypatch, evidence)
+
+    async def claim_generation(**kwargs):
+        return "MISS_GENERATE", None, None, None, 1
+
+    async def fetch_tool_data(*args, **kwargs):
+        return {}
+
+    def fail_fact_sheet_names(*args, **kwargs):
+        raise failure
+
+    async def store_failure(**kwargs):
+        return {"outcome": "updated"}
+
+    monkeypatch.setattr(coach_router, "_claim_cache_generation", claim_generation)
+    monkeypatch.setattr(coach_router, "_execute_coach_tools_parallel", fetch_tool_data)
+    monkeypatch.setattr(
+        coach_router, "_collect_allowed_entity_names", fail_fact_sheet_names
+    )
+    monkeypatch.setattr(coach_router, "_store_failed_cache", store_failure)
+    metric = AI_COACH_REQUEST_TOTAL.labels(
+        cache_state=expected_cache_state,
+        mode=coach_router.COACH_REQUEST_MODE_MANUAL,
+    )
+    before = metric._value.get()
+
+    response = await coach_router.analyze_team(
+        coach_router.AnalyzeRequest(
+            home_team_id="LG",
+            away_team_id="KT",
+            game_id="coach-contract-test-game",
+            request_mode=coach_router.COACH_REQUEST_MODE_MANUAL,
+            analysis_type=coach_router.COACH_ANALYSIS_TYPE_PREVIEW,
+            league_context={
+                "season": 266,
+                "season_year": 2026,
+                "game_date": "2026-04-05",
+                "league_type": "REGULAR",
+                "league_type_code": 0,
+            },
+        ),
+        agent,
+        None,
+        None,
+        event_version_header=str(event_version),
+    )
+
+    sse_text = await _collect_sse_text(response)
+    if event_version == 1:
+        meta_events = _extract_sse_meta_events(sse_text)
+    else:
+        v2_events = [
+            json.loads(line.partition(":")[2].strip())
+            for line in sse_text.splitlines()
+            if line.startswith("data: {")
+        ]
+        meta_events = [
+            event["data"] for event in v2_events if event.get("type") == "coach.meta"
+        ]
+
+    assert meta_events[-1]["cache_state"] == expected_cache_state
+    assert "분석 자료를 조회하고 있습니다..." in sse_text
+    assert "데이터 조회 완료" in sse_text
+    status_event = "event: status" if event_version == 1 else "event: coach.status"
+    meta_event = "event: meta" if event_version == 1 else "event: coach.meta"
+    assert status_event in sse_text
+    stream_events = _extract_sse_event_payloads(sse_text)
+    if event_version == 1:
+        status_values = [
+            payload.get("status")
+            for name, payload in stream_events
+            if name == "status" and isinstance(payload.get("status"), str)
+        ]
+    else:
+        status_values = [
+            payload.get("data", {}).get("status")
+            for name, payload in stream_events
+            if name == "coach.status"
+        ]
+    assert status_values[-2:] == [
+        "분석 자료를 조회하고 있습니다...",
+        "데이터 조회 완료",
+    ]
+    assert (
+        sse_text.index("분석 자료를 조회하고 있습니다...")
+        < sse_text.index("데이터 조회 완료")
+        < sse_text.index(meta_event)
+    )
+    assert "AI_STREAM_CONTRACT_VIOLATION" not in sse_text
+    assert "event: error" in sse_text or "event: stream.error" in sse_text
+    assert metric._value.get() == before + 1
+
+
+def test_coach_failure_outcome_metric_counts_retry_and_locked_states_once():
+    from time import perf_counter
+
+    from app.observability.metrics import AI_COACH_REQUEST_TOTAL
+    from app.routers import coach as coach_router
+
+    for retryable_failure, expected_cache_state in (
+        (True, "FAILED_RETRY_WAIT"),
+        (False, "FAILED_LOCKED"),
+    ):
+        metric = AI_COACH_REQUEST_TOTAL.labels(
+            cache_state=expected_cache_state,
+            mode=coach_router.COACH_REQUEST_MODE_MANUAL,
+        )
+        before = metric._value.get()
+
+        actual_cache_state = coach_router._emit_coach_failure_outcome(
+            logging.getLogger(__name__),
+            tracker=coach_router._CoachLatencyTracker(request_started=perf_counter()),
+            cache_key="contract-test-cache-key",
+            game_id="contract-test-game",
+            request_mode=coach_router.COACH_REQUEST_MODE_MANUAL,
+            game_status_bucket="SCHEDULED",
+            retryable_failure=retryable_failure,
+            preview_enabled=False,
+            cache_enabled=True,
+        )
+
+        assert actual_cache_state == expected_cache_state
+        assert metric._value.get() == before + 1
+
+
+def test_coach_failure_outcome_preserves_slow_path_classification(caplog):
+    from time import perf_counter
+
+    from app.routers import coach as coach_router
+
+    with caplog.at_level(logging.INFO):
+        coach_router._emit_coach_failure_outcome(
+            logging.getLogger(__name__),
+            tracker=coach_router._CoachLatencyTracker(request_started=perf_counter()),
+            cache_key="contract-test-cache-key",
+            game_id="contract-test-game",
+            request_mode=coach_router.COACH_REQUEST_MODE_MANUAL,
+            game_status_bucket="SCHEDULED",
+            retryable_failure=True,
+            preview_enabled=False,
+            cache_enabled=True,
+            fast_path=False,
+        )
+
+    assert "[CoachLatency]" in caplog.text
+    assert "fast_path=False" in caplog.text
 
 
 def test_coach_llm_smoke_script_dry_run_does_not_print_secret():

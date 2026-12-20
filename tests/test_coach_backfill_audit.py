@@ -772,6 +772,7 @@ def test_resolve_default_internal_api_key_prefers_service_local_env(
 ):
     from scripts import coach_backfill_audit
 
+    monkeypatch.delenv("BEGA_EXPLICIT_ENV_ONLY", raising=False)
     service_root = tmp_path / "bega_AI"
     service_root.mkdir()
     (service_root / ".env").write_text(
