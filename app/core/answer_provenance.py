@@ -80,5 +80,14 @@ def fill_db_answer_sources(result: Mapping[str, Any]) -> dict[str, Any]:
                 if len(identifiers) == 5:
                     break
     if identifiers:
-        payload["answer_sources"] = identifiers
+        payload["answer_sources"] = [
+            {
+                "source_tier": "db",
+                "title": None,
+                "source_name": identifier,
+                "url": None,
+                "published_at": None,
+            }
+            for identifier in identifiers
+        ]
     return payload
