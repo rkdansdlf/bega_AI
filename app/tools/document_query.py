@@ -17,6 +17,7 @@ from ..core.embeddings import async_embed_query
 from ..core.exceptions import DBRetrievalError
 from ..core.embedding_generations import STORE_GENERATIONS, generation_filter_sql
 from ..core.oracle_rag import is_oracle_rag_connection, oracle_exact_document_search
+from ..core.rag_storage import resolve_embedding_model
 from ..core.retrieval import (
     execute_with_index_status_fallback,
     rag_chunks_has_index_status,
@@ -451,6 +452,11 @@ class DocumentQueryTool:
                 keyword=keyword,
                 settings=self.settings,
                 intent="",
+                embedding_model=(
+                    resolve_embedding_model(self.settings)
+                    if getattr(self.settings, "embed_provider", None)
+                    else None
+                ),
             )
             return self._filter_document_sources(results)
         except DBRetrievalError as exc:

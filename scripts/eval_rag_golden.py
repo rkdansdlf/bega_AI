@@ -48,6 +48,7 @@ def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
 async def _live_retrieval(cases: List[rm.RetrievalCase]) -> Dict[str, list]:
     from app.config import get_settings
     from app.core.embeddings import async_embed_query
+    from app.core.rag_storage import resolve_embedding_model
     from app.core.retrieval import similarity_search_with_fallback
     from app.deps import get_rag_connection_pool
 
@@ -66,6 +67,11 @@ async def _live_retrieval(cases: List[rm.RetrievalCase]) -> Dict[str, list]:
                     filters=case.filters or None,
                     settings=settings,
                     intent="stats_lookup",
+                    embedding_model=(
+                        resolve_embedding_model(settings)
+                        if getattr(settings, "embed_provider", None)
+                        else None
+                    ),
                 )
             out[case.id] = [
                 {

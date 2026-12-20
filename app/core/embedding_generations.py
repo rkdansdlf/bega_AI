@@ -25,7 +25,9 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+from .retrieval_contract import RetrievalContractViolation
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,8 @@ STORE_GENERATIONS = "generations"
 GENERATION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 # halfvec (used for the ANN expression index) supports up to 4000 dimensions.
 MAX_INDEXED_DIM = 4000
+_KNOWN_EMBED_PROVIDERS = frozenset({"openrouter", "openai", "gemini", "hf", "local"})
+_META_EXPR_SQL = "COALESCE(NULLIF(metadata, '{}'::jsonb), meta, '{}'::jsonb)"
 
 
 class GenerationError(RuntimeError):
@@ -437,6 +441,236 @@ def generation_filter_sql(generation: Optional[Generation]) -> Tuple[str, list]:
         "embedding_model = %s AND embedding_dim = %s AND embedding_version = %s",
         list(generation.signature),
     )
+
+
+def normalize_embedding_model_name(model: Optional[str]) -> str:
+    """Strip a known provider prefix so bare and qualified names compare equal."""
+    if not isinstance(model, str):
+        return ""
+    text = model.strip()
+    if not text:
+        return ""
+    if ":" in text:
+        provider, rest = text.split(":", 1)
+        if provider.lower() in _KNOWN_EMBED_PROVIDERS and rest.strip():
+            return rest.strip()
+    return text
+
+
+def embedding_models_match(left: Optional[str], right: Optional[str]) -> bool:
+    """Return True when two embedding model names refer to the same model."""
+    norm_left = normalize_embedding_model_name(left)
+    norm_right = normalize_embedding_model_name(right)
+    return bool(norm_left and norm_right and norm_left.lower() == norm_right.lower())
+
+
+def parse_meta_embedding_fingerprint(raw: Any) -> Optional[Tuple[str, int, str]]:
+    """Parse ``<model>:<dim>:<index_version>`` from ``meta->>'embedding_fingerprint'``."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    parts = text.rsplit(":", 2)
+    if len(parts) != 3:
+        return None
+    model_part, dim_part, version_part = (part.strip() for part in parts)
+    if not model_part or not version_part:
+        return None
+    try:
+        dim = int(dim_part)
+    except ValueError:
+        return None
+    if not 1 <= dim <= MAX_INDEXED_DIM:
+        return None
+    return (model_part, dim, version_part)
+
+
+def meta_fingerprint_candidates(
+    expected_model: str,
+    expected_dim: int,
+    expected_index_version: str = "rag-v1",
+) -> list[str]:
+    """Return exact candidate ``meta->>'embedding_fingerprint'`` values."""
+    if not isinstance(expected_model, str) or not expected_model.strip():
+        raise GenerationError("expected_model must be a non-empty string")
+    dim = int(expected_dim)
+    if not 1 <= dim <= MAX_INDEXED_DIM:
+        raise GenerationError(f"expected_dim must be 1..{MAX_INDEXED_DIM}")
+    if (
+        not isinstance(expected_index_version, str)
+        or not expected_index_version.strip()
+    ):
+        raise GenerationError("expected_index_version must be a non-empty string")
+    raw_model = expected_model.strip()
+    bare_model = normalize_embedding_model_name(raw_model)
+    version = expected_index_version.strip()
+    candidates: list[str] = []
+    for model_name in (bare_model, raw_model):
+        fp = f"{model_name}:{dim}:{version}"
+        if fp not in candidates:
+            candidates.append(fp)
+    return candidates
+
+
+def verify_query_embedding_compatibility(
+    embedding: Sequence[float],
+    *,
+    query_embedding_model: Optional[str],
+    generation: Optional[Any] = None,
+    expected_model: Optional[str] = None,
+) -> None:
+    """Fail closed when a query vector's model or dimension mismatches its target."""
+    if query_embedding_model is None:
+        return
+    if generation is not None:
+        sig = getattr(generation, "signature", None)
+        target_model = getattr(generation, "embedding_model", None) or (
+            sig[0] if sig else None
+        )
+        target_dim = getattr(generation, "embedding_dim", None) or (
+            sig[1] if sig and len(sig) > 1 else None
+        )
+    else:
+        target_model = expected_model
+        target_dim = None
+    if target_model and not embedding_models_match(
+        query_embedding_model, str(target_model)
+    ):
+        raise RetrievalContractViolation(
+            f"Query embedding model {query_embedding_model!r} does not match "
+            f"active target model {target_model!r}"
+        )
+    if (
+        generation is not None
+        and target_dim is not None
+        and len(embedding) != int(target_dim)
+    ):
+        raise RetrievalContractViolation(
+            f"Query embedding dimension {len(embedding)} does not match "
+            f"active generation dimension {int(target_dim)}"
+        )
+
+
+async def audit_inline_stamp_coverage(conn: Any) -> Dict[str, Any]:
+    """Summarize the 4-quadrant overlap between meta fingerprints and columns."""
+    has_meta = f"NULLIF(BTRIM({_META_EXPR_SQL}->>'embedding_fingerprint'), '') IS NOT NULL"
+    has_col = (
+        "(embedding_model IS NOT NULL AND embedding_dim IS NOT NULL "
+        "AND embedding_version IS NOT NULL)"
+    )
+    cur = await conn.execute(
+        f"""
+        SELECT
+            count(*) AS total,
+            count(*) FILTER (WHERE ({has_meta}) AND NOT ({has_col})) AS meta_only,
+            count(*) FILTER (WHERE NOT ({has_meta}) AND ({has_col})) AS column_only,
+            count(*) FILTER (WHERE ({has_meta}) AND ({has_col})) AS both,
+            count(*) FILTER (WHERE NOT ({has_meta}) AND NOT ({has_col})) AS neither
+        FROM rag_chunks
+        WHERE COALESCE(is_active, true) = true
+          AND embedding IS NOT NULL
+        """
+    )
+    total, meta_only, column_only, both, neither = (
+        int(v) for v in await cur.fetchone()
+    )
+    return {
+        "total": total,
+        "meta_only": meta_only,
+        "column_only": column_only,
+        "both": both,
+        "neither": neither,
+    }
+
+
+async def backfill_column_stamps_from_meta(
+    conn: Any,
+    *,
+    expected_model: str,
+    expected_dim: int,
+    target_version: int = 2,
+    expected_index_version: str = "rag-v1",
+    batch_size: int = 5000,
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """Promote verified ``meta->>'embedding_fingerprint'`` stamps into columns.
+
+    Rows lacking a matching fingerprint or whose stored ``vector_dims(embedding)``
+    differs from ``expected_dim`` are never guessed or modified.
+    """
+    candidates = meta_fingerprint_candidates(
+        expected_model, expected_dim, expected_index_version
+    )
+    dim = int(expected_dim)
+    version = int(target_version)
+    if version < 1:
+        raise GenerationError("target_version must be >= 1")
+    where_sql = (
+        "COALESCE(is_active, true) = true "
+        "AND embedding IS NOT NULL "
+        "AND vector_dims(embedding) = %s "
+        "AND (embedding_model IS NULL OR embedding_dim IS NULL OR embedding_version IS NULL) "
+        f"AND {_META_EXPR_SQL}->>'embedding_fingerprint' = ANY(%s)"
+    )
+    if dry_run:
+        cur = await conn.execute(
+            f"SELECT count(*) FROM rag_chunks WHERE {where_sql}",
+            (dim, candidates),
+        )
+        matched = int((await cur.fetchone())[0])
+        return {
+            "dry_run": True,
+            "expected_model": expected_model,
+            "expected_dim": dim,
+            "target_version": version,
+            "fingerprints": candidates,
+            "candidates": matched,
+            "updated": 0,
+            "batches": 0,
+        }
+    updated = batches = 0
+    last_id = 0
+    limit = max(1, int(batch_size))
+    while True:
+        cur = await conn.execute(
+            f"""
+            WITH batch AS (
+                SELECT id
+                FROM rag_chunks
+                WHERE {where_sql}
+                  AND id > %s
+                ORDER BY id
+                LIMIT %s
+                FOR UPDATE SKIP LOCKED
+            ), upd AS (
+                UPDATE rag_chunks r
+                SET embedding_model = %s,
+                    embedding_dim = %s,
+                    embedding_version = %s
+                FROM batch b
+                WHERE r.id = b.id
+                RETURNING 1
+            )
+            SELECT (SELECT max(id) FROM batch), (SELECT count(*) FROM upd)
+            """,
+            (dim, candidates, last_id, limit, expected_model, dim, version),
+        )
+        max_id, batch_updated = await cur.fetchone()
+        if max_id is None:
+            break
+        last_id = int(max_id)
+        updated += int(batch_updated)
+        batches += 1
+    return {
+        "dry_run": False,
+        "expected_model": expected_model,
+        "expected_dim": dim,
+        "target_version": version,
+        "fingerprints": candidates,
+        "updated": updated,
+        "batches": batches,
+    }
 
 
 # ─── physical store operations (migration 009) ───────────────────────────────
