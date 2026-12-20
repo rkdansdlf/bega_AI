@@ -299,10 +299,16 @@ FastAPI 애플리케이션 (8001)
 **Docker Compose 사용:**
 
 AI 서비스는 단독 공개 컨테이너가 아니라 monorepo 통합 스택의 일부입니다.
-저장소 루트의 `docker-compose.local.yml`을 사용하고, `AI_DB_SCHEMA_MODE=managed`로
+저장소 루트의 `docker-compose.local.yml`을 사용하세요. Compose의 AI 서비스는
+`LOCAL_AI_DB_SCHEMA_MODE`를 읽으며 기본값은 `managed`입니다. 새 DB volume에서 AI를
 시작하기 전에 `bega_AI/app/db/schema.sql`, `bega_AI/scripts/migrate_ai_runtime_schema.sh`,
 `bega_AI/scripts/validate_ai_runtime_schema.py` 순서로 로컬 DB를 준비하세요.
 통합 스택 실행과 포트는 [`../docs/PORTS.md`](../docs/PORTS.md)를 참고하세요.
+
+루트 `.env`의 `PGVECTOR_URL`을 로컬 Backend와 AI의 읽기 전용 야구 데이터 경로로
+사용하려면 저장소 루트에서 `python3 scripts/local_docker_stack.py`로 시작하세요.
+이 런처는 Spring용 JDBC URL과 AI용 PostgreSQL URL을 분리해 전달합니다. 일반
+`docker compose -f docker-compose.local.yml up`은 격리된 로컬 PostgreSQL을 사용합니다.
 
 ----------
 
@@ -338,7 +344,10 @@ PYTHONPATH=. .venv/bin/python scripts/smoke_chatbot.py \
 ### Python 3.14 신기능 적용 정책
 
 - 기본 런타임 정책은 **Python 3.14 단일 지원**입니다.
-- Free-threaded(PEP 703), `concurrent.interpreters`, t-string(PEP 750), PEP 758 무괄호 `except` 문법은 운영 경로에 즉시 적용하지 않고 단계적으로 검증합니다.
+- 저장소의 기본 Docker 이미지와 로컬 런타임은 GIL이 활성화된 표준 빌드를 사용합니다. free-threaded 실험 이미지는 제거했으며 운영 기준으로 채택하지 않았습니다.
+- ingest subinterpreter 엔진은 제거했습니다. 로컬과 Docker 런타임 모두 현재 `pydantic_core` 확장이 subinterpreter에서 로드되지 않아 thread 엔진으로 fallback됐습니다.
+- t-string(PEP 750)과 PEP 758 무괄호 `except` 문법은 런타임에서 지원되지만 현재 코드에 채택하지 않습니다.
+- 2026-12-16 감사: 로컬 Python 3.14.10과 재빌드한 AI 서비스 Python 3.14.11 모두 GIL 활성화입니다. 두 런타임의 PEP 750/758 probe와 기능 사용 횟수는 일치했습니다(스캔 파일 수: 로컬 196, 컨테이너 194). free-threaded 및 subinterpreter 실험은 채택하지 않았고, AI `/ready`는 모든 구성 요소 `UP`을 반환했습니다.
 - 코드 스타일은 기존 `except (TypeError, ValueError):` 형태를 유지합니다.
 
 #### 1) 3.14 기능 감사 리포트 생성
@@ -362,6 +371,7 @@ PYTHONPATH=. .venv/bin/python scripts/smoke_chatbot_quality.py \
 ```
 
 `--summary-output`에는 endpoint 별 `p50/p95/p99`, `error_rate`, `timeout_rate`가 포함됩니다.
+CI `AI Smoke Regression` QA 요약에는 `regulations_20`, `llm_canary_20`, `regmix_100`, `coach` 단계별 실행 시간(초)도 포함되어 다음 실행에서 병목 단계를 비교할 수 있습니다.
 
 두 번 이상 실행한 summary 결과를 baseline으로 고정하려면:
 
@@ -386,17 +396,16 @@ PYTHONPATH=. .venv/bin/python scripts/evaluate_smoke_candidate.py \
 - timeout_rate 증가가 0.5%p 초과면 실패
 - 메모리 기준(`--baseline-memory-mb`, `--candidate-memory-mb`)을 넣었을 때 10% 초과 증가면 실패
 
-#### 3) ingest 전처리 병렬 엔진 실험
+#### 3) ingest 전처리
 
 ```bash
 PYTHONPATH=. .venv/bin/python scripts/ingest_from_kbo.py \
   --tables player_season_batting player_season_pitching \
-  --parallel-engine subinterp \
+  --parallel-engine thread \
   --workers 4
 ```
 
-- `--parallel-engine`: `thread|subinterp` (기본 `thread`)
-- `subinterp` 실행 실패 시 자동으로 `thread`로 fallback 됩니다.
+- `--parallel-engine`은 현재 `thread`만 지원합니다.
 
 검증 대상:
 - `GET /health`
@@ -482,8 +491,17 @@ PYTHONPATH=. .venv/bin/python scripts/batch_coach_matchup_cache.py \
 
 - `cache_state` 값이 `PENDING_WAIT`이면서 `in_progress=true`인 응답은 정상 대기 응답
 - `cache_state`가 `PENDING_WAIT`이면서 `in_progress=false`, `cached=true`라면 대기 종료 후 결과 반영 완료
-- `cache_state=FAILED_LOCKED`는 런타임 자동 복구를 금지하고 수동 배치 필요
+- `cache_state=FAILED_LOCKED`는 기본 설정에서 잠긴 상태로 유지됩니다. `COACH_FAILED_RECOVERY_ENABLED=true`는 재시도 가능 코드에 쿨다운과 사이클 상한을 적용해 캐시를 해제합니다. 런타임에서 즉시 재생성 가능한 `stream_cancelled`는 제외합니다. 실제 재생성은 다음 분석 요청에서 일어납니다. [복구 경로와 주의 사항](docs/coach-failed-cache-recovery.md)을 확인하세요.
 - 재기동 직후 대표 게임 1건 기준으로 `cached`가 즉시 `true`로 돌아오면 재생성 없는 상태로 판단
+
+Prometheus의 `CoachFailedLockedCacheBacklogDetected`는 backlog가 5분 지속되면 경고하고,
+poll 실패와 3분 이상 지난 스냅샷도 각각 경고합니다. 알림을 받으면
+`ai_coach_failed_locked_cache_entries`의 제한된 `failure_reason`과 poll 상태를 먼저 확인한 뒤,
+원인 해소 후 승인된 운영 배치로 복구합니다. 운영 Prometheus 설정은 host Alertmanager를
+대상으로 하지만, host 수신 경로의 실제 전달 검증은 별도 운영 점검 항목입니다.
+매 60초 backlog 집계는 `coach_analysis_cache`의 실패 행만 읽도록 부분 인덱스를 사용합니다.
+managed DB에는 배포 전에 `scripts/migrate_ai_runtime_schema.sh`의 `011` 마이그레이션을 적용하세요.
+실패 사유별 점검과 복구 경로는 [Coach 캐시 실패 대응](docs/coach-failed-cache-recovery.md)을 참고하세요.
 
 ----------
 
@@ -562,14 +580,20 @@ SSE v2가 필요하면 `X-AI-Event-Version: 2`를 전송합니다. 버전 협상
 
 ### cURL 예시
 
+내부 API 호출에는 로컬에 설정한 `AI_INTERNAL_TOKEN`이 필요합니다.
+운영에서는 Backend BFF를 통해 호출합니다.
+
 ```bash
 # 채팅 완성 요청
 curl -X POST http://localhost:8001/ai/chat/completion \
+  -H "X-Internal-Api-Key: ${AI_INTERNAL_TOKEN:?set local token}" \
   -H "Content-Type: application/json" \
   -d '{"question":"2024년 LG에서 OPS가 가장 높은 선수 5명 알려줘"}'
 
-# 검색
-curl "http://localhost:8001/search/?q=김도영&limit=5"
+# 내부 검색 진단
+curl --get http://localhost:8001/ai/search/ \
+  -H "X-Internal-Api-Key: ${AI_INTERNAL_TOKEN:?set local token}" \
+  --data-urlencode 'q=야구 규정' --data-urlencode 'limit=5'
 
 # 헬스 체크
 curl http://localhost:8001/health
@@ -645,11 +669,9 @@ BEGA AI 서비스의 RAG(검색 증강 생성) 파이프라인은 다음 4단계
 
 ### 스키마 설정
 
-`app/db/schema.sql` 파일을 사용하여 `rag_chunks` 테이블을 생성합니다:
-
-```bash
-psql $POSTGRES_DB_URL -f app/db/schema.sql
-```
+새 로컬 DB는 아래 [로컬 통합 Docker Compose](#로컬-통합-docker-compose) 절차에 따라
+`app/db/schema.sql`, 런타임 마이그레이션, 스키마 검증 순서로 준비합니다.
+운영 DB에는 배포 절차의 승인된 migration role을 사용하세요.
 
 ### 초기 데이터 수집
 
@@ -713,7 +735,7 @@ export AI_DB_SCHEMA_MODE=managed
 
 ```bash
 # monorepo 루트에서
-AI_DB_SCHEMA_MODE=managed LOCAL_EMBED_PROVIDER=local \
+LOCAL_AI_DB_SCHEMA_MODE=managed LOCAL_EMBED_PROVIDER=local \
   docker compose --env-file /dev/null -f docker-compose.local.yml up -d postgres redis
 
 docker compose --env-file /dev/null -f docker-compose.local.yml exec -T postgres \
@@ -725,7 +747,7 @@ PYTHONPATH=./bega_AI \
 AI_SCHEMA_DB_URL=postgresql://postgres:postgres@localhost:55437/bega_backend \
   ./bega_AI/.venv/bin/python bega_AI/scripts/validate_ai_runtime_schema.py
 
-AI_DB_SCHEMA_MODE=managed LOCAL_EMBED_PROVIDER=local \
+LOCAL_AI_DB_SCHEMA_MODE=managed LOCAL_EMBED_PROVIDER=local \
   docker compose --env-file /dev/null -f docker-compose.local.yml up -d ai-chatbot backend frontend
 ```
 
@@ -738,6 +760,15 @@ managed 모드는 시작 시 DDL을 수행하지 않습니다. 빈 RAG corpus는
 유지합니다. 내부 승인 데이터나 운영자 제공 데이터가 준비되기 전까지 임의 사실을 넣어
 readiness를 통과시키지 마세요.
 
+### 2026-12-16 로컬 통합 확인
+
+- disposable PostgreSQL 16 + pgvector DB에서 RAG lifecycle, 물리 embedding generation 공존/롤백, Coach cache metrics 통합 테스트 28건 통과, `validate_ai_runtime_schema.py`는 `AI_SCHEMA_CONTRACT_OK`를 반환했습니다.
+- Docker AI는 `AI_DB_SCHEMA_MODE=managed`, `EMBED_PROVIDER=local`로 기동했습니다. 저장소의 정적 지표 설명 문서를 공식 ingest 경로로 24개 청크 적재한 뒤 `/health`와 `/ready`가 모두 200이고 readiness 구성 요소가 모두 `UP`인 것을 확인했습니다. 적재 전 `RAG_CORPUS_EMPTY`가 503으로 보고된 동작도 유지됩니다.
+- 같은 Compose 스택에서 프론트 `/home`은 200, 백엔드 홈 bootstrap은 경기일 3건과 실패/타임아웃 섹션 0건, 비시즌 날짜는 경기 0건을 반환했습니다.
+- 공식 로컬 Docker 런처로 루트 `.env`의 `PGVECTOR_URL`을 Backend와 AI에 읽기 전용으로 연결했습니다. AI pool의 `SELECT 1`은 `default_transaction_read_only=on`으로 통과했고, 프론트 Vite 프록시의 `/api/matches/bounds`는 `hasData=true`, 경기 범위 `1982-03-28`–`2026-11-11`을 반환했습니다. Backend readiness HTTP 200, AI `/ready` `UP`, 프론트 HTTP 200을 확인했습니다.
+- Canonical Guard `outside_regression` 로컬 읽기 전용 프로파일은 720개 operation에 14.17초가 걸렸습니다. `team_summary` p95는 43.5–45 ms, `team_advanced_metrics`는 31.8–34.3 ms, `team_last_game_date`는 12.4–12.6 ms였습니다. GitHub Actions가 쓰는 별도 비밀 DB 경로에서의 실제 nightly 시간은 아직 측정되지 않았습니다.
+- Nightly JSON과 GitHub 단계 요약에는 모드별 지연 분포와 가장 느린 호출 10개의 연산·연도·팀을 기록합니다. 이 정보로 지연이 집중되는 사례를 확인할 수 있습니다.
+
 ### 성능 최적화
 
 -   **캐싱:** 빈번한 쿼리 결과를 캐싱
@@ -749,14 +780,18 @@ readiness를 통과시키지 마세요.
 
 ### 프로덕션 체크리스트
 
--   [ ] 환경 변수 보안 설정
--   [ ] SSL 인증서 설치 (Let's Encrypt)
--   [ ] pgvector 인덱스 최적화
--   [ ] API 레이트 리미팅 설정
--   [ ] 로그 로테이션 설정
--   [ ] 백업 전략 수립
--   [ ] 모니터링 알림 설정
--   [ ] SSE 타임아웃 튜닝
+-   [x] 운영 ingress TLS 구성: Cloudflare Origin 인증서를 Caddy가 사용하며, host 인증서 파일은 release preflight에서 확인
+-   [x] 컨테이너 로그 로테이션: `json-file`, 파일당 10 MiB, 최대 3개
+-   [x] AI HTTP 요청 rate limit: 채팅/Coach/음성/vision/debug별 한도 적용. 기본은 프로세스별이며 전용 Redis 공유 제한을 선택할 수 있음. [설정과 제한 범위](docs/ai-rate-limits.md)
+-   [x] Prometheus 규칙 구성: AI p95, 5xx, queue, 비용 및 Coach `auto_brief`/`manual_detail` `FAILED_LOCKED` 알림 규칙 등록
+-   [x] Coach `FAILED_LOCKED` 자동 복구 경로 구현: 기본 비활성, 운영 env로 opt-in, 쿨다운 및 사이클 상한 적용
+-   [x] 일반 Coach matchup cache (`coach_analysis_cache`)의 `FAILED_LOCKED` backlog를 Prometheus gauge로 노출: metrics가 활성화된 경우 매 60초 기존 분류 로직으로 집계하고, 실패 사유는 allowlist/`unknown`으로 제한하며, 실패 시 마지막 정상 스냅샷·성공 시각을 보존. 다중 AI 프로세스는 Prometheus에서 최근 3분 이내에 성공한 가장 최신 인스턴스의 스냅샷 하나를 선택해 중복 합산을 방지함. poll 실패와 3분 이상 stale 상태도 별도 alert로 감지
+-   [ ] 운영 secret 분리 배포: 중앙 source에서 backend/AI 런타임 파일을 생성하고 host release preflight 통과
+-   [ ] 운영 규모 pgvector HNSW/IVFFlat 파라미터와 대표 쿼리 기준선 실측. [인덱스 보고서](docs/benchmarks/pgvector-index-comparison-20261216.md), [검색 경로 보고서](docs/benchmarks/rag-query-plans-20261216.md), [inline 인덱스 복구 절차](docs/inline-vector-index-recovery.md) 참조
+-   [ ] PostgreSQL/Oracle 운영 백업 및 실제 복원 리허설 확인. [격리 PostgreSQL 리허설과 운영 절차](docs/backup-restore-rehearsal.md)
+-   [ ] Alertmanager 운영 알림 수신 경로를 host에서 확인
+-   [ ] 외부 LLM 기준 p95, timeout, 오류율을 수집해 SSE 타임아웃 값 조정 ([점검 절차](docs/ai-stream-timeouts.md))
+-   [x] 다중 AI 프로세스용 Redis 공유 제한 구현 및 격리 검증. 운영 활성화에는 전용 Redis와 ACL 확인 필요
 -   [x] Coach `auto_brief` 캐시 키(`question_signature="auto"`) 충돌 여부 점검
 -   [x] Coach `auto` 모드 `COACH_BRIEF_MAX_OUTPUT_TOKENS` 적용 여부 점검
 -   [x] 예측 페이지 요청 경로 전환 확인: `/api/predictions/my-vote/*` 미사용, `/api/predictions/my-votes` 사용
@@ -771,7 +806,7 @@ readiness를 통과시키지 마세요.
 
 ### 참고 사항
 
--   **대량 데이터 수집**: `scripts/ingest_from_kbo.py`를 템플릿으로 사용
+-   **내부 데이터 동기화**: 승인된 내부 DB/sync 경로만 사용하며 외부 크롤링이나 야구 API 수집을 추가하지 않습니다. 데이터가 부족하면 `MANUAL_BASEBALL_DATA_REQUIRED`로 운영자 제공 데이터를 요청합니다.
 -   **오프라인 개발**: `EMBED_PROVIDER=local`로 설정하여 API 호출 없이 개발 가능
 -   **SSE 프록시**: 현재 배포의 ingress/proxy 설정에서 버퍼링과 타임아웃을 함께 점검
 -   **임베딩 프로바이더**: 용도에 맞게 OpenRouter, Gemini, OpenAI 중 선택

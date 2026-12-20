@@ -19,7 +19,6 @@ on:
       - 'requirements.txt'
       - 'requirements-dev'
       - 'Dockerfile'
-      - 'Dockerfile.free_threaded'
       - 'pytest.ini'
       - '.github/workflows/ci.yml'
 

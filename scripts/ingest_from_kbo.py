@@ -2627,89 +2627,14 @@ def _prepare_rows_with_thread_engine(
     return [item or [] for item in results]
 
 
-def _run_task_in_new_subinterpreter(task: RowPrepareTask) -> List[Dict[str, Any]]:
-    import concurrent.interpreters as interpreters
-
-    task_payload = {
-        "table_name": task[0],
-        "row": task[1],
-        "source_row_id": task[2],
-        "use_legacy_renderer": task[3],
-        "today_str": task[4],
-    }
-    task_json = json.dumps(task_payload, ensure_ascii=False, default=str)
-    result_queue = interpreters.create_queue()
-    interpreter = interpreters.create()
-    try:
-        interpreter.prepare_main(
-            task_json=task_json,
-            result_queue=result_queue,
-        )
-        interpreter.exec("""
-import json
-from scripts.ingest_from_kbo import _build_chunk_payload_dicts_for_row
-
-try:
-    task = json.loads(task_json)
-    payloads = _build_chunk_payload_dicts_for_row(
-        table_name=task["table_name"],
-        row=task["row"],
-        source_row_id=task["source_row_id"],
-        use_legacy_renderer=task["use_legacy_renderer"],
-        today_str=task["today_str"],
-    )
-    result_queue.put({"ok": True, "payloads": payloads})
-except Exception as exc:  # noqa: BLE001
-    result_queue.put({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-""")
-        result = result_queue.get()
-        if isinstance(result, dict) and result.get("ok"):
-            payloads = result.get("payloads")
-            if isinstance(payloads, list):
-                return payloads
-        raise RuntimeError(
-            str(result.get("error"))
-            if isinstance(result, dict)
-            else "subinterp task failed"
-        )
-    finally:
-        interpreter.close()
-
-
-def _prepare_rows_with_subinterpreter_engine(
-    tasks: Sequence[RowPrepareTask], workers: int
-) -> List[List[Dict[str, Any]]]:
-    if not tasks:
-        return []
-    if workers <= 1:
-        return [_run_task_in_new_subinterpreter(task) for task in tasks]
-
-    results: List[Optional[List[Dict[str, Any]]]] = [None] * len(tasks)
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        future_to_index = {
-            executor.submit(_run_task_in_new_subinterpreter, task): idx
-            for idx, task in enumerate(tasks)
-        }
-        for future in as_completed(future_to_index):
-            idx = future_to_index[future]
-            results[idx] = future.result()
-    return [item or [] for item in results]
-
-
 def _prepare_rows_for_engine(
     tasks: Sequence[RowPrepareTask],
     *,
     parallel_engine: str,
     workers: int,
 ) -> Tuple[List[List[Dict[str, Any]]], str]:
-    if parallel_engine == "subinterp":
-        try:
-            return _prepare_rows_with_subinterpreter_engine(tasks, workers), "subinterp"
-        except Exception as exc:  # noqa: BLE001
-            print(
-                f"[WARN] parallel_engine=subinterp failed ({exc}). Falling back to thread engine."
-            )
-            return _prepare_rows_with_thread_engine(tasks, workers), "thread"
+    if parallel_engine != "thread":
+        raise ValueError("parallel_engine must be 'thread'")
     return _prepare_rows_with_thread_engine(tasks, workers), "thread"
 
 
@@ -3647,9 +3572,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--parallel-engine",
-        choices=("thread", "subinterp"),
+        choices=("thread",),
         default="thread",
-        help="행 전처리 병렬 엔진 선택 (기본 thread). subinterp 실패 시 thread로 자동 fallback.",
+        help="행 전처리 엔진 선택 (현재 thread만 지원).",
     )
     parser.add_argument(
         "--workers",

@@ -22,6 +22,7 @@ jobs:
       TEAM_CODE_CANONICAL_WINDOW_START: "2021"
       TEAM_CODE_CANONICAL_WINDOW_END: "2025"
       TEAM_CODE_OUTSIDE_WINDOW_MODE: dual
+      CANONICAL_GUARD_MATRIX_WORKERS: ${{ vars.CANONICAL_GUARD_MATRIX_WORKERS || '4' }}
       POSTGRES_DB_URL: ${{ secrets.POSTGRES_DB_URL }}
       DB_URL: ${{ secrets.DB_URL }}
       CANONICAL_GUARD_DB_URL_RO: ${{ secrets.CANONICAL_GUARD_DB_URL_RO }}
@@ -38,12 +39,16 @@ jobs:
           cache-dependency-path: requirements.txt
 
       - name: Install dependencies
+        id: install
         run: |
+          trap 'echo "seconds=${SECONDS}" >> "${GITHUB_OUTPUT}"' EXIT
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Run outside-window regression report
+        id: report
         run: |
+          trap 'echo "seconds=${SECONDS}" >> "${GITHUB_OUTPUT}"' EXIT
           if [ -z "${CANONICAL_GUARD_DB_URL_RO}" ]; then
             if [ -n "${POSTGRES_DB_URL}" ]; then
               export CANONICAL_GUARD_DB_URL_RO="${POSTGRES_DB_URL}"
@@ -58,8 +63,16 @@ jobs:
           fi
           python scripts/verify_canonical_transition.py \
             --mode outside_regression \
+            --matrix-workers "${CANONICAL_GUARD_MATRIX_WORKERS}" \
             --no-strict-outside-regression \
             --output outside_window_regression.json
+
+      - name: Summarize timings
+        if: always()
+        env:
+          INSTALL_SECONDS: ${{ steps.install.outputs.seconds }}
+          REPORT_SECONDS: ${{ steps.report.outputs.seconds }}
+        run: python scripts/summarize_canonical_guard_profile.py outside_window_regression.json >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload outside regression report
         if: always()

@@ -1529,6 +1529,91 @@ def _perf_metric_summary(items: List[Dict[str, Any]], key: str) -> Dict[str, Any
     }
 
 
+def _model_usage_metrics(items: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Summarize reported usage estimates, including incomplete responses."""
+    metrics = dict.fromkeys(
+        (
+            "complete",
+            "incomplete",
+            "unknown",
+            "cached",
+            "complete_without_records",
+            "success_records",
+            "failed_records",
+            "unknown_records",
+            "estimated_input_tokens",
+            "estimated_output_tokens",
+        ),
+        0,
+    )
+    for item in items:
+        payload = (
+            _extract_meta_payload(item)
+            if item.get("endpoint") == "/ai/chat/stream"
+            else item.get("sample_response")
+        )
+        if item.get("status_code") != 200 or not isinstance(payload, dict):
+            metrics["unknown"] += 1
+            continue
+        complete = payload.get("model_usage_complete")
+        records = payload.get("model_usage")
+        if not isinstance(complete, bool) or not isinstance(records, list):
+            metrics["unknown"] += 1
+            continue
+        metrics["complete" if complete else "incomplete"] += 1
+        if item.get("cached") is True or payload.get("cached") is True:
+            metrics["cached"] += 1
+        if complete and not records:
+            metrics["complete_without_records"] += 1
+        for record in records:
+            if not isinstance(record, dict):
+                metrics["unknown_records"] += 1
+                continue
+            outcome = record.get("outcome")
+            key = {"success": "success_records", "failed": "failed_records"}.get(
+                outcome if isinstance(outcome, str) else "", "unknown_records"
+            )
+            metrics[key] += 1
+            for field in ("input_tokens", "output_tokens"):
+                value = record.get(field)
+                if type(value) is int and value >= 0:
+                    metrics[f"estimated_{field}"] += value
+    return metrics
+
+
+def _provenance_metrics(items: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Count observable provenance fields without copying source contents."""
+    metrics = {
+        "observed": 0,
+        "unknown": 0,
+        "verified": 0,
+        "verified_with_answer_sources": 0,
+        "verified_without_answer_sources": 0,
+    }
+    for item in items:
+        payload = item.get("sample_response")
+        if item.get("endpoint") == "/ai/chat/stream":
+            payload = _extract_meta_payload(item)
+        if item.get("status_code") != 200 or not isinstance(payload, dict):
+            metrics["unknown"] += 1
+            continue
+        verified = payload.get("verified")
+        if not isinstance(verified, bool):
+            metrics["unknown"] += 1
+            continue
+        metrics["observed"] += 1
+        if verified:
+            metrics["verified"] += 1
+            sources = payload.get("answer_sources")
+            key = (
+                "verified_with_answer_sources"
+                if isinstance(sources, list) and sources
+                else "verified_without_answer_sources"
+            )
+            metrics[key] += 1
+    return metrics
+
+
 def _summarize_results(
     results: List[Dict[str, Any]],
     *,
@@ -1587,6 +1672,16 @@ def _summarize_results(
         },
         "completion_metrics": _endpoint_metrics(completion),
         "stream_metrics": _endpoint_metrics(stream),
+        "model_usage_metrics": {
+            "overall": _model_usage_metrics(results),
+            "completion": _model_usage_metrics(completion),
+            "stream": _model_usage_metrics(stream),
+        },
+        "provenance_metrics": {
+            "overall": _provenance_metrics(results),
+            "completion": _provenance_metrics(completion),
+            "stream": _provenance_metrics(stream),
+        },
         "planner_mode_metrics": {
             "overall": _planner_mode_metrics(results),
             "completion": _planner_mode_metrics(completion),
