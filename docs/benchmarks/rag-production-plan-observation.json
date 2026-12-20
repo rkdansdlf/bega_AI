@@ -1,0 +1,24 @@
+{
+  "observed_at_utc": "2026-12-20T14:03:46Z",
+  "image_id": "sha256:720ac3648dd3d44d966c45ef6a67fea10906c9660822b93b64aa9f8f7d6618c1",
+  "method": "EXPLAIN FORMAT JSON without ANALYZE, read-only transaction",
+  "vector": "synthetic unit vector",
+  "statement_timeout_ms": 2000,
+  "plans": {
+    "unfiltered": {
+      "nodes": ["Limit", "Gather Merge", "Sort", "Seq Scan"],
+      "indexes": [],
+      "estimated_rows": 10
+    },
+    "season_team": {
+      "nodes": ["Limit", "Gather Merge", "Sort", "Seq Scan"],
+      "indexes": [],
+      "estimated_rows": 10
+    },
+    "hybrid": {
+      "nodes": ["Limit", "Limit", "WindowAgg", "Gather Merge", "Sort", "Seq Scan", "Limit", "WindowAgg", "Sort", "Bitmap Heap Scan", "Bitmap Index Scan", "Sort", "Nested Loop", "Nested Loop", "Hash Join", "CTE Scan", "Hash", "Aggregate", "Append", "CTE Scan", "CTE Scan", "Materialize", "Seq Scan", "CTE Scan", "Index Scan", "CTE Scan"],
+      "indexes": ["idx_rag_chunks_content_tsv", "rag_chunks_1536_pkey"],
+      "estimated_rows": 10
+    }
+  }
+}
