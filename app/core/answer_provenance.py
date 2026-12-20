@@ -23,6 +23,13 @@ _NON_DB_SOURCES = {
     "cache",
     "predefined",
     "builtin_knowledge",
+    "builtin_latest",
+    "internal_static",
+    "static_kbo_faq",
+    "operator_data",
+    "semantic_cache",
+    "none",
+    "mixed",
 }
 
 
@@ -60,7 +67,8 @@ def fill_db_answer_sources(result: Mapping[str, Any]) -> dict[str, Any]:
         or payload.get("fallback_answer_used")
     ):
         return payload
-    if payload.get("source_tier") not in ("db", "canonical_db"):
+    tier = payload.get("source_tier")
+    if not isinstance(tier, str) or tier.strip().lower() not in _DB_TIERS:
         return payload
     sources = payload.get("data_sources")
     if not isinstance(sources, list):
