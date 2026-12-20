@@ -270,3 +270,6 @@ alter table coach_analysis_cache
 -- Index for expiration and lookup
 create index if not exists idx_coach_cache_created_at on coach_analysis_cache (created_at);
 create index if not exists idx_coach_cache_team_year on coach_analysis_cache (team_id, year);
+create index if not exists idx_coach_cache_failed_metrics
+    on coach_analysis_cache ((lower(regexp_replace(coalesce(error_code, ''), '^[[:space:]]+|[[:space:]]+$', '', 'g'))), attempt_count)
+    where status = 'FAILED';

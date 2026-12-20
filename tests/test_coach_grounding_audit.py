@@ -420,6 +420,7 @@ def test_validate_capture_hard_fails_on_grounding_reason_codes_without_fallback(
 def test_resolve_default_internal_api_key_reads_local_env_files(
     tmp_path: Path, monkeypatch
 ):
+    monkeypatch.delenv("BEGA_EXPLICIT_ENV_ONLY", raising=False)
     monkeypatch.delenv("AI_INTERNAL_TOKEN", raising=False)
     (tmp_path / ".env.prod").write_text(
         "AI_INTERNAL_TOKEN=file-token\n", encoding="utf-8"
@@ -431,6 +432,7 @@ def test_resolve_default_internal_api_key_reads_local_env_files(
 def test_resolve_default_internal_api_key_prefers_env_prod_over_env(
     tmp_path: Path, monkeypatch
 ):
+    monkeypatch.delenv("BEGA_EXPLICIT_ENV_ONLY", raising=False)
     monkeypatch.delenv("AI_INTERNAL_TOKEN", raising=False)
     (tmp_path / ".env").write_text("AI_INTERNAL_TOKEN=dev-token\n", encoding="utf-8")
     (tmp_path / ".env.prod").write_text(

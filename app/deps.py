@@ -7,7 +7,7 @@ import inspect
 import json
 import logging
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, time
 from typing import Any, NoReturn, Optional
 
 import psycopg
@@ -583,6 +583,94 @@ async def _db_pool_metrics_loop(interval_seconds: int = 30) -> None:
             )
 
 
+async def _poll_coach_failed_cache_metrics_once() -> None:
+    """Publish a privacy-safe snapshot of Coach FAILED_LOCKED cache rows."""
+    from .observability.metrics import (
+        AI_COACH_FAILED_LOCKED_CACHE_ENTRIES,
+        AI_COACH_FAILED_LOCKED_CACHE_POLL_ERRORS_TOTAL,
+        AI_COACH_FAILED_LOCKED_CACHE_POLL_LAST_SUCCESS_TIMESTAMP_SECONDS,
+        AI_COACH_FAILED_LOCKED_CACHE_POLL_SUCCESS,
+    )
+    from .routers.coach import (
+        ALLOWED_COACH_CACHE_ERROR_CODES,
+        COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+        COACH_STREAM_CANCELLED_ERROR_CODE,
+        RETRYABLE_CACHE_ERROR_CODES,
+    )
+
+    try:
+        pool = get_connection_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor(name="coach_failed_cache_metrics") as cursor:
+                    await cursor.execute(
+                        """
+                        WITH failed_cache AS (
+                            SELECT
+                                LOWER(REGEXP_REPLACE(COALESCE(error_code, ''), '^[[:space:]]+|[[:space:]]+$', '', 'g')) AS failure_code,
+                                COALESCE(attempt_count, 0) AS attempt_count
+                            FROM coach_analysis_cache
+                            WHERE status = 'FAILED'
+                        )
+                        SELECT
+                            CASE
+                                WHEN failure_code = ANY(%s) THEN failure_code
+                                ELSE 'unknown'
+                            END AS failure_reason,
+                            COUNT(*) AS entry_count
+                        FROM failed_cache
+                        WHERE failure_code <> ALL(%s)
+                           OR (
+                                failure_code = ANY(%s)
+                                AND attempt_count >= %s
+                           )
+                        GROUP BY 1
+                        """,
+                        (
+                            sorted(ALLOWED_COACH_CACHE_ERROR_CODES),
+                            sorted(RETRYABLE_CACHE_ERROR_CODES),
+                            sorted(
+                                RETRYABLE_CACHE_ERROR_CODES
+                                - {COACH_STREAM_CANCELLED_ERROR_CODE}
+                            ),
+                            COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+                        ),
+                    )
+                    failure_counts = {
+                        reason: 0 for reason in sorted(ALLOWED_COACH_CACHE_ERROR_CODES)
+                    }
+                    failure_counts["unknown"] = 0
+                    async for failure_reason, entry_count in cursor:
+                        if failure_reason not in failure_counts:
+                            failure_reason = "unknown"
+                        failure_counts[failure_reason] += int(entry_count)
+
+        for failure_reason, count in failure_counts.items():
+            AI_COACH_FAILED_LOCKED_CACHE_ENTRIES.labels(
+                failure_reason=failure_reason
+            ).set(count)
+        AI_COACH_FAILED_LOCKED_CACHE_POLL_LAST_SUCCESS_TIMESTAMP_SECONDS.set(time())
+        AI_COACH_FAILED_LOCKED_CACHE_POLL_SUCCESS.set(1)
+    except Exception as exc:  # noqa: BLE001
+        AI_COACH_FAILED_LOCKED_CACHE_POLL_SUCCESS.set(0)
+        AI_COACH_FAILED_LOCKED_CACHE_POLL_ERRORS_TOTAL.inc()
+        logger.warning(
+            "[CoachCacheMetrics] backlog poll failed (error_type=%s)",
+            type(exc).__name__,
+        )
+
+
+async def _coach_failed_cache_metrics_loop(interval_seconds: int = 60) -> None:
+    """Refresh the Coach FAILED_LOCKED backlog snapshot every minute."""
+    logger.info(
+        "[CoachCacheMetrics] FAILED_LOCKED backlog publisher started (interval=%ss)",
+        interval_seconds,
+    )
+    while True:
+        await _poll_coach_failed_cache_metrics_once()
+        await asyncio.sleep(interval_seconds)
+
+
 async def _coach_failed_cache_recovery_loop() -> None:
     """FAILED_LOCKED Coach 캐시를 주기적으로 풀어주는 백그라운드 루프.
 
@@ -600,9 +688,12 @@ async def _coach_failed_cache_recovery_loop() -> None:
     from .routers.coach import (
         RETRYABLE_CACHE_ERROR_CODES,
         COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+        COACH_STREAM_CANCELLED_ERROR_CODE,
     )
 
-    retryable_codes = list(RETRYABLE_CACHE_ERROR_CODES)
+    retryable_codes = sorted(
+        RETRYABLE_CACHE_ERROR_CODES - {COACH_STREAM_CANCELLED_ERROR_CODE}
+    )
     logger.info(
         "[CoachRecovery] FAILED_LOCKED recovery loop started "
         "(interval=%ss, cooldown=%ss, max_rows=%s)",
@@ -622,7 +713,10 @@ async def _coach_failed_cache_recovery_loop() -> None:
                     WHERE cache_key IN (
                         SELECT cache_key FROM coach_analysis_cache
                         WHERE status = 'FAILED'
-                          AND error_code = ANY(%s)
+                          AND LOWER(REGEXP_REPLACE(
+                              COALESCE(error_code, ''),
+                              '^[[:space:]]+|[[:space:]]+$', '', 'g'
+                          )) = ANY(%s)
                           AND attempt_count >= %s
                           AND updated_at < now() - make_interval(secs => %s)
                         ORDER BY updated_at ASC
@@ -922,6 +1016,16 @@ async def lifespan(app):
         background_tasks.append(db_pool_metrics_task)
         logger.info("[Lifespan] db pool metrics publisher started (interval=30s)")
 
+        if settings.metrics_enabled:
+            coach_cache_metrics_task = asyncio.create_task(
+                _coach_failed_cache_metrics_loop()
+            )
+            background_tasks.append(coach_cache_metrics_task)
+            logger.info(
+                "[Lifespan] coach FAILED_LOCKED backlog metrics publisher started "
+                "(interval=60s)"
+            )
+
         if settings.coach_failed_recovery_enabled:
             coach_recovery_task = asyncio.create_task(
                 _coach_failed_cache_recovery_loop()
@@ -987,6 +1091,9 @@ async def lifespan(app):
 
             await cancel_auto_brief_background_tasks()
 
+        from .core.redis_ratelimit import close_rate_limit_redis_client
+
+        await attempt_async_cleanup("rate_limit_redis", close_rate_limit_redis_client)
         if database_resources_started:
             await attempt_async_cleanup(
                 "coach_auto_brief_tasks",

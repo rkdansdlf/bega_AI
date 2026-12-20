@@ -45,6 +45,10 @@ psql --set ON_ERROR_STOP=1 \
   --file "${AI_ROOT}/app/db/migrations/010_rag_chunks_index_status.sql" \
   "${DB_URL}"
 
+psql --set ON_ERROR_STOP=1 \
+  --file "${AI_ROOT}/app/db/migrations/011_coach_failed_cache_metrics_index.sql" \
+  "${DB_URL}"
+
 case "${CHAT_SEMANTIC_CACHE_VECTOR_INDEX_ENABLED:-false}" in
   1|true|TRUE|yes|YES)
     psql --set ON_ERROR_STOP=1 \

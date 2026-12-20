@@ -125,6 +125,8 @@ test_rag_search.py
 !/tests/test_cleanup_expired_cache_script.py
 !/tests/test_batch_coach_cache_safety.py
 !/tests/test_batch_coach_cache_cleanup_db.py
+!/tests/test_coach_failed_cache_metrics.py
+!/tests/test_coach_failed_recovery_pg.py
 /.worktrees
 /.claude
 /CLAUDE.md
