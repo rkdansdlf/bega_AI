@@ -5,6 +5,8 @@ import sys
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
+import pytest
+
 from scripts import ingest_from_kbo as ingest_script
 
 
@@ -19,7 +21,7 @@ def test_parse_args_parallel_engine_defaults(monkeypatch: Any) -> None:
     assert "game_flow_summary" in ingest_script.DEFAULT_TABLES
 
 
-def test_parse_args_parallel_engine_custom(monkeypatch: Any) -> None:
+def test_parse_args_rejects_removed_subinterpreter_engine(monkeypatch: Any) -> None:
     monkeypatch.setattr(
         sys,
         "argv",
@@ -27,16 +29,14 @@ def test_parse_args_parallel_engine_custom(monkeypatch: Any) -> None:
             "ingest_from_kbo.py",
             "--parallel-engine",
             "subinterp",
-            "--workers",
-            "8",
         ],
     )
-    args = ingest_script.parse_args()
-    assert args.parallel_engine == "subinterp"
-    assert args.workers == 8
+    with pytest.raises(SystemExit) as exc_info:
+        ingest_script.parse_args()
+    assert exc_info.value.code == 2
 
 
-def test_prepare_rows_for_engine_falls_back_to_thread(monkeypatch: Any) -> None:
+def test_prepare_rows_for_engine_uses_thread_engine(monkeypatch: Any) -> None:
     tasks = [
         (
             "teams",
@@ -47,16 +47,8 @@ def test_prepare_rows_for_engine_falls_back_to_thread(monkeypatch: Any) -> None:
         )
     ]
 
-    def _raise(*_: Any, **__: Any) -> List[List[Dict[str, Any]]]:
-        raise RuntimeError("subinterp unavailable")
-
     thread_result = [[{"table": "teams", "source_row_id": "team_id=HH"}]]
 
-    monkeypatch.setattr(
-        ingest_script,
-        "_prepare_rows_with_subinterpreter_engine",
-        _raise,
-    )
     monkeypatch.setattr(
         ingest_script,
         "_prepare_rows_with_thread_engine",
@@ -65,12 +57,21 @@ def test_prepare_rows_for_engine_falls_back_to_thread(monkeypatch: Any) -> None:
 
     result, used_engine = ingest_script._prepare_rows_for_engine(
         tasks,
-        parallel_engine="subinterp",
+        parallel_engine="thread",
         workers=2,
     )
 
     assert used_engine == "thread"
     assert result == thread_result
+
+
+def test_prepare_rows_for_engine_rejects_unsupported_engine() -> None:
+    with pytest.raises(ValueError, match="parallel_engine must be 'thread'"):
+        ingest_script._prepare_rows_for_engine(
+            [],
+            parallel_engine="subinterp",
+            workers=1,
+        )
 
 
 def test_resolve_primary_key_columns_prefers_profile_override(monkeypatch: Any) -> None:

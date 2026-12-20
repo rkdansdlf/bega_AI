@@ -59,6 +59,114 @@ def test_summarize_results_includes_latency_and_error_metrics() -> None:
     assert summary["overall_error_rate"] > 0.0
 
 
+def test_summary_distinguishes_verified_answers_without_sources() -> None:
+    results = [
+        {
+            "endpoint": "/ai/chat/completion",
+            "status_code": 200,
+            "sample_response": {
+                "verified": True,
+                "answer_sources": [],
+                "data_sources": ["db"],
+            },
+        },
+        {
+            "endpoint": "/ai/chat/stream",
+            "status_code": 200,
+            "meta": {"verified": True, "answer_sources": [{"source_tier": "db"}]},
+        },
+        {"endpoint": "/ai/chat/stream", "status_code": 503},
+    ]
+    summary = smoke._summarize_results(results, stream_fallback_ratio_max=0.40)
+    metrics = summary["provenance_metrics"]
+    assert metrics["overall"] == {
+        "observed": 2,
+        "unknown": 1,
+        "verified": 2,
+        "verified_with_answer_sources": 1,
+        "verified_without_answer_sources": 1,
+    }
+    assert metrics["completion"]["verified_without_answer_sources"] == 1
+    assert metrics["stream"]["verified_with_answer_sources"] == 1
+
+
+def test_provenance_metrics_keep_unknown_and_unverified_distinct() -> None:
+    metrics = smoke._provenance_metrics(
+        [
+            {
+                "endpoint": "/ai/chat/completion",
+                "status_code": 200,
+                "sample_response": {"verified": False, "answer_sources": []},
+            },
+            {
+                "endpoint": "/ai/chat/completion",
+                "status_code": 200,
+                "sample_response": {"answer_sources": []},
+            },
+            {
+                "endpoint": "/ai/chat/stream",
+                "status_code": 200,
+                "sample_response": 'event: meta\ndata: {"verified": true, "answer_sources": []}\n',
+            },
+        ]
+    )
+    assert metrics == {
+        "observed": 2,
+        "unknown": 1,
+        "verified": 1,
+        "verified_with_answer_sources": 0,
+        "verified_without_answer_sources": 1,
+    }
+
+
+def test_model_usage_summary_distinguishes_records_cache_and_missing_data() -> None:
+    results = [
+        {
+            "endpoint": "/ai/chat/completion",
+            "status_code": 200,
+            "sample_response": {
+                "model_usage_complete": True,
+                "model_usage": [
+                    {"outcome": "success", "input_tokens": 10, "output_tokens": 4},
+                    {"outcome": "failed", "input_tokens": 3, "output_tokens": 0},
+                ],
+            },
+        },
+        {
+            "endpoint": "/ai/chat/stream",
+            "status_code": 200,
+            "cached": True,
+            "meta": {"model_usage_complete": True, "model_usage": []},
+        },
+        {
+            "endpoint": "/ai/chat/stream",
+            "status_code": 200,
+            "meta": {
+                "model_usage_complete": False,
+                "model_usage": [
+                    {"outcome": "success", "input_tokens": 2, "output_tokens": 1},
+                ],
+            },
+        },
+        {"endpoint": "/ai/chat/completion", "status_code": 503},
+    ]
+    summary = smoke._summarize_results(results, stream_fallback_ratio_max=0.40)
+    assert summary["model_usage_metrics"]["overall"] == {
+        "complete": 2,
+        "incomplete": 1,
+        "unknown": 1,
+        "cached": 1,
+        "complete_without_records": 1,
+        "success_records": 2,
+        "failed_records": 1,
+        "unknown_records": 0,
+        "estimated_input_tokens": 15,
+        "estimated_output_tokens": 5,
+    }
+    assert summary["model_usage_metrics"]["completion"]["success_records"] == 1
+    assert summary["model_usage_metrics"]["stream"]["incomplete"] == 1
+
+
 def test_summarize_results_includes_memory_metrics_when_provided() -> None:
     summary = smoke._summarize_results(
         [],

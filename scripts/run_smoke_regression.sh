@@ -127,6 +127,19 @@ COACH_REPORT=""
 COACH_SUMMARY=""
 OVERALL_EXIT_CODE=0
 FAILED_PRESETS=()
+STAGE_TIMINGS=()
+CURRENT_STAGE=""
+CURRENT_STAGE_STARTED_SECONDS=0
+
+record_failed_stage_timing() {
+  local exit_code=$?
+  if [[ -n "${CURRENT_STAGE}" ]]; then
+    local elapsed_seconds=$((SECONDS - CURRENT_STAGE_STARTED_SECONDS))
+    echo "[ai-smoke] stage=${CURRENT_STAGE} duration_seconds=${elapsed_seconds} exit_code=${exit_code}"
+  fi
+  return "${exit_code}"
+}
+trap record_failed_stage_timing EXIT
 
 if [[ "${SMOKE_DISABLE_CACHE:-0}" == "1" ]]; then
   SMOKE_COMMON_ARGS+=(--disable-cache)
@@ -220,6 +233,21 @@ from scripts import evaluate_smoke_candidate as esc
 report = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 raise SystemExit(0 if esc.is_latency_only_failure_report(report) else 1)
 PY
+}
+
+run_profiled_stage() {
+  local stage="$1"
+  shift
+  CURRENT_STAGE="${stage}"
+  CURRENT_STAGE_STARTED_SECONDS="${SECONDS}"
+
+  echo "[ai-smoke] stage=${stage} started"
+  "$@"
+
+  local elapsed_seconds=$((SECONDS - CURRENT_STAGE_STARTED_SECONDS))
+  STAGE_TIMINGS+=("${stage}=${elapsed_seconds}")
+  echo "[ai-smoke] stage=${stage} duration_seconds=${elapsed_seconds}"
+  CURRENT_STAGE=""
 }
 
 run_regulation_canary() {
@@ -388,18 +416,22 @@ PY
 }
 
 write_qa_summary() {
-  "${PYTHON_BIN}" - "${QA_SUMMARY_PATH}" "${REGULATIONS_EVAL}" "${LLM_CANARY_EVAL}" "${REGMIX_EVAL}" "${COACH_REPORT}" "${LLM_CANARY_SUMMARY}" "${LLM_CANARY_RETRY_EVAL}" <<'PY'
+  "${PYTHON_BIN}" - "${QA_SUMMARY_PATH}" "${REGULATIONS_EVAL}" "${LLM_CANARY_EVAL}" "${REGMIX_EVAL}" "${COACH_REPORT}" "${LLM_CANARY_SUMMARY}" "${LLM_CANARY_RETRY_EVAL}" "${SCRIPT_DIR}" "${STAGE_TIMINGS[@]}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 output_path = Path(sys.argv[1])
+sys.path.insert(0, sys.argv[8])
+from smoke_stage_profile import parse_stage_timings, render_stage_timing_rows
+
 reg_eval = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 llm_eval = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
 regmix_eval = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))
 coach_report = json.loads(Path(sys.argv[5]).read_text(encoding="utf-8"))
 llm_summary = json.loads(Path(sys.argv[6]).read_text(encoding="utf-8"))
 retry_eval_path = sys.argv[7]
+stage_timings = parse_stage_timings(sys.argv[9:])
 
 def preset_row(label: str, payload: dict) -> str:
     memory = payload.get("memory") or {}
@@ -465,6 +497,10 @@ content = "\n".join(
         preset_row("llm_canary_20", llm_eval),
         preset_row("regmix_100", regmix_eval),
         "",
+        "## Stage Timings",
+        "",
+        *render_stage_timing_rows(stage_timings),
+        "",
         "## Regression Policy",
         "",
         "- blocking: only `failure_codes` fail the smoke gate.",
@@ -513,10 +549,10 @@ print(f"qa_summary={output_path}")
 PY
 }
 
-run_regulation_canary
-run_llm_canary
-run_regmix_full
-run_coach_informational_smoke
+run_profiled_stage regulations_20 run_regulation_canary
+run_profiled_stage llm_canary_20 run_llm_canary
+run_profiled_stage regmix_100 run_regmix_full
+run_profiled_stage coach run_coach_informational_smoke
 write_qa_summary
 
 if [[ "${#FAILED_PRESETS[@]}" -gt 0 ]]; then

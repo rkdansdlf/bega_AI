@@ -5,18 +5,19 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import gc
 import importlib.util
+import io
 from pathlib import Path
 import platform
 import re
 import sys
 import sysconfig
+import tokenize
 from typing import Any, Dict, Iterable
 
 _FUTURE_ANNOTATIONS_PATTERN = re.compile(
     r"from\s+__future__\s+import\s+annotations", re.MULTILINE
 )
 _CONCURRENT_INTERPRETERS_PATTERN = re.compile(r"concurrent\.interpreters")
-_TSTRING_PATTERN = re.compile(r"(?<![A-Za-z0-9_])t(?:\"|')")
 _EXCEPT_PAREN_MULTI_PATTERN = re.compile(r"except\s*\(")
 _EXCEPT_NO_PAREN_MULTI_PATTERN = re.compile(
     r"except\s+[A-Za-z_][A-Za-z0-9_\.]*\s*,\s*[A-Za-z_][A-Za-z0-9_\.]*\s*:"
@@ -109,6 +110,18 @@ def _safe_read_text(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="ignore")
 
 
+def _count_tstring_tokens(text: str) -> int:
+    """Count Python 3.14 t-string tokens without matching ordinary string text."""
+    count = 0
+    try:
+        for item in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tokenize.tok_name.get(item.type) == "TSTRING_START":
+                count += 1
+    except (IndentationError, SyntaxError, tokenize.TokenError):
+        pass
+    return count
+
+
 def scan_code_usage(project_root: Path | None = None) -> Dict[str, Any]:
     """Scan python files to count specific syntax and feature usages."""
     root = project_root or default_project_root()
@@ -126,7 +139,7 @@ def scan_code_usage(project_root: Path | None = None) -> Dict[str, Any]:
         concurrent_interpreters_usage += len(
             _CONCURRENT_INTERPRETERS_PATTERN.findall(text)
         )
-        tstring_usage += len(_TSTRING_PATTERN.findall(text))
+        tstring_usage += _count_tstring_tokens(text)
         except_paren_multi += len(_EXCEPT_PAREN_MULTI_PATTERN.findall(text))
         except_no_paren_multi += len(_EXCEPT_NO_PAREN_MULTI_PATTERN.findall(text))
 

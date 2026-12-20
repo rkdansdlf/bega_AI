@@ -25,4 +25,3 @@ reports/
 release/
 .github/
 requirements-dev/
-Dockerfile.free_threaded
