@@ -101,6 +101,15 @@ def test_cache_roundtrip_and_no_promotion():
     ] == ["existing"]
 
 
+@pytest.mark.parametrize("tier", ["db", "canonical_db", "database", " DATABASE "])
+def test_verified_database_tier_aliases_preserve_sources(tier):
+    from app.core.answer_provenance import fill_db_answer_sources
+
+    result = fill_db_answer_sources(db_result(source_tier=tier))
+    assert result["answer_sources"] == [DB_TEAM_SUMMARY]
+    assert result["source_tier"] == tier
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -110,7 +119,13 @@ def test_cache_roundtrip_and_no_promotion():
         {"tool": "markdown_docs"},
         {"tool": "web_search"},
         {"tool": "failed"},
+        {"tool": "static_kbo_faq"},
+        {"tool": "internal_static"},
+        {"tool": "builtin_latest"},
+        {"tool": "operator_data.team"},
+        {"tool": "semantic_cache"},
         {"tool": "db.team_summary", "source": "web"},
+        {"tool": "db.team_summary", "source": "internal_static"},
         {"tool": "db.team_summary", "source_tier": "unknown"},
     ],
 )
