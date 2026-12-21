@@ -25,10 +25,14 @@ from .embedding_generations import (
     GENERATION_ID_RE,
     generation_filter_sql,
     get_active_generation,
+    verify_query_embedding_compatibility,
 )
 from ..observability.tracing import traced
 from .exceptions import DBRetrievalError
-from .rag_storage import content_hash as _ai_service_content_hash
+from .rag_storage import (
+    content_hash as _ai_service_content_hash,
+    resolve_embedding_model,
+)
 from .request_scope import current_scope
 from .retrieval_contract import (
     RetrievalContractViolation,
@@ -501,6 +505,7 @@ async def similarity_search(
     keyword: Optional[str] = None,
     settings: Optional[Settings] = None,
     intent: str = "",
+    embedding_model: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """주어진 임베딩과 유사한 문서를 데이터베이스에서 검색합니다.
 
@@ -576,6 +581,17 @@ async def similarity_search(
 
     # 기본값: PostgreSQL pgvector 사용
     generation = await resolve_retrieval_generation(conn, active_settings)
+    expected_model = (
+        resolve_embedding_model(active_settings)
+        if getattr(active_settings, "embed_provider", None)
+        else None
+    )
+    verify_query_embedding_compatibility(
+        embedding,
+        query_embedding_model=embedding_model,
+        generation=generation,
+        expected_model=expected_model,
+    )
     physical = (
         generation
         if str(getattr(active_settings, "rag_embedding_store", "inline"))
@@ -861,6 +877,7 @@ async def similarity_search_with_fallback(
     settings: Optional[Settings] = None,
     min_results: int = 1,
     intent: str = "",
+    embedding_model: Optional[str] = None,
 ) -> tuple[List[Dict[str, Any]], str]:
     """
     필터를 점진적으로 완화하며 similarity_search()를 호출한다.
@@ -893,15 +910,16 @@ async def similarity_search_with_fallback(
     for level in range(len(removable_keys) + 1):
         level_name = f"level_{level + 1}"
         merged = {**current_filters, **internal_filters}
-        results = await similarity_search(
-            conn,
-            embedding,
-            limit=limit,
-            filters=merged if merged else None,
-            keyword=keyword,
-            settings=settings,
-            intent=intent,
-        )
+        search_kwargs: Dict[str, Any] = {
+            "limit": limit,
+            "filters": merged if merged else None,
+            "keyword": keyword,
+            "settings": settings,
+            "intent": intent,
+        }
+        if embedding_model is not None:
+            search_kwargs["embedding_model"] = embedding_model
+        results = await similarity_search(conn, embedding, **search_kwargs)
         if len(results) >= min_results:
             if level > 0:
                 logger.info(

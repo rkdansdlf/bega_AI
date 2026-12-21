@@ -182,6 +182,28 @@ async def _run(args: argparse.Namespace) -> int:
                 )
                 print(json.dumps(out, indent=2, default=str))
                 _note_propagation(out)
+            elif args.cmd == "audit-stamps":
+                print(
+                    json.dumps(
+                        await eg.audit_inline_stamp_coverage(conn),
+                        indent=2,
+                    )
+                )
+            elif args.cmd == "backfill-stamps":
+                print(
+                    json.dumps(
+                        await eg.backfill_column_stamps_from_meta(
+                            conn,
+                            expected_model=args.model,
+                            expected_dim=args.dim,
+                            target_version=args.version,
+                            expected_index_version=args.index_version,
+                            batch_size=args.batch_size,
+                            dry_run=not args.apply,
+                        ),
+                        indent=2,
+                    )
+                )
             elif args.cmd == "drop":
                 print(
                     json.dumps(
@@ -240,6 +262,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for name in ("build-index", "audit", "drop"):
         sub.add_parser(name).add_argument("generation_id")
+    sub.add_parser("audit-stamps")
+    bs = sub.add_parser("backfill-stamps")
+    bs.add_argument("--model", required=True)
+    bs.add_argument("--dim", type=int, required=True)
+    bs.add_argument("--version", type=int, default=2)
+    bs.add_argument("--index-version", default="rag-v1")
+    bs.add_argument("--batch-size", type=int, default=5000)
+    bs.add_argument(
+        "--apply",
+        action="store_true",
+        help="apply column backfill (default is dry-run)",
+    )
     act = sub.add_parser("activate")
     act.add_argument("generation_id")
     act.add_argument("--min-coverage", type=float, default=eg.DEFAULT_MIN_COVERAGE)

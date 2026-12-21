@@ -26,6 +26,7 @@ from .embeddings import async_embed_query
 from .http_clients import get_shared_httpx_client
 from .prompts import FOLLOWUP_PROMPT, SYSTEM_PROMPT, HYDE_PROMPT
 from .retrieval import record_retrieval_event, similarity_search
+from .rag_storage import resolve_embedding_model
 from .chat_model_usage import ModelPricingCatalog
 from .llm_provider import (
     AllProvidersFailed,
@@ -2856,6 +2857,11 @@ class RAGPipeline:
                         filters=filters,
                         keyword=keyword,
                         settings=self.settings,
+                        embedding_model=(
+                            resolve_embedding_model(self.settings)
+                            if getattr(self.settings, "embed_provider", None)
+                            else None
+                        ),
                     )
         except DBRetrievalError as exc:
             logger.error(
