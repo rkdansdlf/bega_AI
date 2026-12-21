@@ -554,13 +554,14 @@ def verify_query_embedding_compatibility(
 
 async def audit_inline_stamp_coverage(conn: Any) -> Dict[str, Any]:
     """Summarize the 4-quadrant overlap between meta fingerprints and columns."""
-    has_meta = f"NULLIF(BTRIM({_META_EXPR_SQL}->>'embedding_fingerprint'), '') IS NOT NULL"
+    has_meta = (
+        f"NULLIF(BTRIM({_META_EXPR_SQL}->>'embedding_fingerprint'), '') IS NOT NULL"
+    )
     has_col = (
         "(embedding_model IS NOT NULL AND embedding_dim IS NOT NULL "
         "AND embedding_version IS NOT NULL)"
     )
-    cur = await conn.execute(
-        f"""
+    cur = await conn.execute(f"""
         SELECT
             count(*) AS total,
             count(*) FILTER (WHERE ({has_meta}) AND NOT ({has_col})) AS meta_only,
@@ -570,8 +571,7 @@ async def audit_inline_stamp_coverage(conn: Any) -> Dict[str, Any]:
         FROM rag_chunks
         WHERE COALESCE(is_active, true) = true
           AND embedding IS NOT NULL
-        """
-    )
+        """)
     total, meta_only, column_only, both, neither = (
         int(v) for v in await cur.fetchone()
     )

@@ -160,21 +160,23 @@ class _FakeStampDB:
         if "FROM rag_embedding_generations" in norm and "status = 'ACTIVE'" in norm:
             rows = [
                 (
-                    g["generation_id"],
-                    g["embedding_model"],
-                    g["embedding_dim"],
-                    g["embedding_version"],
-                    g["status"],
-                    g.get("mirror_inline", False),
-                    g.get("index_ready", False),
-                )
-                if "mirror_inline" in norm
-                else (
-                    g["generation_id"],
-                    g["embedding_model"],
-                    g["embedding_dim"],
-                    g["embedding_version"],
-                    g["status"],
+                    (
+                        g["generation_id"],
+                        g["embedding_model"],
+                        g["embedding_dim"],
+                        g["embedding_version"],
+                        g["status"],
+                        g.get("mirror_inline", False),
+                        g.get("index_ready", False),
+                    )
+                    if "mirror_inline" in norm
+                    else (
+                        g["generation_id"],
+                        g["embedding_model"],
+                        g["embedding_dim"],
+                        g["embedding_version"],
+                        g["status"],
+                    )
                 )
                 for g in self.generations.values()
                 if g["status"] == "ACTIVE"
@@ -211,10 +213,7 @@ class _FakeStampDB:
             chunk = next((r for r in self.chunks if r["id"] == int(chunk_id)), None)
             if chunk is None:
                 return _FakeStampCursor([], rowcount=0)
-            if (
-                expected_hash is not None
-                and chunk.get("content_hash") != expected_hash
-            ):
+            if expected_hash is not None and chunk.get("content_hash") != expected_hash:
                 return _FakeStampCursor([], rowcount=0)
             self.chunk_embeddings[(generation_id, int(chunk_id))] = {
                 "embedding": _vec_lit,
@@ -238,7 +237,10 @@ class _FakeStampDB:
                 [(len(rows), meta_only, column_only, both, neither)]
             )
 
-        if norm.startswith("SELECT count(*) FROM rag_chunks WHERE") and "ANY(%s)" in norm:
+        if (
+            norm.startswith("SELECT count(*) FROM rag_chunks WHERE")
+            and "ANY(%s)" in norm
+        ):
             expected_dim, fingerprints = params
             count = sum(
                 1
@@ -473,7 +475,9 @@ async def test_stamp_unification_restores_gate_on_off_recall_parity() -> None:
         settings=_settings(rag_generation_gate_enabled=True),
         embedding_model=MODEL_QUALIFIED,
     )
-    assert [row["id"] for row in gate_on] == [row["id"] for row in gate_off] == [1, 3, 4]
+    assert (
+        [row["id"] for row in gate_on] == [row["id"] for row in gate_off] == [1, 3, 4]
+    )
 
 
 # --- ③ Same-dimension different-model query vector rejected ------------------
@@ -519,8 +523,19 @@ async def test_same_dim_different_model_query_vector_rejected(
 
 
 @pytest.mark.asyncio
-async def test_provider_prefix_equivalence_and_wrong_dim_under_active_generation() -> None:
-    db = _FakeStampDB([_make_chunk(1, embedding_model=MODEL_BARE, embedding_dim=DIM, embedding_version=TARGET_VERSION)])
+async def test_provider_prefix_equivalence_and_wrong_dim_under_active_generation() -> (
+    None
+):
+    db = _FakeStampDB(
+        [
+            _make_chunk(
+                1,
+                embedding_model=MODEL_BARE,
+                embedding_dim=DIM,
+                embedding_version=TARGET_VERSION,
+            )
+        ]
+    )
     _seed_active(db)
 
     # Provider-qualified query model matches bare generation model.
@@ -634,10 +649,14 @@ async def test_ttl_zero_reflects_latest_active_generation_every_lookup() -> None
         rag_generation_gate_enabled=True,
         rag_generation_cache_ttl_s=0.0,
     )
-    assert (await retrieval.resolve_retrieval_generation(db, ttl_zero)).generation_id == "g1"
+    assert (
+        await retrieval.resolve_retrieval_generation(db, ttl_zero)
+    ).generation_id == "g1"
 
     _seed_active(db, "g2")
-    assert (await retrieval.resolve_retrieval_generation(db, ttl_zero)).generation_id == "g2"
+    assert (
+        await retrieval.resolve_retrieval_generation(db, ttl_zero)
+    ).generation_id == "g2"
 
     # Contrast: positive TTL keeps serving cached g2 until cache reset.
     ttl_cached = _settings(
@@ -645,11 +664,17 @@ async def test_ttl_zero_reflects_latest_active_generation_every_lookup() -> None
         rag_generation_cache_ttl_s=60.0,
     )
     eg.reset_active_cache()
-    assert (await retrieval.resolve_retrieval_generation(db, ttl_cached)).generation_id == "g2"
+    assert (
+        await retrieval.resolve_retrieval_generation(db, ttl_cached)
+    ).generation_id == "g2"
     _seed_active(db, "g3")
-    assert (await retrieval.resolve_retrieval_generation(db, ttl_cached)).generation_id == "g2"
+    assert (
+        await retrieval.resolve_retrieval_generation(db, ttl_cached)
+    ).generation_id == "g2"
     eg.reset_active_cache()
-    assert (await retrieval.resolve_retrieval_generation(db, ttl_cached)).generation_id == "g3"
+    assert (
+        await retrieval.resolve_retrieval_generation(db, ttl_cached)
+    ).generation_id == "g3"
 
 
 # --- Pure helper & CLI coverage ----------------------------------------------
