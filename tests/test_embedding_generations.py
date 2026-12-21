@@ -198,7 +198,7 @@ async def test_retrieval_generation_gate_only_when_enabled(monkeypatch, enabled)
     )
     conn = _DummyConnection([])
     await retrieval.similarity_search(
-        conn, [0.1, 0.2, 0.3], limit=3, filters=None, settings=settings
+        conn, [0.1] * 1536, limit=3, filters=None, settings=settings
     )
     sql, params = conn.last_cursor.executed[1]
     if enabled:

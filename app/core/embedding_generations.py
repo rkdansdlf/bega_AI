@@ -48,7 +48,12 @@ GENERATION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 # halfvec (used for the ANN expression index) supports up to 4000 dimensions.
 MAX_INDEXED_DIM = 4000
 _KNOWN_EMBED_PROVIDERS = frozenset({"openrouter", "openai", "gemini", "hf", "local"})
-_META_EXPR_SQL = "COALESCE(NULLIF(metadata, '{}'::jsonb), meta, '{}'::jsonb)"
+_META_EXPR_SQL = (
+    "COALESCE("
+    "NULLIF(BTRIM(metadata->>'embedding_fingerprint'), ''), "
+    "NULLIF(BTRIM(meta->>'embedding_fingerprint'), '')"
+    ")"
+)
 
 
 class GenerationError(RuntimeError):
@@ -521,8 +526,6 @@ def verify_query_embedding_compatibility(
     expected_model: Optional[str] = None,
 ) -> None:
     """Fail closed when a query vector's model or dimension mismatches its target."""
-    if query_embedding_model is None:
-        return
     if generation is not None:
         sig = getattr(generation, "signature", None)
         target_model = getattr(generation, "embedding_model", None) or (
@@ -534,8 +537,10 @@ def verify_query_embedding_compatibility(
     else:
         target_model = expected_model
         target_dim = None
-    if target_model and not embedding_models_match(
-        query_embedding_model, str(target_model)
+    if (
+        query_embedding_model is not None
+        and target_model
+        and not embedding_models_match(query_embedding_model, str(target_model))
     ):
         raise RetrievalContractViolation(
             f"Query embedding model {query_embedding_model!r} does not match "
@@ -554,9 +559,7 @@ def verify_query_embedding_compatibility(
 
 async def audit_inline_stamp_coverage(conn: Any) -> Dict[str, Any]:
     """Summarize the 4-quadrant overlap between meta fingerprints and columns."""
-    has_meta = (
-        f"NULLIF(BTRIM({_META_EXPR_SQL}->>'embedding_fingerprint'), '') IS NOT NULL"
-    )
+    has_meta = f"{_META_EXPR_SQL} IS NOT NULL"
     has_col = (
         "(embedding_model IS NOT NULL AND embedding_dim IS NOT NULL "
         "AND embedding_version IS NOT NULL)"
@@ -592,16 +595,21 @@ async def backfill_column_stamps_from_meta(
     target_version: int = 2,
     expected_index_version: str = "rag-v1",
     batch_size: int = 5000,
+    max_passes: int = 3,
     dry_run: bool = True,
 ) -> Dict[str, Any]:
     """Promote verified ``meta->>'embedding_fingerprint'`` stamps into columns.
 
-    Rows lacking a matching fingerprint or whose stored ``vector_dims(embedding)``
-    differs from ``expected_dim`` are never guessed or modified.
+    Rows lacking a matching fingerprint, whose stored ``vector_dims(embedding)``
+    differs from ``expected_dim``, or whose existing non-blank ``embedding_model``
+    or ``embedding_dim`` conflicts with the target are never guessed or modified.
     """
     candidates = meta_fingerprint_candidates(
         expected_model, expected_dim, expected_index_version
     )
+    stored_model = expected_model.strip()
+    bare_model = normalize_embedding_model_name(stored_model)
+    allowed_models = list(dict.fromkeys([bare_model, stored_model]))
     dim = int(expected_dim)
     version = int(target_version)
     if version < 1:
@@ -610,18 +618,30 @@ async def backfill_column_stamps_from_meta(
         "COALESCE(is_active, true) = true "
         "AND embedding IS NOT NULL "
         "AND vector_dims(embedding) = %s "
-        "AND (embedding_model IS NULL OR embedding_dim IS NULL OR embedding_version IS NULL) "
-        f"AND {_META_EXPR_SQL}->>'embedding_fingerprint' = ANY(%s)"
+        "AND ("
+        "embedding_model IS NULL "
+        "OR BTRIM(embedding_model) = '' "
+        "OR embedding_dim IS NULL "
+        "OR embedding_version IS NULL"
+        ") "
+        "AND ("
+        "embedding_model IS NULL "
+        "OR BTRIM(embedding_model) = '' "
+        "OR BTRIM(embedding_model) = ANY(%s)"
+        ") "
+        "AND (embedding_dim IS NULL OR embedding_dim = %s) "
+        f"AND {_META_EXPR_SQL} = ANY(%s)"
     )
+    where_params = (dim, allowed_models, dim, candidates)
     if dry_run:
         cur = await conn.execute(
             f"SELECT count(*) FROM rag_chunks WHERE {where_sql}",
-            (dim, candidates),
+            where_params,
         )
         matched = int((await cur.fetchone())[0])
         return {
             "dry_run": True,
-            "expected_model": expected_model,
+            "expected_model": stored_model,
             "expected_dim": dim,
             "target_version": version,
             "fingerprints": candidates,
@@ -629,47 +649,60 @@ async def backfill_column_stamps_from_meta(
             "updated": 0,
             "batches": 0,
         }
-    updated = batches = 0
-    last_id = 0
+    updated = batches = passes = 0
+    remaining = -1
     limit = max(1, int(batch_size))
-    while True:
-        cur = await conn.execute(
-            f"""
-            WITH batch AS (
-                SELECT id
-                FROM rag_chunks
-                WHERE {where_sql}
-                  AND id > %s
-                ORDER BY id
-                LIMIT %s
-                FOR UPDATE SKIP LOCKED
-            ), upd AS (
-                UPDATE rag_chunks r
-                SET embedding_model = %s,
-                    embedding_dim = %s,
-                    embedding_version = %s
-                FROM batch b
-                WHERE r.id = b.id
-                RETURNING 1
+    while passes < max(1, int(max_passes)):
+        passes += 1
+        last_id = 0
+        while True:
+            cur = await conn.execute(
+                f"""
+                WITH batch AS (
+                    SELECT id
+                    FROM rag_chunks
+                    WHERE {where_sql}
+                      AND id > %s
+                    ORDER BY id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                ), upd AS (
+                    UPDATE rag_chunks r
+                    SET embedding_model = %s,
+                        embedding_dim = %s,
+                        embedding_version = %s
+                    FROM batch b
+                    WHERE r.id = b.id
+                    RETURNING 1
+                )
+                SELECT (SELECT max(id) FROM batch), (SELECT count(*) FROM upd)
+                """,
+                (*where_params, last_id, limit, stored_model, dim, version),
             )
-            SELECT (SELECT max(id) FROM batch), (SELECT count(*) FROM upd)
-            """,
-            (dim, candidates, last_id, limit, expected_model, dim, version),
+            max_id, batch_updated = await cur.fetchone()
+            if max_id is None:
+                break
+            last_id = int(max_id)
+            updated += int(batch_updated)
+            batches += 1
+        cur = await conn.execute(
+            f"SELECT count(*) FROM rag_chunks WHERE {where_sql}",
+            where_params,
         )
-        max_id, batch_updated = await cur.fetchone()
-        if max_id is None:
+        remaining = int((await cur.fetchone())[0])
+        if remaining == 0:
             break
-        last_id = int(max_id)
-        updated += int(batch_updated)
-        batches += 1
     return {
         "dry_run": False,
-        "expected_model": expected_model,
+        "expected_model": stored_model,
         "expected_dim": dim,
         "target_version": version,
         "fingerprints": candidates,
         "updated": updated,
         "batches": batches,
+        "passes": passes,
+        "remaining": remaining,
+        "complete": remaining == 0,
     }
 
 
