@@ -31,6 +31,7 @@ def _make_chunk(
     chunk_id: int,
     *,
     meta_fp: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
     embedding_model: Optional[str] = None,
     embedding_dim: Optional[int] = None,
     embedding_version: Optional[int] = None,
@@ -53,7 +54,7 @@ def _make_chunk(
         "team_id": "LG",
         "player_id": None,
         "meta": meta,
-        "metadata": {},
+        "metadata": dict(metadata) if metadata is not None else {},
         "similarity": 0.9 - chunk_id * 0.01,
         "is_active": is_active,
         "embedding": [0.01] * vector_dim,
@@ -110,21 +111,35 @@ class _FakeStampCursor:
 class _FakeStampDB:
     """In-memory fake DB implementing D-10 stamp audit, backfill, search, and CAS."""
 
-    def __init__(self, chunks: List[Dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        chunks: List[Dict[str, Any]],
+        *,
+        locked_ids_by_pass: Optional[Dict[int, set[int]]] = None,
+        always_locked_ids: Optional[set[int]] = None,
+    ) -> None:
         self.chunks = chunks
         self.generations: Dict[str, Dict[str, Any]] = {}
         self.chunk_embeddings: Dict[tuple[str, int], Dict[str, Any]] = {}
         self.executed: List[tuple[str, Any]] = []
         self.cursor_calls = 0
+        self.locked_ids_by_pass = locked_ids_by_pass or {}
+        self.always_locked_ids = set(always_locked_ids or set())
+        self._backfill_pass = 0
 
     @staticmethod
-    def _effective_meta(row: Dict[str, Any]) -> Dict[str, Any]:
-        return row["metadata"] if row.get("metadata") else row.get("meta") or {}
+    def _meta_fingerprint(row: Dict[str, Any]) -> Optional[str]:
+        for col in ("metadata", "meta"):
+            mapping = row.get(col)
+            if isinstance(mapping, dict):
+                fp = mapping.get("embedding_fingerprint")
+                if isinstance(fp, str) and fp.strip():
+                    return fp.strip()
+        return None
 
     @staticmethod
     def _has_meta(row: Dict[str, Any]) -> bool:
-        fp = _FakeStampDB._effective_meta(row).get("embedding_fingerprint")
-        return isinstance(fp, str) and bool(fp.strip())
+        return _FakeStampDB._meta_fingerprint(row) is not None
 
     @staticmethod
     def _has_col(row: Dict[str, Any]) -> bool:
@@ -142,16 +157,35 @@ class _FakeStampDB:
         ]
 
     def _backfill_matches(
-        self, row: Dict[str, Any], expected_dim: int, fingerprints: List[str]
+        self,
+        row: Dict[str, Any],
+        expected_dim: int,
+        allowed_models: List[str],
+        guard_dim: int,
+        fingerprints: List[str],
     ) -> bool:
         if not row.get("is_active", True) or row.get("embedding") is None:
             return False
         if len(row["embedding"]) != expected_dim:
             return False
-        if self._has_col(row):
+        raw_model = row.get("embedding_model")
+        model_missing = raw_model is None or (
+            isinstance(raw_model, str) and not raw_model.strip()
+        )
+        dim_missing = row.get("embedding_dim") is None
+        version_missing = row.get("embedding_version") is None
+        if not (model_missing or dim_missing or version_missing):
             return False
-        fp = self._effective_meta(row).get("embedding_fingerprint")
-        return isinstance(fp, str) and fp in fingerprints
+        if not model_missing:
+            trimmed_model = (
+                raw_model.strip() if isinstance(raw_model, str) else str(raw_model)
+            )
+            if trimmed_model not in allowed_models:
+                return False
+        if not dim_missing and int(row["embedding_dim"]) != guard_dim:
+            return False
+        fp = self._meta_fingerprint(row)
+        return fp is not None and fp in fingerprints
 
     def _exec_sync(self, sql: str, params: Any = None) -> _FakeStampCursor:
         norm = " ".join(sql.split())
@@ -241,17 +275,25 @@ class _FakeStampDB:
             norm.startswith("SELECT count(*) FROM rag_chunks WHERE")
             and "ANY(%s)" in norm
         ):
-            expected_dim, fingerprints = params
+            expected_dim, allowed_models, guard_dim, fingerprints = params
             count = sum(
                 1
                 for r in self.chunks
-                if self._backfill_matches(r, int(expected_dim), list(fingerprints))
+                if self._backfill_matches(
+                    r,
+                    int(expected_dim),
+                    list(allowed_models),
+                    int(guard_dim),
+                    list(fingerprints),
+                )
             )
             return _FakeStampCursor([(count,)])
 
         if norm.startswith("WITH batch AS") and "UPDATE rag_chunks r" in norm:
             (
                 expected_dim,
+                allowed_models,
+                guard_dim,
                 fingerprints,
                 last_id,
                 limit,
@@ -259,12 +301,24 @@ class _FakeStampDB:
                 set_dim,
                 version,
             ) = params
+            if int(last_id) == 0:
+                self._backfill_pass += 1
+            locked_ids = self.always_locked_ids | set(
+                self.locked_ids_by_pass.get(self._backfill_pass, set())
+            )
             batch = sorted(
                 (
                     r
                     for r in self.chunks
                     if r["id"] > int(last_id)
-                    and self._backfill_matches(r, int(expected_dim), list(fingerprints))
+                    and r["id"] not in locked_ids
+                    and self._backfill_matches(
+                        r,
+                        int(expected_dim),
+                        list(allowed_models),
+                        int(guard_dim),
+                        list(fingerprints),
+                    )
                 ),
                 key=lambda r: r["id"],
             )[: int(limit)]
@@ -706,3 +760,263 @@ def test_stamp_helpers_and_cli_parsing() -> None:
         ["backfill-stamps", "--model", MODEL_BARE, "--dim", str(DIM), "--apply"]
     )
     assert apply_args.apply is True
+    assert dry_args.max_passes == 3
+    mp_args = parser.parse_args(
+        [
+            "backfill-stamps",
+            "--model",
+            MODEL_BARE,
+            "--dim",
+            str(DIM),
+            "--max-passes",
+            "5",
+        ]
+    )
+    assert mp_args.max_passes == 5
+
+
+# --- Follow-up edge cases (1-4) ----------------------------------------------
+@pytest.mark.asyncio
+async def test_backfill_revisits_locked_rows_and_reports_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pass 1 skips locked id=2 while advancing keyset past id=3; pass 2 revisits id=2.
+    db = _FakeStampDB(
+        [
+            _make_chunk(1, meta_fp=META_FP),
+            _make_chunk(2, meta_fp=META_FP),
+            _make_chunk(3, meta_fp=META_FP),
+        ],
+        locked_ids_by_pass={1: {2}},
+    )
+    res = await eg.backfill_column_stamps_from_meta(
+        db,
+        expected_model=MODEL_BARE,
+        expected_dim=DIM,
+        target_version=TARGET_VERSION,
+        batch_size=1,
+        max_passes=3,
+        dry_run=False,
+    )
+    assert res["updated"] == 3
+    assert res["passes"] == 2
+    assert res["remaining"] == 0
+    assert res["complete"] is True
+    assert all(c["embedding_model"] == MODEL_BARE for c in db.chunks)
+
+    # Rows that remain locked across all passes leave remaining > 0 and complete False.
+    stuck_db = _FakeStampDB(
+        [
+            _make_chunk(1, meta_fp=META_FP),
+            _make_chunk(2, meta_fp=META_FP),
+        ],
+        always_locked_ids={2},
+    )
+    stuck_res = await eg.backfill_column_stamps_from_meta(
+        stuck_db,
+        expected_model=MODEL_BARE,
+        expected_dim=DIM,
+        target_version=TARGET_VERSION,
+        batch_size=1,
+        max_passes=3,
+        dry_run=False,
+    )
+    assert stuck_res["updated"] == 1
+    assert stuck_res["passes"] == 3
+    assert stuck_res["remaining"] == 1
+    assert stuck_res["complete"] is False
+    assert stuck_db.chunks[1]["embedding_model"] is None
+
+    # CLI exits with code 3 when apply leaves locked rows incomplete.
+    import contextlib
+
+    @contextlib.asynccontextmanager
+    async def _fake_connect(_db_url: Optional[str]):
+        yield stuck_db
+
+    monkeypatch.setattr(cli, "_connect", _fake_connect)
+    exit_code = await cli._run(
+        cli.build_parser().parse_args(
+            [
+                "backfill-stamps",
+                "--model",
+                MODEL_BARE,
+                "--dim",
+                str(DIM),
+                "--max-passes",
+                "2",
+                "--apply",
+            ]
+        )
+    )
+    assert exit_code == 3
+
+
+@pytest.mark.asyncio
+async def test_meta_fallback_when_metadata_has_unrelated_keys() -> None:
+    db = _FakeStampDB(
+        [
+            # metadata is non-empty JSONB with unrelated keys; fingerprint only in legacy meta
+            _make_chunk(1, meta_fp=META_FP, metadata={"source": "kbo", "page": 3}),
+            # metadata has blank fingerprint; legacy meta has valid fingerprint with whitespace
+            _make_chunk(
+                2,
+                meta_fp=f"  {META_FP}  ",
+                metadata={"embedding_fingerprint": "   ", "tag": "legacy"},
+            ),
+        ]
+    )
+
+    before = await eg.audit_inline_stamp_coverage(db)
+    assert before == {
+        "total": 2,
+        "meta_only": 2,
+        "column_only": 0,
+        "both": 0,
+        "neither": 0,
+    }
+
+    dry = await eg.backfill_column_stamps_from_meta(
+        db,
+        expected_model=MODEL_BARE,
+        expected_dim=DIM,
+        target_version=TARGET_VERSION,
+        dry_run=True,
+    )
+    assert dry["candidates"] == 2
+
+    applied = await eg.backfill_column_stamps_from_meta(
+        db,
+        expected_model=MODEL_BARE,
+        expected_dim=DIM,
+        target_version=TARGET_VERSION,
+        dry_run=False,
+    )
+    assert applied["updated"] == 2
+    assert applied["remaining"] == 0
+    assert applied["complete"] is True
+
+    after = await eg.audit_inline_stamp_coverage(db)
+    assert after == {
+        "total": 2,
+        "meta_only": 0,
+        "column_only": 0,
+        "both": 2,
+        "neither": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_verify_query_embedding_compatibility_none_model_checks_generation_dim() -> (
+    None
+):
+    gen = eg.Generation("g1", MODEL_BARE, DIM, TARGET_VERSION, "ACTIVE")
+
+    # Matching dim passes when query_embedding_model is None.
+    eg.verify_query_embedding_compatibility(
+        [0.01] * DIM,
+        query_embedding_model=None,
+        generation=gen,
+    )
+
+    # Mismatched dim raises even when query_embedding_model is None.
+    with pytest.raises(RetrievalContractViolation, match="dimension"):
+        eg.verify_query_embedding_compatibility(
+            [0.01] * 768,
+            query_embedding_model=None,
+            generation=gen,
+        )
+
+    # No generation => still returns without error when query_embedding_model is None.
+    eg.verify_query_embedding_compatibility(
+        [0.01] * 768,
+        query_embedding_model=None,
+        generation=None,
+        expected_model=MODEL_BARE,
+    )
+
+    # Retrieval path enforces dimension check before opening DB cursor when embedding_model=None.
+    db = _FakeStampDB([])
+    _seed_active(db)
+    with pytest.raises(RetrievalContractViolation, match="dimension"):
+        await retrieval.similarity_search(
+            db,
+            [0.01] * 768,
+            limit=3,
+            settings=_settings(rag_generation_gate_enabled=True),
+            embedding_model=None,
+        )
+    assert db.cursor_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_backfill_strips_model_and_preserves_conflicting_partial_stamps() -> None:
+    db = _FakeStampDB(
+        [
+            # 1: unstamped -> receives stripped model
+            _make_chunk(1, meta_fp=META_FP),
+            # 2: blank model with dim/version present -> treated as missing, stamped
+            _make_chunk(
+                2,
+                meta_fp=META_FP,
+                embedding_model="   ",
+                embedding_dim=DIM,
+                embedding_version=TARGET_VERSION,
+            ),
+            # 3: partial stamp with DIFFERENT model -> MUST NOT be overwritten
+            _make_chunk(
+                3,
+                meta_fp=META_FP,
+                embedding_model=OTHER_MODEL_SAME_DIM,
+                embedding_dim=None,
+                embedding_version=None,
+            ),
+            # 4: partial stamp with DIFFERENT dim -> MUST NOT be overwritten
+            _make_chunk(
+                4,
+                meta_fp=META_FP,
+                embedding_model=None,
+                embedding_dim=768,
+                embedding_version=None,
+            ),
+            # 5: partial stamp with matching model & dim, missing version -> stamped
+            _make_chunk(
+                5,
+                meta_fp=META_FP,
+                embedding_model=MODEL_BARE,
+                embedding_dim=DIM,
+                embedding_version=None,
+            ),
+        ]
+    )
+
+    dry = await eg.backfill_column_stamps_from_meta(
+        db,
+        expected_model=f"  {MODEL_BARE}  ",
+        expected_dim=DIM,
+        target_version=TARGET_VERSION,
+        dry_run=True,
+    )
+    assert dry["expected_model"] == MODEL_BARE
+    assert dry["candidates"] == 3
+
+    applied = await eg.backfill_column_stamps_from_meta(
+        db,
+        expected_model=f"  {MODEL_BARE}  ",
+        expected_dim=DIM,
+        target_version=TARGET_VERSION,
+        dry_run=False,
+    )
+    assert applied["expected_model"] == MODEL_BARE
+    assert applied["updated"] == 3
+    assert applied["remaining"] == 0
+    assert applied["complete"] is True
+
+    assert db.chunks[0]["embedding_model"] == MODEL_BARE
+    assert db.chunks[1]["embedding_model"] == MODEL_BARE
+    assert db.chunks[2]["embedding_model"] == OTHER_MODEL_SAME_DIM
+    assert db.chunks[2]["embedding_dim"] is None
+    assert db.chunks[3]["embedding_model"] is None
+    assert db.chunks[3]["embedding_dim"] == 768
+    assert db.chunks[4]["embedding_model"] == MODEL_BARE
+    assert db.chunks[4]["embedding_version"] == TARGET_VERSION

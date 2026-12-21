@@ -190,20 +190,24 @@ async def _run(args: argparse.Namespace) -> int:
                     )
                 )
             elif args.cmd == "backfill-stamps":
-                print(
-                    json.dumps(
-                        await eg.backfill_column_stamps_from_meta(
-                            conn,
-                            expected_model=args.model,
-                            expected_dim=args.dim,
-                            target_version=args.version,
-                            expected_index_version=args.index_version,
-                            batch_size=args.batch_size,
-                            dry_run=not args.apply,
-                        ),
-                        indent=2,
-                    )
+                out = await eg.backfill_column_stamps_from_meta(
+                    conn,
+                    expected_model=args.model,
+                    expected_dim=args.dim,
+                    target_version=args.version,
+                    expected_index_version=args.index_version,
+                    batch_size=args.batch_size,
+                    max_passes=args.max_passes,
+                    dry_run=not args.apply,
                 )
+                print(json.dumps(out, indent=2))
+                if not out["dry_run"] and not out.get("complete", True):
+                    print(
+                        f"incomplete: {out['remaining']} rows still unstamped "
+                        "(locked by live writers); re-run backfill-stamps",
+                        file=sys.stderr,
+                    )
+                    return 3
             elif args.cmd == "drop":
                 print(
                     json.dumps(
@@ -269,6 +273,13 @@ def build_parser() -> argparse.ArgumentParser:
     bs.add_argument("--version", type=int, default=2)
     bs.add_argument("--index-version", default="rag-v1")
     bs.add_argument("--batch-size", type=int, default=5000)
+    bs.add_argument(
+        "--max-passes",
+        type=int,
+        default=3,
+        help="retry passes for rows skipped because a writer held them (exit 3 "
+        "if still incomplete)",
+    )
     bs.add_argument(
         "--apply",
         action="store_true",
