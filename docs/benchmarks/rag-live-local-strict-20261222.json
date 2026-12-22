@@ -1,0 +1,128 @@
+{
+  "scope": "Isolated local RAG DB, deterministic test embeddings, strict topic scoring; no external model calls",
+  "exit_code": 1,
+  "summary": {
+    "cases": 5,
+    "recall@5": 0.0,
+    "recall@10": 0.0,
+    "mrr": 0.0,
+    "ndcg@10": 0.0,
+    "wrong_source_rate": 0.2,
+    "zero_hit_rate": 0.5,
+    "no_answer_violations": 0
+  },
+  "rows": [
+    {
+      "id": "ret-team-season-001",
+      "retrieved": [],
+      "zero_hit": true,
+      "scored_keys": [],
+      "recall@5": 0.0,
+      "recall@10": 0.0,
+      "mrr": 0.0,
+      "ndcg@10": 0.0,
+      "wrong_source": false,
+      "no_answer_violation": false
+    },
+    {
+      "id": "ret-team-season-002",
+      "retrieved": [],
+      "zero_hit": true,
+      "scored_keys": [],
+      "recall@5": 0.0,
+      "recall@10": 0.0,
+      "mrr": 0.0,
+      "ndcg@10": 0.0,
+      "wrong_source": false,
+      "no_answer_violation": false
+    },
+    {
+      "id": "ret-regulation-001",
+      "retrieved": [
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part34",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part8",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part28",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part18",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part14",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part12",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part24",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part25",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part2",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part5"
+      ],
+      "zero_hit": false,
+      "scored_keys": [
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained"
+      ],
+      "recall@5": 0.0,
+      "recall@10": 0.0,
+      "mrr": 0.0,
+      "ndcg@10": 0.0,
+      "wrong_source": true,
+      "no_answer_violation": false
+    },
+    {
+      "id": "ret-definition-001",
+      "retrieved": [
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part30",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part26",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part22",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part35",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part10",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part4",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part32",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part5",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part31",
+        "kbo_definitions:kbo_definitions:docs_kbo_metrics_explained#part25"
+      ],
+      "zero_hit": false,
+      "scored_keys": [
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained",
+        "kbo_definitions:docs_kbo_metrics_explained"
+      ],
+      "recall@5": 0.0,
+      "recall@10": 0.0,
+      "mrr": 0.0,
+      "ndcg@10": 0.0,
+      "wrong_source": false,
+      "no_answer_violation": false
+    },
+    {
+      "id": "ret-no-answer-001",
+      "retrieved": [],
+      "zero_hit": true,
+      "scored_keys": [],
+      "recall@5": null,
+      "recall@10": null,
+      "mrr": null,
+      "ndcg@10": null,
+      "wrong_source": false,
+      "no_answer_violation": false
+    }
+  ],
+  "failures": [
+    "FAIL: mrr regressed: 0.000 < baseline 1.000",
+    "FAIL: ndcg@10 regressed: 0.000 < baseline 1.000",
+    "FAIL: recall@10 regressed: 0.000 < baseline 1.000",
+    "FAIL: recall@5 regressed: 0.000 < baseline 1.000",
+    "FAIL: wrong_source_rate regressed: 0.200 > baseline 0.000",
+    "FAIL: zero_hit_rate regressed: 0.500 > baseline 0.000"
+  ]
+}

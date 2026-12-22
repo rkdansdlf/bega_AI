@@ -77,6 +77,7 @@ async def _live_retrieval(cases: List[rm.RetrievalCase]) -> Dict[str, list]:
                 {
                     "source_table": d.get("source_table"),
                     "source_row_id": d.get("source_row_id"),
+                    **({"topic_key": d["topic_key"]} if d.get("topic_key") else {}),
                 }
                 for d in docs
             ]

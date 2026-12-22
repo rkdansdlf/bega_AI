@@ -1,0 +1,59 @@
+{
+  "scope": "Two local AI completion smoke requests scored against recorded golden fixtures",
+  "limitations": [
+    "Fixture sources and live database source identifiers may differ. Scores do not establish production model quality.",
+    "No production RAG index or external model usage is proven by this test.",
+    "Golden source text is a fixed fixture, so numbers outside it are not proof of hallucination.",
+    "Live answer_sources are objects; the string-only golden citation adapter cannot assess citation precision or recall."
+  ],
+  "rows": [
+    {
+      "id": "gen-grounded-001",
+      "missing_numbers": [
+        "57",
+        "85"
+      ],
+      "non_answer_correct": true,
+      "citation_precision": null,
+      "citation_recall": null,
+      "phantom_citations": [],
+      "http_status": 200,
+      "verified": true,
+      "source_count": 1,
+      "model_usage_count": 0,
+      "fixture_passed": false,
+      "numbers_outside_fixture": [
+        "0.285",
+        "0.853",
+        "0.955",
+        "31"
+      ],
+      "entities_outside_fixture": [],
+      "citation_assessment": "Unavailable because live source objects do not match fixture identifiers."
+    },
+    {
+      "id": "gen-non-answer-001",
+      "missing_numbers": [],
+      "non_answer_correct": false,
+      "citation_precision": null,
+      "citation_recall": null,
+      "phantom_citations": [],
+      "http_status": 200,
+      "verified": false,
+      "source_count": 0,
+      "model_usage_count": 0,
+      "fixture_passed": false,
+      "numbers_outside_fixture": [
+        "1982",
+        "2031",
+        "2099"
+      ],
+      "entities_outside_fixture": [],
+      "citation_assessment": "Unavailable because live source objects do not match fixture identifiers."
+    }
+  ],
+  "observations": {
+    "gen-grounded-001": "The live tool was get_team_summary for LG 2025. It returned top batters and pitchers without team win/loss totals.",
+    "gen-non-answer-001": "The live response rejected the out-of-range season and requested a corrected year. The fixture expects a different exact non-answer marker."
+  }
+}
