@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from ..config import DEFAULT_EMBED_DIM
 from .exceptions import DBRetrievalError
+from .placeholder_players import mentions_placeholder_player
 
 try:
     import oracledb
@@ -1228,6 +1229,7 @@ def _finalize_oracle_rows(
             ),
         )
         for row in rows
+        if not mentions_placeholder_player(row)
     ]
     enforce_result_contract(
         normalized,

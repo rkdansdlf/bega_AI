@@ -42,6 +42,7 @@ test_rag_search.py
 !/tests/
 !/tests/test_build_info.py
 !/tests/test_cross_team_duplicate_workflow.py
+!/tests/test_placeholder_player_block.py
 !/tests/test_resolve_unresolved_cross_team_csv.py
 !/tests/test_retrieval_content_hash.py
 !/tests/test_baseball_external_collection_policy.py

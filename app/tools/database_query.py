@@ -17,6 +17,7 @@ from app.core import kbo_metrics
 from app.core.game_status import completed_game_status_sql
 from app.core.baseball_query import adapt_baseball_connection
 from app.core.oracle_baseball import is_oracle_baseball_connection
+from app.core.placeholder_players import real_player_sql
 from app.tools.team_code_resolver import CANONICAL_CODES, TeamCodeResolver
 from app.tools.team_mapping_loader import (
     fetch_team_mapping_rows,
@@ -748,7 +749,8 @@ class DatabaseQueryTool:
                         ELSE 1
                     END AS canonical_match_order
                 FROM player_basic
-                WHERE (LOWER(name) = LOWER(%s) OR LOWER(name) LIKE LOWER(%s))
+                WHERE {real_player_sql("player_id")}
+                  AND (LOWER(name) = LOWER(%s) OR LOWER(name) LIKE LOWER(%s))
                 ORDER BY exact_match_order, canonical_match_order, player_id
                 LIMIT 6
             """
@@ -1123,7 +1125,8 @@ class DatabaseQueryTool:
                             ON {stats_alias}.player_id = pb.player_id
                         LEFT JOIN teams t
                             ON {stats_alias}.team_code = t.team_id
-                        WHERE LOWER(pb.name) LIKE LOWER(%s)
+                        WHERE {real_player_sql(f"{stats_alias}.player_id")}
+                          AND LOWER(pb.name) LIKE LOWER(%s)
                           ESCAPE '!'
                           AND {stats_alias}.season = %s
                     )
@@ -1148,10 +1151,11 @@ class DatabaseQueryTool:
                 return [dict(row) for row in await cursor.fetchall()]
 
             await cursor.execute(
-                """
+                f"""
                     SELECT DISTINCT player_id, name
                     FROM player_basic
-                    WHERE LOWER(name) = LOWER(%s)
+                    WHERE {real_player_sql("player_id")}
+                      AND LOWER(name) = LOWER(%s)
                     ORDER BY player_id
                     LIMIT 2
                 """,
@@ -1400,6 +1404,7 @@ class DatabaseQueryTool:
                 JOIN player_season_batting psb
                     ON psb.player_id = pb.player_id
                     AND psb.season = %s
+                    AND {real_player_sql("pb.player_id")}
                 LEFT JOIN teams t
                     ON psb.team_code = t.team_id
             )
@@ -1449,6 +1454,7 @@ class DatabaseQueryTool:
                 JOIN player_season_pitching psp
                     ON psp.player_id = pb.player_id
                     AND psp.season = %s
+                    AND {real_player_sql("pb.player_id")}
                 LEFT JOIN teams t
                     ON psp.team_code = t.team_id
             )
@@ -1817,7 +1823,8 @@ class DatabaseQueryTool:
                                     psb.id DESC
                             ) AS canonical_row_number
                         FROM player_season_batting psb
-                        WHERE psb.season = %s
+                        WHERE {real_player_sql("psb.player_id")}
+                          AND psb.season = %s
                           AND psb.league = 'REGULAR'
                     ),
                     latest_batting AS (
@@ -1951,7 +1958,8 @@ class DatabaseQueryTool:
                                     psp.id DESC
                             ) AS canonical_row_number
                         FROM player_season_pitching psp
-                        WHERE psp.season = %s
+                        WHERE {real_player_sql("psp.player_id")}
+                          AND psp.season = %s
                           AND psp.league = 'REGULAR'
                     ),
                     latest_pitching AS (
@@ -2085,12 +2093,13 @@ class DatabaseQueryTool:
             cursor = self.connection.cursor(row_factory=dict_row)
 
             # 타격 테이블과 투구 테이블 모두에서 검색
-            search_query = """
+            search_query = f"""
                 SELECT DISTINCT pb.name as player_name, t.team_name, 'batting' as position_type
                 FROM player_season_batting psb
                 JOIN player_basic pb ON psb.player_id = pb.player_id
                 LEFT JOIN teams t ON psb.team_code = t.team_id
-                WHERE LOWER(pb.name) LIKE LOWER(%s) 
+                WHERE {real_player_sql("psb.player_id")}
+                  AND LOWER(pb.name) LIKE LOWER(%s)
                 AND psb.season = %s 
                 
                 UNION
@@ -2099,7 +2108,8 @@ class DatabaseQueryTool:
                 FROM player_season_pitching psp
                 JOIN player_basic pb ON psp.player_id = pb.player_id
                 LEFT JOIN teams t ON psp.team_code = t.team_id
-                WHERE LOWER(pb.name) LIKE LOWER(%s) 
+                WHERE {real_player_sql("psp.player_id")}
+                  AND LOWER(pb.name) LIKE LOWER(%s)
                 AND psp.season = %s 
                 
                 ORDER BY player_name
@@ -3244,7 +3254,8 @@ class DatabaseQueryTool:
                             END
                         ) AS starter_games
                     FROM player_season_pitching
-                    WHERE season = %s
+                    WHERE {real_player_sql("player_id")}
+                      AND season = %s
                       AND league = %s
                       AND level = %s
                     GROUP BY 1
@@ -4159,7 +4170,7 @@ class DatabaseQueryTool:
             cursor = self.connection.cursor(row_factory=dict_row)
 
             # 팀 상위 타자들 조회 (OPS 기준, 역할 분류 포함)
-            batters_query = """
+            batters_query = f"""
                 SELECT pb.name as player_name, psb.avg, psb.obp, psb.slg, psb.ops,
                        psb.home_runs, psb.rbi, psb.plate_appearances,
                        CASE
@@ -4170,7 +4181,8 @@ class DatabaseQueryTool:
                 FROM player_season_batting psb
                 JOIN player_basic pb ON psb.player_id = pb.player_id
                 LEFT JOIN teams t ON psb.team_code = t.team_id
-                WHERE psb.team_code = ANY(%s)
+                WHERE {real_player_sql("psb.player_id")}
+                  AND psb.team_code = ANY(%s)
                 AND psb.season = %s
                 AND psb.league = 'REGULAR'
                 AND psb.plate_appearances >= 50
@@ -4190,7 +4202,7 @@ class DatabaseQueryTool:
                 result["found"] = True
 
             # 팀 상위 투수들 조회 (ERA 기준, 역할 분류 포함)
-            pitchers_query = """
+            pitchers_query = f"""
                 SELECT pb.name as player_name, psp.era, psp.whip, psp.wins, psp.losses,
                        psp.saves, psp.holds, psp.innings_pitched, psp.strikeouts,
                        psp.games_started,
@@ -4202,7 +4214,8 @@ class DatabaseQueryTool:
                        END as role
                 FROM player_season_pitching psp
                 JOIN player_basic pb ON psp.player_id = pb.player_id
-                WHERE psp.team_code = ANY(%s)
+                WHERE {real_player_sql("psp.player_id")}
+                  AND psp.team_code = ANY(%s)
                 AND psp.season = %s
                 AND psp.league = 'REGULAR'
                 AND psp.innings_pitched >= 20
@@ -4272,10 +4285,11 @@ class DatabaseQueryTool:
             cursor = self.connection.cursor(row_factory=dict_row)
 
             # 1. 먼저 player_id 조회
-            player_query = """
+            player_query = f"""
                 SELECT player_id, name, team_id 
                 FROM player_basic 
-                WHERE name LIKE %s
+                WHERE {real_player_sql("player_id")}
+                  AND name LIKE %s
                 LIMIT 1
             """
             await cursor.execute(player_query, (f"%{player_name}%",))
@@ -4436,7 +4450,7 @@ class DatabaseQueryTool:
                 level=_PLAYER_SEASON_KBO1_LEVEL,
             )
 
-            avg_query = """
+            avg_query = f"""
                 SELECT 
                     ROUND(AVG(avg)::numeric, 3) as lg_avg,
                     ROUND(AVG(obp)::numeric, 3) as lg_obp,
@@ -4446,14 +4460,16 @@ class DatabaseQueryTool:
                 FROM (
                     SELECT avg, obp, slg, ops, NULL as earned_runs, NULL as innings_pitched 
                     FROM player_season_batting
-                    WHERE season = %s
+                    WHERE {real_player_sql("player_id")}
+                      AND season = %s
                       AND league = %s
                       AND level = %s
                       AND plate_appearances >= %s
                     UNION ALL
                     SELECT NULL, NULL, NULL, NULL, earned_runs, innings_pitched 
                     FROM player_season_pitching
-                    WHERE season = %s
+                    WHERE {real_player_sql("player_id")}
+                      AND season = %s
                       AND league = %s
                       AND level = %s
                       AND innings_pitched >= %s
@@ -4668,7 +4684,8 @@ class DatabaseQueryTool:
                         SUM(home_runs) as total_hr,
                         SUM(rbi) as total_rbi
                     FROM player_season_batting
-                    WHERE season = %s
+                    WHERE {real_player_sql("player_id")}
+                      AND season = %s
                       AND league = %s
                       AND level = %s
                     GROUP BY 1
@@ -4723,7 +4740,8 @@ class DatabaseQueryTool:
                             2
                         ) as avg_era
                     FROM player_season_pitching
-                    WHERE season = %s
+                    WHERE {real_player_sql("player_id")}
+                      AND season = %s
                       AND league = %s
                       AND level = %s
                     GROUP BY 1
@@ -4785,7 +4803,8 @@ class DatabaseQueryTool:
                             END
                         ) as avg_era
                     FROM player_season_pitching
-                    WHERE season = %s
+                    WHERE {real_player_sql("player_id")}
+                      AND season = %s
                       AND league = %s
                       AND level = %s
                     GROUP BY 1
@@ -5480,17 +5499,20 @@ class DatabaseQueryTool:
             await self._ensure_team_mappings_loaded()
             cursor = self.connection.cursor(row_factory=dict_row)
             await cursor.execute(
-                """
+                f"""
                 SELECT
                     (SELECT ROUND(AVG(ops)::numeric, 3)
                      FROM player_season_batting
-                     WHERE season = %s AND league = 'REGULAR' AND plate_appearances >= 50) as league_ops,
+                     WHERE {real_player_sql("player_id")}
+                       AND season = %s AND league = 'REGULAR' AND plate_appearances >= 50) as league_ops,
                     (SELECT ROUND((SUM(earned_runs) * 9.0 / NULLIF(SUM(innings_pitched), 0))::numeric, 2)
                      FROM player_season_pitching
-                     WHERE season = %s AND league = 'REGULAR' AND innings_pitched >= 10) as league_era,
+                     WHERE {real_player_sql("player_id")}
+                       AND season = %s AND league = 'REGULAR' AND innings_pitched >= 10) as league_era,
                     (SELECT ROUND(AVG(fip)::numeric, 2)
                      FROM player_season_pitching
-                     WHERE season = %s AND league = 'REGULAR' AND innings_pitched >= 10 AND fip IS NOT NULL) as league_fip
+                     WHERE {real_player_sql("player_id")}
+                       AND season = %s AND league = 'REGULAR' AND innings_pitched >= 10 AND fip IS NOT NULL) as league_fip
                 """,
                 (year, year, year),
             )
@@ -5500,7 +5522,7 @@ class DatabaseQueryTool:
             league_fip = self.safe_float(league_row.get("league_fip"), 0.0)
 
             await cursor.execute(
-                """
+                f"""
                 SELECT
                     psb.player_id,
                     pb.name as player_name,
@@ -5522,7 +5544,8 @@ class DatabaseQueryTool:
                     psb.rbi
                 FROM player_season_batting psb
                 JOIN player_basic pb ON psb.player_id = pb.player_id
-                WHERE psb.team_code = ANY(%s)
+                WHERE {real_player_sql("psb.player_id")}
+                  AND psb.team_code = ANY(%s)
                   AND psb.season = %s
                   AND psb.league = 'REGULAR'
                   AND psb.plate_appearances >= 50
@@ -5626,7 +5649,7 @@ class DatabaseQueryTool:
                 )
 
             await cursor.execute(
-                """
+                f"""
                 SELECT
                     psp.player_id,
                     pb.name as player_name,
@@ -5640,7 +5663,8 @@ class DatabaseQueryTool:
                     psp.innings_pitched
                 FROM player_season_pitching psp
                 JOIN player_basic pb ON psp.player_id = pb.player_id
-                WHERE psp.team_code = ANY(%s)
+                WHERE {real_player_sql("psp.player_id")}
+                  AND psp.team_code = ANY(%s)
                   AND psp.season = %s
                   AND psp.league = 'REGULAR'
                   AND psp.innings_pitched >= 20
@@ -5895,10 +5919,11 @@ class DatabaseQueryTool:
             await self._ensure_team_mappings_loaded()
             cursor = self.connection.cursor(row_factory=dict_row)
             await cursor.execute(
-                """
+                f"""
                 SELECT player_id, name
                 FROM player_basic
-                WHERE LOWER(name) = LOWER(%s) OR LOWER(name) LIKE LOWER(%s)
+                WHERE {real_player_sql("player_id")}
+                  AND (LOWER(name) = LOWER(%s) OR LOWER(name) LIKE LOWER(%s))
                 ORDER BY CASE WHEN LOWER(name) = LOWER(%s) THEN 0 ELSE 1 END, player_id ASC
                 LIMIT 1
                 """,
@@ -6564,7 +6589,7 @@ class DatabaseQueryTool:
             result["position_name"] = position_names.get(position_id, position_id)
 
             min_plate_appearances = max(0, int(min_plate_appearances or 0))
-            duplicate_rows_query = """
+            duplicate_rows_query = f"""
                 WITH primary_positions AS (
                     SELECT
                         player_id,
@@ -6582,7 +6607,8 @@ class DatabaseQueryTool:
                 JOIN primary_positions pp
                   ON pp.player_id = psb.player_id
                  AND pp.rn = 1
-                WHERE psb.season = %s
+                WHERE {real_player_sql("psb.player_id")}
+                  AND psb.season = %s
                   AND psb.league = %s
                   AND psb.level = %s
                   AND pp.position_id = %s
@@ -6632,7 +6658,7 @@ class DatabaseQueryTool:
                 }
                 return result
 
-            average_query = """
+            average_query = f"""
                 WITH primary_positions AS (
                     SELECT
                         player_id,
@@ -6658,7 +6684,8 @@ class DatabaseQueryTool:
                 JOIN primary_positions pp
                   ON pp.player_id = psb.player_id
                  AND pp.rn = 1
-                WHERE psb.season = %s
+                WHERE {real_player_sql("psb.player_id")}
+                  AND psb.season = %s
                   AND pp.position_id = %s
                   AND psb.league = %s
                   AND psb.level = %s
