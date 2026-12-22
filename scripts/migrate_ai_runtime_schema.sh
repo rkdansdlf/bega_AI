@@ -57,4 +57,14 @@ case "${CHAT_SEMANTIC_CACHE_VECTOR_INDEX_ENABLED:-false}" in
     ;;
 esac
 
+# Rejects crawler writes of franchise-alias season rows, so an operator enables it
+# only after the duplicates are retired and the crawler writes modern codes.
+case "${CROSS_TEAM_DUPLICATE_GUARD_ENABLED:-false}" in
+  1|true|TRUE|yes|YES)
+    psql --set ON_ERROR_STOP=1 \
+      --file "${AI_ROOT}/app/db/migrations/012_cross_team_duplicate_guard.sql" \
+      "${DB_URL}"
+    ;;
+esac
+
 printf '%s\n' "AI runtime schema migration completed."
