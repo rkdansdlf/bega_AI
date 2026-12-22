@@ -12,6 +12,7 @@ on:
       - 'main.py'
       - 'requirements.txt'
       - 'requirements-dev'
+      - 'requirements-guard.txt'
       - 'Dockerfile'
       - 'pytest.ini'
       - '.github/workflows/ai-pr-gate.yml'

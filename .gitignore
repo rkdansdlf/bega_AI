@@ -26,6 +26,7 @@ scripts/migration_progress.json
 migration.log
 server_log.txt
 *.txt
+!/requirements-guard.txt
 !scripts/smoke_chatbot_quality_db_fast_path_candidates_23.txt
 
 # Local diagnostics and generated artifacts

@@ -18,6 +18,7 @@ on:
       - 'main.py'
       - 'requirements.txt'
       - 'requirements-dev'
+      - 'requirements-guard.txt'
       - 'Dockerfile'
       - 'pytest.ini'
       - '.github/workflows/ci.yml'
@@ -167,6 +168,7 @@ jobs:
         run: |
           pip-audit -r requirements.txt
           pip-audit -r requirements-dev
+          pip-audit -r requirements-guard.txt
       
       - name: Security Summary
         run: |
