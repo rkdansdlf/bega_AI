@@ -13,7 +13,7 @@ import os
 import socket
 import uuid
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import psycopg
 from psycopg_pool import AsyncConnectionPool
