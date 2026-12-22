@@ -102,8 +102,8 @@ from ..coach.cache import (
     COACH_INTERNAL_ERROR_CODE,
     COACH_JSON_DECODE_ERROR_CODE,
     COACH_LLM_TIMEOUT_ERROR_CODE,
-    COACH_NO_JSON_FOUND_ERROR_CODE,
     COACH_NON_RETRYABLE_ERROR_CODE,
+    COACH_NO_JSON_FOUND_ERROR_CODE,
     COACH_OCI_MAPPING_DEGRADED_ERROR_CODE,
     COACH_REQUEST_MODE_MANUAL,
     COACH_STREAM_CANCELLED_ERROR_CODE,
@@ -118,6 +118,10 @@ from ..coach.cache import (
     VOLATILE_CACHE_TTL_SECONDS,
     _attach_response_analysis_type,
     _build_cache_lease_owner,
+    _cache_error_code_from_exception,
+    _cache_error_code_from_parse_meta,
+    _cache_error_message_for_user,
+    _cache_status_response,
     _cache_ttl_seconds_for_status_bucket,
     _cached_payload_meta,
     _calc_pending_reference_age_seconds,
@@ -126,10 +130,12 @@ from ..coach.cache import (
     _claim_cache_generation as _cache_claim_cache_generation,
     _claim_cache_generation_once,
     _determine_cache_gate,
+    _extract_cached_payload,
     _heartbeat_cache_lease as _cache_heartbeat_cache_lease,
     _insert_pending_cache_row,
     _is_pending_cache_stale,
     _is_retryable_cache_error_code,
+    _merge_cache_contract_meta,
     _normalize_attempt_count,
     _normalize_cached_response,
     _read_completed_cache_if_fresh,
@@ -140,6 +146,15 @@ from ..coach.cache import (
     _store_completed_cache,
     _store_failed_cache,
     _wrap_cached_payload,
+)
+from ..coach.deterministic import (
+    _build_deterministic_coach_response,
+    _build_deterministic_headline,
+    _build_deterministic_markdown,
+    _completed_focus_fallback_summary,
+    _finalize_deterministic_metrics,
+    _should_short_circuit_to_deterministic_response,
+    _should_use_team_level_scheduled_fallback,
 )
 from ..coach.evidence_assessment import (
     COACH_ANALYSIS_TYPE_PREVIEW,
@@ -1408,15 +1423,6 @@ def _compact_key_metric_value(value: Any) -> str:
     return _truncate_text_naturally(text, max_length=MAX_KEY_METRIC_VALUE_LENGTH)
 
 
-def _finalize_deterministic_metrics(
-    metrics: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    for metric in metrics:
-        if isinstance(metric, dict):
-            metric["value"] = _compact_key_metric_value(metric.get("value"))
-    return metrics[:5]
-
-
 def _summarize_lineup_players(players: List[str], limit: int = 4) -> str:
     normalized = [player for player in players if player][:limit]
     if not normalized:
@@ -1842,45 +1848,6 @@ def _is_manual_recent_form_fast_path_eligible(
     return focus == ["recent_form"]
 
 
-def _should_short_circuit_to_deterministic_response(
-    *,
-    request_mode: str,
-    fact_sheet: CoachFactSheet,
-    game_status_bucket: str = "UNKNOWN",
-    grounding_reasons: Optional[List[str]] = None,
-    resolved_focus: Optional[List[str]] = None,
-    tool_results: Optional[Dict[str, Any]] = None,
-    evidence: Optional[GameEvidence] = None,
-) -> bool:
-    if request_mode == COACH_REQUEST_MODE_AUTO:
-        return True
-    if _is_manual_recent_form_fast_path_eligible(request_mode, resolved_focus):
-        return True
-    # 경기 예측(SCHEDULED manual_detail)에서도 LLM을 호출한다.
-    # 과거에는 선발·라인업이 모두 미확정이면 무조건 deterministic 으로 단락했으나,
-    # 미래 경기는 거의 항상 라인업 미발표라 예측이 결정론 boilerplate 로 고정됐다.
-    # 라인업/선발 미확정 자체로는 단락하지 않고, 아래의 데이터 충분성 게이트
-    # (균형 커버리지 + 최소 fact 수)가 LLM 호출 여부를 결정하도록 위임한다.
-    # 미발표 라인업 환각은 _sanitize_scheduled_unconfirmed_lineup_entities,
-    # validate_response_against_fact_sheet, _scheduled_output_guard_reasons 가 방어한다.
-    if _is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-    ):
-        return True
-    # 팀 균형: away 가 있는데 한 팀만 tool 커버 → 비대칭 근거로 LLM 환각 위험 → deterministic.
-    if (
-        tool_results is not None
-        and evidence is not None
-        and not _has_balanced_tool_coverage(tool_results, evidence)
-    ):
-        return True
-    # 최소 근거: 실데이터 fact 가 너무 적으면 LLM 호출이 무의미 → deterministic.
-    if fact_sheet.supported_fact_count < COACH_MIN_LLM_FACT_COUNT:
-        return True
-    return fact_sheet.supported_fact_count <= 0
-
-
 def _is_scheduled_partial_manual_request(
     request_mode: str,
     *,
@@ -2099,96 +2066,6 @@ def _resolve_coach_empty_chunk_retry_limit(
     return -1
 
 
-def _extract_cached_payload(
-    cached_data: Dict[str, Any],
-    *,
-    request_mode: str = COACH_REQUEST_MODE_MANUAL,
-    analysis_type: Optional[str] = None,
-) -> tuple[Dict[str, Any], Dict[str, Any]]:
-    if isinstance(cached_data, dict) and isinstance(cached_data.get("response"), dict):
-        response = cached_data["response"]
-        meta = cached_data.get("_meta", {})
-    else:
-        response = cached_data
-        meta = {}
-    normalized_analysis_type = _normalize_analysis_type(
-        analysis_type
-    ) or _normalize_analysis_type(meta.get("analysis_type"))
-    normalized = _attach_response_analysis_type(
-        _normalize_cached_response(response),
-        normalized_analysis_type,
-    )
-    meta_defaults = _build_meta_payload_defaults(
-        generation_mode=_default_generation_mode_for_request_mode(
-            request_mode=request_mode,
-            analysis_type=normalized_analysis_type,
-            generation_mode=meta.get("generation_mode"),
-            validation_status="success",
-        ),
-        data_quality=str(meta.get("data_quality") or "partial"),
-        used_evidence=list(meta.get("used_evidence") or []),
-        cache_key=meta.get("cache_key"),
-        resolved_cache_key=meta.get("resolved_cache_key"),
-        expected_cache_key=meta.get("expected_cache_key"),
-        prompt_version=meta.get("prompt_version"),
-        starter_signature=meta.get("starter_signature"),
-        lineup_signature=meta.get("lineup_signature"),
-        cache_key_mismatch=bool(meta.get("cache_key_mismatch")),
-        analysis_type=normalized_analysis_type,
-        game_status_bucket=str(meta.get("game_status_bucket") or "UNKNOWN"),
-        grounding_warnings=list(meta.get("grounding_warnings") or []),
-        grounding_reasons=list(meta.get("grounding_reasons") or []),
-        supported_fact_count=int(meta.get("supported_fact_count") or 0),
-        cache_error_code=meta.get("cache_error_code"),
-        retryable_failure=bool(meta.get("retryable_failure")),
-        dependency_degraded=bool(meta.get("dependency_degraded")),
-        attempt_count=int(meta.get("attempt_count") or 0),
-        cache_row_missing=bool(meta.get("cache_row_missing")),
-        recovered_from_missing_row=bool(meta.get("recovered_from_missing_row")),
-        cache_finalize_conflict=bool(meta.get("cache_finalize_conflict")),
-        lease_lost=bool(meta.get("lease_lost")),
-    )
-    return normalized, meta_defaults
-
-
-def _merge_cache_contract_meta(
-    meta_payload: Dict[str, Any],
-    contract_meta: Dict[str, Any],
-) -> Dict[str, Any]:
-    merged = dict(meta_payload)
-    for key, value in contract_meta.items():
-        if merged.get(key) in (None, "", []):
-            merged[key] = value
-    return merged
-
-
-def _cache_status_response(
-    *,
-    headline: str,
-    coach_note: str,
-    detail: str,
-) -> Dict[str, Any]:
-    return {
-        "headline": headline,
-        "sentiment": "neutral",
-        "key_metrics": [],
-        "analysis": {
-            "strengths": [],
-            "weaknesses": [],
-            "risks": [],
-        },
-        "detailed_markdown": detail,
-        "coach_note": coach_note,
-    }
-
-
-def _cache_error_message_for_user(code: str) -> str:
-    normalized = _sanitize_cache_error_code(code)
-    return COACH_CACHE_ERROR_MESSAGES.get(
-        normalized, COACH_CACHE_ERROR_MESSAGES[COACH_INTERNAL_ERROR_CODE]
-    )
-
-
 def _coach_public_error_payload(
     code: str = COACH_INTERNAL_ERROR_CODE,
     *,
@@ -2205,43 +2082,6 @@ def _coach_public_error_payload(
         "message": message,
         "retryable": retryable,
     }
-
-
-def _cache_error_code_from_exception(exc: Exception) -> str:
-    text = str(exc or "").lower()
-    if isinstance(exc, TimeoutError) or ("coach_llm" in text and "timeout" in text):
-        return COACH_LLM_TIMEOUT_ERROR_CODE
-    if "readtimeout" in text or "request timeout" in text:
-        return COACH_LLM_TIMEOUT_ERROR_CODE
-    if "empty response" in text or "empty_choices" in text:
-        return COACH_EMPTY_RESPONSE_ERROR_CODE
-    if "no json found" in text:
-        return COACH_NO_JSON_FOUND_ERROR_CODE
-    if "json decode error" in text or "invalid control character" in text:
-        return COACH_JSON_DECODE_ERROR_CODE
-    if (
-        "failed to load mappings from oci" in text
-        or "server closed the connection unexpectedly" in text
-        or "oci" in text
-        and "mapping" in text
-    ):
-        return COACH_OCI_MAPPING_DEGRADED_ERROR_CODE
-    if "unsupported_entity_name" in text:
-        return COACH_UNSUPPORTED_ENTITY_ERROR_CODE
-    if "grounding_validation_failed" in text:
-        return COACH_UNSUPPORTED_CLAIM_ERROR_CODE
-    return COACH_INTERNAL_ERROR_CODE
-
-
-def _cache_error_code_from_parse_meta(parse_meta: Dict[str, Any]) -> str:
-    code = str(parse_meta.get("error_code") or "").strip().lower()
-    if code in {
-        COACH_EMPTY_RESPONSE_ERROR_CODE,
-        COACH_NO_JSON_FOUND_ERROR_CODE,
-        COACH_JSON_DECODE_ERROR_CODE,
-    }:
-        return code
-    return COACH_INTERNAL_ERROR_CODE
 
 
 async def _iterate_coach_llm_with_keepalive(
@@ -3345,12 +3185,6 @@ def _recent_sample_size(team_data: Dict[str, Any]) -> int:
     return sum(int(summary.get(key, 0) or 0) for key in ("wins", "losses", "draws"))
 
 
-def _should_use_team_level_scheduled_fallback(evidence: GameEvidence) -> bool:
-    return _normalize_game_status_bucket(
-        evidence.game_status_bucket
-    ) == "SCHEDULED" and not _has_confirmed_lineup_details(evidence)
-
-
 def _recent_record_metric_fragment(team_name: str, team_data: Dict[str, Any]) -> str:
     summary = _recent_summary(team_data)
     total_games = _recent_sample_size(team_data)
@@ -3972,21 +3806,6 @@ def _stable_completed_copy_index(
     seed = "|".join(str(part or "") for part in seed_parts)
     value = sum((index + 1) * ord(char) for index, char in enumerate(seed))
     return value % count
-
-
-def _completed_focus_fallback_summary(
-    evidence: Optional[GameEvidence],
-    focus: str,
-    *,
-    salt: Optional[str] = None,
-) -> str:
-    variants = COMPLETED_FOCUS_FALLBACK_VARIANTS.get(focus)
-    if not variants:
-        return FOCUS_SECTION_GENERIC_SUMMARIES.get(
-            focus, "확인 가능한 실데이터 기준으로 추가 근거가 제한적입니다."
-        )
-    index = _stable_completed_copy_index(evidence, salt or focus, len(variants))
-    return variants[index]
 
 
 def _completed_limited_recent_text(
@@ -5432,163 +5251,6 @@ def _build_deterministic_analysis(
     }
 
 
-def _build_deterministic_headline(
-    evidence: GameEvidence,
-    tool_results: Dict[str, Any],
-) -> str:
-    review_mode = _is_completed_review(evidence)
-    clutch_moments = _clutch_moments(tool_results)
-    review_summary_item = (
-        _primary_review_summary_item(evidence) if review_mode else None
-    )
-    result_scoreline = _completed_scoreline_text(evidence)
-    result_winner = _completed_winner_name(evidence)
-    if evidence.stage_label != "REGULAR" and evidence.series_state:
-        series_score_text = _series_score_text(evidence)
-        series_context_label = _series_context_label(evidence) or evidence.round_display
-        if review_mode and result_scoreline:
-            if result_winner:
-                return (
-                    f"{series_context_label} {result_scoreline} 경기, "
-                    f"{result_winner} 승리 리뷰"
-                )
-            if _completed_game_is_draw(evidence):
-                return f"{series_context_label} {result_scoreline} 무승부 리뷰"
-        if series_score_text:
-            return f"{series_score_text}, {series_context_label}"
-        return f"{series_context_label}, {evidence.away_team_name}-{evidence.home_team_name}"
-    if review_mode and result_winner and review_summary_item:
-        return f"{result_winner} 승리, {review_summary_item}"
-    if review_mode and result_winner and result_scoreline:
-        return f"{result_scoreline} 경기, {result_winner} 승리 리뷰"
-    if review_mode and _completed_game_is_draw(evidence) and result_scoreline:
-        return f"{result_scoreline} 무승부, 데이터 기반 경기 리뷰"
-    if review_mode and clutch_moments:
-        top_moment = clutch_moments[0]
-        batter_name = _normalize_name_token(top_moment.get("batter_name")) or "승부처"
-        return (
-            f"{batter_name}의 {top_moment.get('inning_label', '핵심 장면')}, "
-            f"{evidence.away_team_name}-{evidence.home_team_name} 경기 리뷰"
-        )
-    if review_mode and review_summary_item:
-        return (
-            f"{review_summary_item}, "
-            f"{evidence.away_team_name}-{evidence.home_team_name} 경기 리뷰"
-        )
-    if evidence.home_pitcher or evidence.away_pitcher:
-        return (
-            f"{evidence.away_pitcher or evidence.away_team_name} vs "
-            f"{evidence.home_pitcher or evidence.home_team_name}, "
-            f"{'경기 리뷰' if review_mode else '승부처 해석'}"
-        )
-    if review_mode:
-        return f"{evidence.away_team_name} vs {evidence.home_team_name}, 데이터 기반 경기 리뷰"
-    return f"{evidence.away_team_name} vs {evidence.home_team_name}, 데이터 기반 코치 브리핑"
-
-
-def _build_deterministic_markdown(
-    evidence: GameEvidence,
-    tool_results: Dict[str, Any],
-    resolved_focus: Optional[List[str]] = None,
-    grounding_warnings: Optional[List[str]] = None,
-) -> str:
-    if _should_use_team_level_scheduled_fallback(evidence):
-        analysis = _build_scheduled_team_level_deterministic_analysis(
-            evidence, tool_results
-        )
-        sections: List[str] = []
-
-        snapshot_lines = _build_scheduled_team_level_snapshot_lines(
-            evidence, tool_results
-        )
-        if snapshot_lines:
-            sections.append("## 경기 전 스냅샷")
-            sections.extend(snapshot_lines)
-
-        if resolved_focus:
-            for focus in resolved_focus:
-                header = _focus_section_header(focus, evidence.game_status_bucket)
-                if not header:
-                    continue
-                sections.append(header)
-                sections.append(
-                    f"- {_scheduled_team_level_focus_summary(focus, evidence, tool_results)}"
-                )
-
-        sections.append("## 코치 판단")
-        sections.append(f"- {analysis.get('verdict') or analysis.get('summary')}")
-
-        if analysis.get("why_it_matters"):
-            sections.append("## 왜 중요한가")
-            sections.extend(f"- {item}" for item in analysis["why_it_matters"])
-
-        if analysis.get("swing_factors"):
-            sections.append("## 승부 스윙 포인트")
-            sections.extend(f"- {item}" for item in analysis["swing_factors"])
-
-        if analysis.get("watch_points"):
-            sections.append("## 체크 포인트")
-            sections.extend(f"- {item}" for item in analysis["watch_points"])
-
-        if analysis.get("uncertainty"):
-            sections.append("## 불확실성")
-            sections.extend(f"- {item}" for item in analysis["uncertainty"])
-
-        return _truncate_text_naturally(
-            "\n".join(sections),
-            max_length=1500,
-            preserve_newlines=True,
-        )
-
-    review_mode = _is_completed_review(evidence)
-    analysis = _build_deterministic_analysis(evidence, tool_results)
-    sections: List[str] = []
-
-    if _normalize_game_status_bucket(evidence.game_status_bucket) == "SCHEDULED":
-        snapshot_lines = _build_scheduled_team_level_snapshot_lines(
-            evidence, tool_results
-        )
-        if snapshot_lines:
-            sections.append("## 경기 전 스냅샷")
-            sections.extend(snapshot_lines)
-
-    if resolved_focus:
-        for focus in resolved_focus:
-            header = _focus_section_header(focus, evidence.game_status_bucket)
-            if not header:
-                continue
-            sections.append(header)
-            if review_mode:
-                sections.append(
-                    f"- {_completed_review_focus_summary(focus, evidence, tool_results, grounding_warnings=grounding_warnings)}"
-                )
-
-    sections.append("## 결과 진단" if review_mode else "## 코치 판단")
-    sections.append(f"- {analysis.get('verdict') or analysis.get('summary')}")
-
-    if analysis.get("why_it_matters"):
-        sections.append("## 결과를 가른 이유" if review_mode else "## 왜 중요한가")
-        sections.extend(f"- {item}" for item in analysis["why_it_matters"])
-
-    if analysis.get("swing_factors"):
-        sections.append("## 실제 전환점" if review_mode else "## 승부 스윙 포인트")
-        sections.extend(f"- {item}" for item in analysis["swing_factors"])
-
-    if analysis.get("watch_points"):
-        sections.append("## 다시 볼 장면" if review_mode else "## 체크 포인트")
-        sections.extend(f"- {item}" for item in analysis["watch_points"])
-
-    if analysis.get("uncertainty"):
-        sections.append("## 해석 한계" if review_mode else "## 불확실성")
-        sections.extend(f"- {item}" for item in analysis["uncertainty"])
-
-    return _truncate_text_naturally(
-        "\n".join(sections),
-        max_length=1500,
-        preserve_newlines=True,
-    )
-
-
 def _markdown_section_has_body(markdown: str, header: str) -> bool:
     if not markdown or not header:
         return False
@@ -6291,55 +5953,6 @@ def _ensure_detailed_markdown(
         response_payload["detailed_markdown"] = _normalize_detailed_markdown_layout(
             combined
         )
-
-
-def _build_deterministic_coach_response(
-    evidence: GameEvidence,
-    tool_results: Dict[str, Any],
-    resolved_focus: Optional[List[str]] = None,
-    grounding_warnings: Optional[List[str]] = None,
-) -> Dict[str, Any]:
-    analysis = _build_deterministic_analysis(evidence, tool_results)
-    coach_note_parts: List[str] = []
-    if analysis.get("verdict"):
-        _append_distinct_note_part(coach_note_parts, str(analysis["verdict"]))
-    if analysis.get("swing_factors"):
-        _append_distinct_note_part(coach_note_parts, str(analysis["swing_factors"][0]))
-    if analysis.get("risks"):
-        _append_distinct_note_part(
-            coach_note_parts, str(analysis["risks"][0]["description"])
-        )
-    if evidence.stage_label != "REGULAR" and evidence.series_state:
-        _append_distinct_note_part(
-            coach_note_parts,
-            evidence.series_state.summary_text(
-                evidence.home_team_name, evidence.away_team_name
-            ),
-        )
-    if not coach_note_parts:
-        _append_distinct_note_part(
-            coach_note_parts,
-            (
-                "확인된 실데이터 기준으로는 결과를 가른 운영 장면과 득점 연결 구간을 함께 복기해야 합니다."
-                if _is_completed_review(evidence)
-                else "확인된 실데이터 기준으로는 최근 흐름과 정규시즌 베이스라인을 함께 봐야 합니다."
-            ),
-        )
-
-    response = CoachResponse(
-        headline=_build_deterministic_headline(evidence, tool_results),
-        sentiment="neutral",
-        key_metrics=_build_deterministic_metrics(evidence, tool_results),
-        analysis=analysis,
-        detailed_markdown=_build_deterministic_markdown(
-            evidence,
-            tool_results,
-            resolved_focus,
-            grounding_warnings=grounding_warnings,
-        ),
-        coach_note=_build_compact_coach_note(coach_note_parts),
-    )
-    return response.model_dump()
 
 
 def _postprocess_coach_response_payload(

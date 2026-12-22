@@ -1071,6 +1071,135 @@ def _normalize_cached_response(cached_data: dict) -> dict:
         return cached_data
 
 
+def _extract_cached_payload(
+    cached_data: Dict[str, Any],
+    *,
+    request_mode: str = COACH_REQUEST_MODE_MANUAL,
+    analysis_type: Optional[str] = None,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    from ..routers import coach as _coach
+
+    if isinstance(cached_data, dict) and isinstance(cached_data.get("response"), dict):
+        response = cached_data["response"]
+        meta = cached_data.get("_meta", {})
+    else:
+        response = cached_data
+        meta = {}
+    normalized_analysis_type = _normalize_analysis_type(
+        analysis_type
+    ) or _normalize_analysis_type(meta.get("analysis_type"))
+    normalized = _attach_response_analysis_type(
+        _normalize_cached_response(response),
+        normalized_analysis_type,
+    )
+    meta_defaults = _coach._build_meta_payload_defaults(
+        generation_mode=_coach._default_generation_mode_for_request_mode(
+            request_mode=request_mode,
+            analysis_type=normalized_analysis_type,
+            generation_mode=meta.get("generation_mode"),
+            validation_status="success",
+        ),
+        data_quality=str(meta.get("data_quality") or "partial"),
+        used_evidence=list(meta.get("used_evidence") or []),
+        cache_key=meta.get("cache_key"),
+        resolved_cache_key=meta.get("resolved_cache_key"),
+        expected_cache_key=meta.get("expected_cache_key"),
+        prompt_version=meta.get("prompt_version"),
+        starter_signature=meta.get("starter_signature"),
+        lineup_signature=meta.get("lineup_signature"),
+        cache_key_mismatch=bool(meta.get("cache_key_mismatch")),
+        analysis_type=normalized_analysis_type,
+        game_status_bucket=str(meta.get("game_status_bucket") or "UNKNOWN"),
+        grounding_warnings=list(meta.get("grounding_warnings") or []),
+        grounding_reasons=list(meta.get("grounding_reasons") or []),
+        supported_fact_count=int(meta.get("supported_fact_count") or 0),
+        cache_error_code=meta.get("cache_error_code"),
+        retryable_failure=bool(meta.get("retryable_failure")),
+        dependency_degraded=bool(meta.get("dependency_degraded")),
+        attempt_count=int(meta.get("attempt_count") or 0),
+        cache_row_missing=bool(meta.get("cache_row_missing")),
+        recovered_from_missing_row=bool(meta.get("recovered_from_missing_row")),
+        cache_finalize_conflict=bool(meta.get("cache_finalize_conflict")),
+        lease_lost=bool(meta.get("lease_lost")),
+    )
+    return normalized, meta_defaults
+
+
+def _merge_cache_contract_meta(
+    meta_payload: Dict[str, Any],
+    contract_meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    merged = dict(meta_payload)
+    for key, value in contract_meta.items():
+        if merged.get(key) in (None, "", []):
+            merged[key] = value
+    return merged
+
+
+def _cache_status_response(
+    *,
+    headline: str,
+    coach_note: str,
+    detail: str,
+) -> Dict[str, Any]:
+    return {
+        "headline": headline,
+        "sentiment": "neutral",
+        "key_metrics": [],
+        "analysis": {
+            "strengths": [],
+            "weaknesses": [],
+            "risks": [],
+        },
+        "detailed_markdown": detail,
+        "coach_note": coach_note,
+    }
+
+
+def _cache_error_message_for_user(code: str) -> str:
+    normalized = _sanitize_cache_error_code(code)
+    return COACH_CACHE_ERROR_MESSAGES.get(
+        normalized, COACH_CACHE_ERROR_MESSAGES[COACH_INTERNAL_ERROR_CODE]
+    )
+
+
+def _cache_error_code_from_exception(exc: Exception) -> str:
+    text = str(exc or "").lower()
+    if isinstance(exc, TimeoutError) or ("coach_llm" in text and "timeout" in text):
+        return COACH_LLM_TIMEOUT_ERROR_CODE
+    if "readtimeout" in text or "request timeout" in text:
+        return COACH_LLM_TIMEOUT_ERROR_CODE
+    if "empty response" in text or "empty_choices" in text:
+        return COACH_EMPTY_RESPONSE_ERROR_CODE
+    if "no json found" in text:
+        return COACH_NO_JSON_FOUND_ERROR_CODE
+    if "json decode error" in text or "invalid control character" in text:
+        return COACH_JSON_DECODE_ERROR_CODE
+    if (
+        "failed to load mappings from oci" in text
+        or "server closed the connection unexpectedly" in text
+        or "oci" in text
+        and "mapping" in text
+    ):
+        return COACH_OCI_MAPPING_DEGRADED_ERROR_CODE
+    if "unsupported_entity_name" in text:
+        return COACH_UNSUPPORTED_ENTITY_ERROR_CODE
+    if "grounding_validation_failed" in text:
+        return COACH_UNSUPPORTED_CLAIM_ERROR_CODE
+    return COACH_INTERNAL_ERROR_CODE
+
+
+def _cache_error_code_from_parse_meta(parse_meta: Dict[str, Any]) -> str:
+    code = str(parse_meta.get("error_code") or "").strip().lower()
+    if code in {
+        COACH_EMPTY_RESPONSE_ERROR_CODE,
+        COACH_NO_JSON_FOUND_ERROR_CODE,
+        COACH_JSON_DECODE_ERROR_CODE,
+    }:
+        return code
+    return COACH_INTERNAL_ERROR_CODE
+
+
 __all__ = [
     "ALLOWED_COACH_CACHE_ERROR_CODES",
     "COACH_CACHE_CLAIM_DB_ATTEMPTS",
@@ -1099,6 +1228,10 @@ __all__ = [
     "VOLATILE_CACHE_TTL_SECONDS",
     "_attach_response_analysis_type",
     "_build_cache_lease_owner",
+    "_cache_error_code_from_exception",
+    "_cache_error_code_from_parse_meta",
+    "_cache_error_message_for_user",
+    "_cache_status_response",
     "_cache_ttl_seconds_for_status_bucket",
     "_cached_payload_meta",
     "_calc_pending_reference_age_seconds",
@@ -1107,10 +1240,12 @@ __all__ = [
     "_claim_cache_generation",
     "_claim_cache_generation_once",
     "_determine_cache_gate",
+    "_extract_cached_payload",
     "_heartbeat_cache_lease",
     "_insert_pending_cache_row",
     "_is_pending_cache_stale",
     "_is_retryable_cache_error_code",
+    "_merge_cache_contract_meta",
     "_normalize_attempt_count",
     "_normalize_cached_response",
     "_read_completed_cache_if_fresh",
