@@ -346,7 +346,10 @@ async def test_game_status_queries_on_real_postgres(pg_conn) -> None:
     from app.tools.database_query import DatabaseQueryTool
     from app.tools.team_code_resolver import TeamCodeResolver
 
+    # game/player_basic column names and types follow contracts/baseball-schema/:
+    # player_id is INTEGER while the game starter columns store player names.
     await pg_conn.execute("""
+        DROP TABLE IF EXISTS game, player_basic;
         CREATE TABLE IF NOT EXISTS kbo_seasons (
             season_id integer PRIMARY KEY,
             season_year integer NOT NULL,
@@ -357,10 +360,10 @@ async def test_game_status_queries_on_real_postgres(pg_conn) -> None:
             team_name text NOT NULL,
             franchise_id integer
         );
-        CREATE TABLE IF NOT EXISTS player_basic (
-            player_id text PRIMARY KEY,
-            name text NOT NULL,
-            team_id text
+        CREATE TABLE player_basic (
+            player_id integer PRIMARY KEY,
+            name varchar(100) NOT NULL,
+            team varchar(50)
         );
         CREATE TABLE IF NOT EXISTS team_standings_daily (
             standings_date date NOT NULL,
@@ -373,38 +376,38 @@ async def test_game_status_queries_on_real_postgres(pg_conn) -> None:
             games_behind numeric,
             run_differential integer
         );
-        CREATE TABLE IF NOT EXISTS game (
-            game_id text PRIMARY KEY,
+        CREATE TABLE game (
+            game_id varchar(20) PRIMARY KEY,
             game_date date NOT NULL,
             season_id integer REFERENCES kbo_seasons(season_id),
-            home_team text NOT NULL,
-            away_team text NOT NULL,
+            home_team varchar(20) NOT NULL,
+            away_team varchar(20) NOT NULL,
             home_score integer,
             away_score integer,
-            winning_team text,
-            home_pitcher text,
-            away_pitcher text,
-            game_status text,
+            winning_team varchar(20),
+            home_pitcher varchar(30),
+            away_pitcher varchar(30),
+            game_status varchar(32),
             is_dummy boolean DEFAULT false
         );
-        ALTER TABLE game ADD COLUMN IF NOT EXISTS is_dummy boolean DEFAULT false;
         TRUNCATE team_standings_daily, game, player_basic, teams, kbo_seasons CASCADE;
         INSERT INTO kbo_seasons (season_id, season_year, league_type_code)
-        VALUES (260, 2026, 0);
+        VALUES (250, 2025, 0), (260, 2026, 0);
         INSERT INTO teams (team_id, team_name, franchise_id)
         VALUES ('HH', '한화 이글스', 1), ('LG', 'LG 트윈스', 2);
-        INSERT INTO player_basic (player_id, name, team_id)
-        VALUES ('P_RYU', '류현진', 'HH');
+        INSERT INTO player_basic (player_id, name, team)
+        VALUES (76715, '류현진', '한화');
         INSERT INTO game (
             game_id, game_date, season_id, home_team, away_team,
             home_score, away_score, winning_team, home_pitcher, away_pitcher, game_status
         ) VALUES
-            ('20260401HHLG0', '2026-04-01', 260, 'HH', 'LG', 5, 2, 'HH', 'P_RYU', NULL, 'COMPLETED'),
-            ('20260407HHLG0', '2026-04-07', 260, 'HH', 'LG', 3, 3, NULL, 'P_RYU', NULL, 'DRAW'),
-            ('20260413HHLG0', '2026-04-13', 260, 'HH', 'LG', NULL, NULL, NULL, 'P_RYU', NULL, 'SCHEDULED'),
-            ('20260414HHLG0', '2026-04-14', 260, 'HH', 'LG', NULL, NULL, NULL, 'P_RYU', NULL, 'UNRESOLVED_MISSING'),
-            ('20260415HHLG0', '2026-04-15', 260, 'HH', 'LG', 1, 0, NULL, 'P_RYU', NULL, 'LIVE'),
-            ('20260416HHLG0', '2026-04-16', 260, 'HH', 'LG', NULL, NULL, NULL, 'P_RYU', NULL, 'CANCELLED');
+            ('20250401LGHH0', '2025-04-01', 250, 'LG', 'HH', 1, 4, 'HH', NULL, '류현진', 'COMPLETED'),
+            ('20260401HHLG0', '2026-04-01', 260, 'HH', 'LG', 5, 2, 'HH', '류현진', NULL, 'COMPLETED'),
+            ('20260407HHLG0', '2026-04-07', 260, 'HH', 'LG', 3, 3, NULL, '류현진', NULL, 'DRAW'),
+            ('20260413HHLG0', '2026-04-13', 260, 'HH', 'LG', NULL, NULL, NULL, '류현진', NULL, 'SCHEDULED'),
+            ('20260414HHLG0', '2026-04-14', 260, 'HH', 'LG', NULL, NULL, NULL, '류현진', NULL, 'UNRESOLVED_MISSING'),
+            ('20260415HHLG0', '2026-04-15', 260, 'HH', 'LG', 1, 0, NULL, '류현진', NULL, 'LIVE'),
+            ('20260416HHLG0', '2026-04-16', 260, 'HH', 'LG', NULL, NULL, NULL, '류현진', NULL, 'CANCELLED');
         """)
 
     async def _noop() -> None:
@@ -428,6 +431,12 @@ async def test_game_status_queries_on_real_postgres(pg_conn) -> None:
     assert pitcher["stats"]["team_wins"] == 1
     assert pitcher["stats"]["team_losses"] == 0
     assert pitcher["stats"]["no_decision"] == 1
+    assert pitcher["team"] == "한화"
+
+    away_start = await tool.get_pitcher_starting_win_rate("류현진", 2025)
+    assert away_start["error"] is None
+    assert away_start["stats"]["total_starts"] == 1
+    assert away_start["stats"]["team_wins"] == 1
 
     home_wr = await tool.get_team_leaderboard("home_win_rate", 2026, "batting", limit=5)
     assert home_wr["found"] is True

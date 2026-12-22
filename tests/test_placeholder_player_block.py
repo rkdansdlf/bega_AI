@@ -14,7 +14,8 @@ from app.core.placeholder_players import (
 )
 from app.core.retrieval_policy import filter_retrievable_chunks
 
-SOURCE = Path(__file__).resolve().parents[1] / "app/tools/database_query.py"
+TOOLS = Path(__file__).resolve().parents[1] / "app/tools"
+SOURCES = sorted(TOOLS.glob("database_query*.py"))
 
 
 def _row(content, title=""):
@@ -59,10 +60,14 @@ def test_oracle_results_drop_placeholder_chunks():
 
 def test_season_table_queries_carry_the_block():
     """A new season-scoped player query must not silently skip the block."""
-    source = SOURCE.read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    assert len(SOURCES) >= 4
     missing = []
-    for node in ast.walk(tree):
+    for path, source, node in (
+        (path, source, node)
+        for path in SOURCES
+        for source in [path.read_text(encoding="utf-8")]
+        for node in ast.walk(ast.parse(source))
+    ):
         if not isinstance(node, (ast.JoinedStr, ast.Constant)):
             continue
         text = ast.get_source_segment(source, node) or ""
@@ -72,5 +77,5 @@ def test_season_table_queries_carry_the_block():
         # Lookups by an already resolved player id cannot start from a placeholder.
         by_id = re.search(r"(player_id|player_expr\}) = %s", text)
         if reads and not by_id and "real_player_sql(" not in text:
-            missing.append(node.lineno)
+            missing.append(f"{path.name}:{node.lineno}")
     assert missing == []
