@@ -125,7 +125,7 @@ async def test_pitcher_starting_win_rate_replaces_legacy_s_e_and_computes_comple
     None
 ):
     cursor = _GameStatusFakeCursor(
-        fetchone_queue=[{"player_id": "P001", "name": "류현진", "team_id": "HH"}],
+        fetchone_queue=[{"player_id": "P001", "name": "류현진", "team": "한화"}],
         fetchall_queue=[
             [
                 {

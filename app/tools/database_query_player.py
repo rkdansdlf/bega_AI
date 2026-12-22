@@ -1221,9 +1221,9 @@ class PlayerStatsQueryMixin:
             await self._ensure_team_mappings_loaded()
             cursor = self.connection.cursor(row_factory=dict_row)
 
-            # 1. 먼저 player_id 조회
+            # 1. 먼저 선수 조회
             player_query = f"""
-                SELECT player_id, name, team_id 
+                SELECT player_id, name, team
                 FROM player_basic 
                 WHERE {real_player_sql("player_id")}
                   AND name LIKE %s
@@ -1236,11 +1236,12 @@ class PlayerStatsQueryMixin:
                 result["error"] = f"선수 '{player_name}'을(를) 찾을 수 없습니다."
                 return result
 
-            player_id = player["player_id"]
-            result["player_name"] = player["name"]
-            result["team"] = player.get("team_id")
+            pitcher_name = player["name"]
+            result["player_name"] = pitcher_name
+            result["team"] = player.get("team")
 
             # 2. 해당 투수가 선발로 등판한 종료/무승부 경기 조회 (home_pitcher 또는 away_pitcher)
+            # game 의 선발 투수 컬럼에는 player_id 가 아니라 선수 이름이 저장된다.
             completed_clause = completed_game_status_sql("g")
             games_query = f"""
                 SELECT 
@@ -1271,13 +1272,13 @@ class PlayerStatsQueryMixin:
             await cursor.execute(
                 games_query,
                 (
-                    player_id,
-                    player_id,
-                    player_id,
-                    player_id,
+                    pitcher_name,
+                    pitcher_name,
+                    pitcher_name,
+                    pitcher_name,
                     year,
-                    player_id,
-                    player_id,
+                    pitcher_name,
+                    pitcher_name,
                 ),
             )
             games = await cursor.fetchall()
