@@ -1,0 +1,39 @@
+name: AI Attribution Policy
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+  workflow_dispatch:
+
+concurrency:
+  group: ai-attribution-policy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ai-attribution-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run attribution hook and policy tests
+        run: python -m unittest scripts/test_check_ai_attribution.py
+
+      - name: Check PR metadata and commits
+        if: ${{ github.event_name == 'pull_request' }}
+        run: python scripts/check_ai_attribution.py

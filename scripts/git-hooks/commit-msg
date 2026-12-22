@@ -1,0 +1,56 @@
+#!/bin/sh
+# commit-msg hook: reject AI author/committer identities and attribution trailers.
+#
+# Repository policy requires every commit to be authored by the operator alone:
+# no `Co-authored-by: Claude ...`, `Claude-Session:`,
+# `Generated with [Claude Code]`, or Claude/Anthropic author/committer identity.
+#
+# Install once per clone:  sh scripts/git-hooks/install.sh
+# Emergency bypass (not for agents): git commit --no-verify
+msg_file="$1"
+[ -f "$msg_file" ] || exit 0
+
+identity_pattern='(^|[^[:alnum:]])claude([^[:alnum:]]|$)|anthropic'
+trailer_pattern='^[[:space:]]*co-authored-by:.*(claude|anthropic)|^[[:space:]]*claude-session:|^[[:space:]]*(🤖[[:space:]]*)?generated (with|by)[^[:alnum:]]*(\[)?claude'
+
+author_ident="${GIT_AUTHOR_NAME:-} ${GIT_AUTHOR_EMAIL:-}"
+if [ "$author_ident" = " " ]; then
+  author_ident=$(git var GIT_AUTHOR_IDENT 2>/dev/null | sed 's/>.*$/>/' || true)
+fi
+
+committer_ident="${GIT_COMMITTER_NAME:-} ${GIT_COMMITTER_EMAIL:-}"
+if [ "$committer_ident" = " " ]; then
+  committer_ident=$(git var GIT_COMMITTER_IDENT 2>/dev/null | sed 's/>.*$/>/' || true)
+fi
+
+offending_ident=""
+if printf '%s\n' "$author_ident" | grep -Eiq "$identity_pattern"; then
+  offending_ident="author: $author_ident"
+fi
+if printf '%s\n' "$committer_ident" | grep -Eiq "$identity_pattern"; then
+  if [ -n "$offending_ident" ]; then
+    offending_ident="${offending_ident}
+committer: $committer_ident"
+  else
+    offending_ident="committer: $committer_ident"
+  fi
+fi
+
+# Comment lines (git's editor template) are not part of the final message.
+offending_msg=$(grep -v '^[[:space:]]*#' "$msg_file" |
+  grep -Ein "$trailer_pattern" || true)
+
+if [ -n "$offending_ident" ] || [ -n "$offending_msg" ]; then
+  {
+    echo "commit-msg: AI attribution or identity is not allowed in this repository."
+    if [ -n "$offending_ident" ]; then
+      printf '%s\n' "$offending_ident" | sed 's/^/  /'
+    fi
+    if [ -n "$offending_msg" ]; then
+      printf '%s\n' "$offending_msg" | sed 's/^/  /'
+    fi
+    echo "Use the operator identity and remove the attribution line(s)."
+  } >&2
+  exit 1
+fi
+exit 0
