@@ -200,91 +200,37 @@ FastAPI 애플리케이션 (8001)
 
 ### 설치
 
-소스에서 AI 서비스를 빌드하고 종속성을 설치합니다:
+AI 서비스는 BEGA 플랫폼의 Git 서브모듈입니다. 통합 환경은 플랫폼 저장소를
+서브모듈과 함께 클론합니다.
 
-1.  **저장소 클론:**
-    
-    ```sh
-    ❯ git clone https://github.com/rkdansdlf/bega_AI.git
-    ```
-    
-2.  **프로젝트 디렉토리로 이동:**
-    
-    ```sh
-    ❯ cd bega_AI
-    ```
-    
-3.  **가상 환경 생성 및 활성화:**
-    
-    ```sh
-    ❯ python -m venv .venv
-    ❯ source .venv/bin/activate  # Windows: .venv\Scripts\activate
-    ```
-    
-4.  **종속성 설치:**
-    
-    ```sh
-    ❯ pip install -r requirements.txt
-    ❯ pip install -r requirements-dev  # 로컬 개발: black/flake8/pytest
-    ```
-    
+```sh
+git clone --recurse-submodules https://github.com/rkdansdlf/KBO_platform-deploy.git
+cd KBO_platform-deploy
+```
+
+이미 클론한 저장소에서는 루트에서 `git submodule update --init --recursive`를
+실행합니다. AI만 Python으로 실행할 때는 다음과 같이 준비합니다.
+
+```sh
+cd bega_AI
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev
+```
 
 ### 환경 설정
 
-1.  **로컬 `.env` 파일 생성:**
-    
-    `.env.example` 파일을 복사하여 실제 값으로 채워주세요:
-    
-    ```env
-    # --- LLM/임베딩 프로바이더 선택 ---
-    LLM_PROVIDER=openrouter          # openrouter(기본), gemini
-    EMBED_PROVIDER=openrouter        # openrouter(기본), gemini, hf, local, openai
-    EMBED_DIM=1536
-    
-    # --- OpenRouter 설정 (기본) ---
-    OPENROUTER_API_KEY=sk-or-...
-    OPENROUTER_MODEL=openrouter/free
-    OPENROUTER_EMBED_MODEL=perplexity/pplx-embed-v1-4b
-    OPENROUTER_REFERER=https://begabaseball.xyz
-    OPENROUTER_APP_TITLE=BEGA 챗봇
-    
-    # --- Google Gemini 설정 (선택) ---
-    # GEMINI_API_KEY=...
-    # GEMINI_MODEL=gemini-1.5-flash
-    # GEMINI_EMBED_MODEL=text-embedding-004
-    
-    # --- OpenAI 설정 (선택) ---
-    # OPENAI_API_KEY=sk-...
-    # OPENAI_EMBED_MODEL=text-embedding-3-small
-    
-    # --- 데이터베이스 ---
-    POSTGRES_DB_URL=postgresql://user:pass@host:5432/db
-    # Optional fallback for ops scripts
-    # OCI_DB_URL=postgresql://user:pass@host:5432/db
+통합 로컬 스택은 루트의 `docker-compose.local.yml`과
+`scripts/local_docker_stack.py`를 사용합니다. 루트 환경변수와 AI 서비스에
+전달되는 값은 Compose 및 런처의 매핑을 확인하세요. AI 단독 Python 실행에
+필요한 키는 `bega_AI/.env.example`을 참고합니다.
 
-    # --- Backend와 공유하는 내부 인증 / CORS ---
-    AI_INTERNAL_TOKEN=local-dev-ai-internal-token
-    # JSON 배열 또는 CSV 둘 다 허용
-    CORS_ORIGINS=["http://localhost:5176","http://127.0.0.1:5176","http://localhost:5177","http://127.0.0.1:5177"]
-
-    # --- 공통 설정 ---
-    DEFAULT_SEARCH_LIMIT=15
-    MAX_OUTPUT_TOKENS=1024
-    ```
-
-2.  **Docker/prod-style `.env.prod` 파일 생성:**
-
-    repo 루트에서 `.env.prod.example`을 `.env.prod`로 복사하고 실제 값을 채워주세요.
-    `.env.prod`는 로컬 운영자 파일이며 Git에 커밋하지 않습니다.
-    
-3.  **pgvector 확장 설치:**
-    
-    PostgreSQL에서 pgvector 확장을 활성화합니다:
-    
-    ```sql
-    CREATE EXTENSION IF NOT EXISTS vector;
-    ```
-    
+`BEGA_EXPLICIT_ENV_ONLY=true`에서는 AI 설정이 로컬 `.env`를 읽지 않습니다.
+이 모드에서는 실행 환경에 필요한 값을 명시적으로 전달해야 합니다.
+DB 연결값과 모델 키는 승인된 시크릿 경로로 전달하고 Git에 커밋하지 않습니다.
+운영 Compose 설정 예시는 루트 `.env.prod.example`과
+[`deploy-playbook.md`](../docs/deploy-playbook.md)을 참고하세요.
 
 ### 실행
 
@@ -293,7 +239,7 @@ FastAPI 애플리케이션 (8001)
 **Python 사용:**
 
 ```sh
-❯ PYTHONPATH=. .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
+PYTHONPATH=. .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
 ```
 
 **Docker Compose 사용:**
@@ -348,6 +294,7 @@ PYTHONPATH=. .venv/bin/python scripts/smoke_chatbot.py \
 - ingest subinterpreter 엔진은 제거했습니다. 로컬과 Docker 런타임 모두 현재 `pydantic_core` 확장이 subinterpreter에서 로드되지 않아 thread 엔진으로 fallback됐습니다.
 - t-string(PEP 750)과 PEP 758 무괄호 `except` 문법은 런타임에서 지원되지만 현재 코드에 채택하지 않습니다.
 - 2026-12-16 감사: 로컬 Python 3.14.10과 재빌드한 AI 서비스 Python 3.14.11 모두 GIL 활성화입니다. 두 런타임의 PEP 750/758 probe와 기능 사용 횟수는 일치했습니다(스캔 파일 수: 로컬 196, 컨테이너 194). free-threaded 및 subinterpreter 실험은 채택하지 않았고, AI `/ready`는 모든 구성 요소 `UP`을 반환했습니다.
+- 2026-12-21 현재 로컬과 실행 중인 AI 컨테이너에서 감사를 다시 실행했습니다. Python 3.14.10과 3.14.11 모두 GIL 활성화이며 PEP 750/758 지원과 기능 사용 횟수가 일치했습니다. 스캔 파일 수는 로컬 202개, 컨테이너 200개로 로컬 루트의 `__init__.py`, `main.py`에서 차이가 났습니다. free-threaded 성능은 별도 런타임이 없어 측정하지 못했습니다.
 - 코드 스타일은 기존 `except (TypeError, ValueError):` 형태를 유지합니다.
 
 #### 1) 3.14 기능 감사 리포트 생성
@@ -710,15 +657,13 @@ EMBED_PROVIDER=local
 스택에서 실행됩니다. 프론트엔드는 Backend BFF를 호출하고, AI 서비스는
 내부 토큰으로 보호된 내부 경로에서만 호출됩니다.
 
-AI runtime cache 스키마는 애플리케이션 시작 시 DDL을 수행하지 않습니다.
-운영자는 DDL 권한이 있는 migration role로 먼저 다음 migration을 실행하고,
-검증이 끝난 뒤 `AI_DB_SCHEMA_MODE=managed`로 기동해야 합니다.
-
-```bash
-AI_SCHEMA_DB_URL='postgresql://...' \
-  ./scripts/migrate_ai_runtime_schema.sh
-export AI_DB_SCHEMA_MODE=managed
-```
+운영 Compose는 현재 `AI_DB_SCHEMA_MODE`를 명시적으로 고정하지 않습니다.
+실행 환경에서 값을 전달하지 않으면 애플리케이션 기본값은 `auto`이며
+시작 시 호환 DDL을 실행할 수 있습니다. 대상 환경의 실제 값을 확인하세요.
+운영자는 백업과 복원 절차를 확인하고 승인된 migration role로
+`app/db/schema.sql` 및 `scripts/migrate_ai_runtime_schema.sh`를 적용한 뒤
+`scripts/validate_ai_runtime_schema.py`로 검증합니다.
+`AI_DB_SCHEMA_MODE=managed`로 기동하면 시작 시 스키마를 검증합니다.
 
 내부 KBO 데이터 동기화의 단일 JobRunr 스케줄러, 내구성 실행 상태,
 수동 복구, 관측 지표 및 롤백 절차는

@@ -10,6 +10,38 @@ from scripts import eval_rag_golden as gate
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["generation", "--live"],
+        ["generation", "--write-recorded"],
+        ["retrieval", "--write-recorded"],
+    ],
+)
+def test_gate_rejects_live_options_without_supported_live_retrieval(args):
+    with pytest.raises(SystemExit) as exc:
+        gate.main(args)
+    assert exc.value.code == 2
+
+
+def test_live_retrieval_can_save_results(monkeypatch, tmp_path):
+    recorded = json.loads((ROOT / "evals/rag_retrieval_v1.recorded.json").read_text())
+
+    async def live_retrieval(cases):
+        assert len(cases) == 5
+        return recorded
+
+    monkeypatch.setattr(gate, "_live_retrieval", live_retrieval)
+    output = tmp_path / "recorded.json"
+    assert (
+        gate.main(
+            ["retrieval", "--live", "--write-recorded", "--recorded", str(output)]
+        )
+        == 0
+    )
+    assert json.loads(output.read_text()) == recorded
+
+
 def _doc(table, row):
     return {"source_table": table, "source_row_id": row}
 

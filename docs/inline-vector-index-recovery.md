@@ -1,36 +1,94 @@
-# Inline 벡터 인덱스 복구 절차
+# Inline RAG halfvec HNSW 인덱스 복구 절차
 
-`RAG_EMBEDDING_STORE=inline`, `AI_VECTOR_QUANTIZATION=halfvec` 환경에서 `/ready`의 `rag_index`만 `RAG_VECTOR_INDEX_NOT_READY`이면 아래 순서로 확인한다. 운영 DB 변경은 승인된 운영자가 수행한다.
+## 적용 조건
 
-## 사전 확인
+AI의 PostgreSQL inline 검색이 `AI_VECTOR_QUANTIZATION=halfvec`와
+`AI_VECTOR_INDEX=hnsw`를 사용하고 `/ready`에서
+`RAG_VECTOR_INDEX_NOT_READY`가 확인될 때 적용한다. 현재 검색 인덱스는 유지한다.
+물리 세대 저장소나 다른 차원을 사용하는 환경에는 이 SQL을 적용하지 않는다.
 
-1. AI `/ready`에서 스토리지·스키마·벡터가 모두 UP인지 확인한다. 세대별 저장소를 사용한다면 이 절차를 적용하지 않고 세대 인덱스 절차를 따른다.
-2. 대상 DB의 pgvector 버전이 0.7 이상이고 `rag_chunks.embedding` 차원이 설정과 같은지 확인한다. 현재 인덱스의 소유 테이블, 접근 방식, 연산자 클래스, 유효성을 확인한다.
-3. 최근 운영 백업의 복원 성공을 격리 대상에서 확인한다. DB 서버의 여유 공간, 복제 지연, I/O 및 장기 트랜잭션을 확인하고 변경 시간과 중단 기준을 승인받는다. AI 런타임 계정보다 별도 운영 마이그레이션 역할을 사용한다.
-4. 동일 이름의 인덱스가 이미 있으면 정의와 `indisvalid`, `indisready`를 먼저 확인한다. 무효 인덱스가 남아 있으면 `IF NOT EXISTS`가 복구를 건너뛸 수 있으므로 별도 검토한다.
+운영 DB 담당자가 대상 DB와 스키마, 실제 저장소 여유 공간, 인덱스 생성 부하,
+최근 백업의 격리 복원 성공 기록을 확인하고 변경을 승인해야 한다.
+DB 크기나 호스트 디스크 여유 공간만으로 대상 DB의 여유 공간을 판단하지 않는다.
+기존 인덱스 크기와 격리 빌드 결과를 참고해 추가 인덱스, 임시 공간, WAL 및
+복제 여유를 산정한다. 필요한 증빙이 없으면 작업을 중단한다.
 
-카탈로그 확인 예시는 다음과 같다.
+## 읽기 전용 사전 점검
+
+대상 DB에 연결하도록 운영자가 미리 설정한 PostgreSQL 서비스 연결을 사용한다.
+접속 문자열과 비밀번호는 명령 기록이나 보고서에 남기지 않는다.
+다음 SQL은 대상 스키마가 검색 경로에 있는 세션에서 실행한다.
 
 ```sql
+BEGIN READ ONLY;
+SELECT current_database(), current_schema(), current_setting('server_version');
 SELECT extversion FROM pg_extension WHERE extname = 'vector';
-SELECT am.amname, op.opcname, i.indisvalid, i.indisready,
-       pg_get_indexdef(i.indexrelid)
-FROM pg_index i
-JOIN pg_class x ON x.oid = i.indexrelid
-JOIN pg_am am ON am.oid = x.relam
-JOIN pg_opclass op ON op.oid = i.indclass[0]
+SELECT format_type(atttypid, atttypmod) AS embedding_type
+FROM pg_attribute
+WHERE attrelid = to_regclass('rag_chunks') AND attname = 'embedding'
+  AND NOT attisdropped;
+SELECT pg_size_pretty(pg_database_size(current_database())) AS database_size,
+       pg_size_pretty(pg_total_relation_size('rag_chunks'::regclass)) AS table_total;
+SELECT c.relname, i.indisvalid, i.indisready,
+       pg_size_pretty(pg_relation_size(c.oid)) AS index_size,
+       pg_get_indexdef(c.oid) AS definition
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
 WHERE i.indrelid = to_regclass('rag_chunks')
-  AND am.amname IN ('hnsw', 'ivfflat');
+ORDER BY c.relname;
+SELECT phase FROM pg_stat_progress_create_index
+WHERE relid = to_regclass('rag_chunks');
+SELECT current_setting('archive_mode') AS archive_mode,
+       archived_count, failed_count, last_archived_time, last_failed_time
+FROM pg_stat_archiver;
+COMMIT;
 ```
 
-## 생성과 검증
+`vector(1536)`, 확장 지원 버전, 기존 인덱스 유효성을 확인한다.
+같은 이름의 무효 인덱스나 진행 중인 빌드가 있으면 중단하고 DBA에게 전달한다.
+`IF NOT EXISTS`는 무효 인덱스를 복구하지 않는다.
+별도 운영 백업·복원 증빙, 공간 산정, 부하 한도, 중단 담당자와 변경 시간대를 기록한다.
+WAL 아카이브 통계는 외부 스냅샷이나 복원 성공을 증명하지 않는다.
+대상 DB 운영 시스템에서 최근 백업 식별자, 격리 복원 성공 시각과 검증 결과,
+실제 가용 공간 및 인덱스 빌드 예상 소요 공간을 별도로 확인한다.
 
-승인과 사전 확인이 끝나면 `app/db/create_halfvec_hnsw_index.sql`을 명시적 트랜잭션 밖에서 실행한다. 기존 IVFFlat 인덱스는 유지한다. `pg_stat_progress_create_index`와 DB 부하를 관찰하고 승인된 중단 기준을 따른다.
+분리된 RAG DB에서는 `scripts/create_vector_index.py`가 일반 런타임 DB를
+사용할 수 있다. 대상 연결을 확인하고 AI 런타임 계정보다 별도 마이그레이션
+역할을 사용한다. pgvector 0.7 이상인지 확인한다.
 
-현재 `scripts/create_vector_index.py`는 일반 런타임 DB 설정을 사용한다. RAG DB가 분리된 환경에서는 이 스크립트를 복구 명령으로 사용하지 않는다. SQL 실행 전에 대상 연결이 실제 RAG PostgreSQL인지 운영자가 확인한다.
+## 승인 후 생성
 
-생성 후 카탈로그에서 `idx_rag_chunks_embedding_halfvec_hnsw`의 유효성과 준비 상태를 확인한다. 대표 검색의 `EXPLAIN`과 승인된 범위의 지연 측정을 확인하고 AI `/ready`가 200인지 확인한다. 작은 테이블에서는 플래너가 순차 조회를 선택할 수 있다.
+대상 DB와 검색 경로가 사전 점검과 일치하는지 재확인한다.
+저장소 루트에서 운영자가 설정한 `PGSERVICE`를 사용해 다음 파일을 실행한다.
+명시적 트랜잭션 안에서는 실행하지 않는다.
 
-## 복구
+```sh
+psql -X --set ON_ERROR_STOP=1 --file bega_AI/app/db/create_halfvec_hnsw_index.sql
+```
 
-빌드 실패 시 기존 인덱스와 데이터는 유지한다. 무효 또는 신규 인덱스의 제거가 필요하면 소유와 사용 경로를 확인한 뒤 별도 승인을 받아 해당 신규 인덱스만 `DROP INDEX CONCURRENTLY`로 제거한다. 기존 인덱스 제거와 런타임 설정 변경은 별도 변경으로 검토한다.
+빌드 중에는 `pg_stat_progress_create_index`, DB 저장소·복제 지연,
+서비스 지연과 오류율을 관찰한다. 승인된 한도를 넘으면 DBA가 빌드 중단 여부를
+판단한다. 기존 인덱스를 제거하는 옵션이나 전체 스키마 마이그레이션을 실행하지 않는다.
+
+## 검증과 복구
+
+사전 점검 SQL을 다시 실행해 신규 인덱스의 `indisvalid`와 `indisready`가
+모두 참인지, 표현식과 연산자 클래스가 halfvec(1536)과 일치하는지 확인한다.
+기존 인덱스도 유효해야 한다. 다음은 실행 없는 계획 점검 예시다.
+실제 검색 조건은 승인된 조회에서 별도로 확인한다.
+
+```sql
+EXPLAIN
+SELECT id FROM rag_chunks
+WHERE embedding IS NOT NULL
+ORDER BY (embedding::halfvec(1536)) <=>
+  (array_prepend(1::real, array_fill(0::real, ARRAY[1535]))::vector)::halfvec(1536)
+LIMIT 10;
+```
+
+AI의 `/ready`에서 `rag_index`가 UP인지 확인하고 검색 지연과 오류율을
+기준선과 비교한다. 인덱스가 유효해도 플래너가 사용하지 않으면 실제 검색 SQL과
+통계를 검토한다. 운영 검증 결과를 기록하기 전에는 복구 완료로 표시하지 않는다.
+
+생성이 실패하면 기존 인덱스와 서비스 설정을 유지하고 상태를 기록한다.
+무효 신규 인덱스 정리나 유효 신규 인덱스 제거는 DBA가 영향과 복구 계획을
+검토해 별도 승인한 후 수행한다. 데이터 변경과 기존 인덱스 제거는 이 절차에 포함하지 않는다.
