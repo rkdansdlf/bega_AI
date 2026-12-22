@@ -79,11 +79,13 @@ from ..core.prompts import (
 from ..core.entity_extractor import (
     build_invalid_season_year_message,
     extract_entities_from_query,
-    extract_player_names,
     extract_team,
     is_supported_season_year,
 )  # 엔티티 추출 임포트
 from ..config import Settings
+from .planner_prompts import PlannerPromptMixin, PLAYER_LLM_MULTI_NAME_CAP
+from .player_name_normalization import PlayerNameNormalizationMixin
+from .answer_text import ChatbotAnswerTextMixin
 
 
 @dataclass(slots=True)
@@ -532,62 +534,6 @@ TEAM_CODE_TO_NAME = {
     "키움": "키움 히어로즈",
 }
 
-INVALID_PLAYER_NAME_TOKENS = {
-    "보면",
-    "요약",
-    "흐름",
-    "강점",
-    "약점",
-    "리스크",
-    "페이스",
-    "어때",
-    "가을야구",
-    "플레이오프",
-    "분석",
-    "시즌",
-    "최근",
-    "젊은",
-    "포지션",
-    "비교하면",
-    "데이터",
-    "기준",
-    "기준으",
-}
-
-PLAYER_NAME_NORMALIZATION_SUFFIXES = (
-    "묶음으로",
-    "묶음은",
-    "묶음을",
-    "라인으로",
-    "라인은",
-    "라인을",
-    "축으로",
-    "축에서",
-    "축은",
-    "축을",
-    "처럼",
-    "같은",
-    "같이",
-    "으로는",
-    "으로",
-    "이라고",
-    "이라",
-    "라고",
-    "에게는",
-    "에게",
-    "에서",
-    "과",
-    "와",
-    "을",
-    "를",
-    "은",
-    "는",
-    "이",
-    "가",
-    "도",
-    "만",
-)
-
 TEAM_LLM_ALLOWED_TOOLS = {
     "get_team_summary",
     "get_team_advanced_metrics",
@@ -622,7 +568,6 @@ MULTI_PLAYER_EXPANDABLE_TOOLS = {
 COMPACT_LLM_PLANNER_TOKEN_CAP = 128
 COMPACT_LLM_PLANNER_TIMEOUT_SECONDS = 24.0
 DEFAULT_LLM_PLANNER_TIMEOUT_SECONDS = 30.0
-PLAYER_LLM_MULTI_NAME_CAP = 4
 REFERENCE_YEAR_DEFAULT_TOOLS = {
     "get_advanced_stats",
     "get_award_winners",
@@ -730,7 +675,9 @@ def _leaderboard_data_quality_issue(data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-class BaseballStatisticsAgent:
+class BaseballStatisticsAgent(
+    PlannerPromptMixin, PlayerNameNormalizationMixin, ChatbotAnswerTextMixin
+):
     """
     야구 통계 전문 에이전트
 
@@ -1019,32 +966,6 @@ class BaseballStatisticsAgent:
             ):
                 return True
         return False
-
-    def _normalize_player_name_candidate(self, raw_name: Any) -> str:
-        name = str(raw_name or "").strip()
-        if not name:
-            return ""
-
-        name = re.sub(r"^[\s\"'“”‘’\[\]\(\),./]+|[\s\"'“”‘’\[\]\(\),./]+$", "", name)
-        if not name:
-            return ""
-
-        normalized = name
-        for suffix in PLAYER_NAME_NORMALIZATION_SUFFIXES:
-            if normalized.endswith(suffix):
-                candidate = normalized[: -len(suffix)].strip()
-                if len(candidate) >= 2:
-                    normalized = candidate
-                    break
-
-        normalized = re.sub(
-            r"^[\s\"'“”‘’\[\]\(\),./]+|[\s\"'“”‘’\[\]\(\),./]+$",
-            "",
-            normalized,
-        )
-        if len(normalized) >= 2:
-            return normalized
-        return name
 
     def _eligible_player_stats_batch_spec(
         self, tool_calls: List[ToolCall]
@@ -4260,141 +4181,6 @@ class BaseballStatisticsAgent:
             "fallback_reason": decision.fallback_reason,
         }
 
-    def _extract_llm_planner_player_name(self, entity_filter: Any) -> Optional[str]:
-        for attr_name in ("player_name", "person_name", "name"):
-            value = getattr(entity_filter, attr_name, None)
-            if isinstance(value, str) and value.strip():
-                normalized = self._normalize_player_name_candidate(value)
-                if normalized:
-                    return normalized
-        return None
-
-    def _extract_llm_planner_player_names(
-        self, query: str, entity_filter: Any
-    ) -> List[str]:
-        player_names: List[str] = []
-        seen: set[str] = set()
-
-        delimited_names: List[str] = []
-        query_segments = [
-            segment.strip() for segment in re.split(r"[,/]", query) if segment.strip()
-        ]
-        if len(query_segments) >= 2:
-            for segment in query_segments[: PLAYER_LLM_MULTI_NAME_CAP * 2]:
-                first_token = re.split(r"\s+", segment, maxsplit=1)[0]
-                normalized_name = self._normalize_player_name_candidate(first_token)
-                if (
-                    len(normalized_name) < 2
-                    or normalized_name in INVALID_PLAYER_NAME_TOKENS
-                    or normalized_name in delimited_names
-                ):
-                    continue
-                delimited_names.append(normalized_name)
-                if len(delimited_names) >= PLAYER_LLM_MULTI_NAME_CAP:
-                    break
-
-        explicit_player_name = self._extract_llm_planner_player_name(entity_filter)
-        extracted_names = (
-            delimited_names
-            if len(delimited_names) >= 2
-            else extract_player_names(query, limit=PLAYER_LLM_MULTI_NAME_CAP)
-        )
-        for raw_name in [explicit_player_name, *extracted_names]:
-            name = self._normalize_player_name_candidate(raw_name)
-            if len(name) < 2 or name in INVALID_PLAYER_NAME_TOKENS or name in seen:
-                continue
-            player_names.append(name)
-            seen.add(name)
-            if len(player_names) >= PLAYER_LLM_MULTI_NAME_CAP:
-                break
-
-        return player_names
-
-    def _has_explicit_player_name(self, entity_filter: Any) -> bool:
-        player_name = self._extract_llm_planner_player_name(entity_filter)
-        return (
-            isinstance(player_name, str)
-            and len(player_name) >= 2
-            and player_name not in INVALID_PLAYER_NAME_TOKENS
-        )
-
-    def _build_team_llm_planner_prompt(
-        self,
-        *,
-        query_text: str,
-        current_date: str,
-        current_year: int,
-        team_name: str,
-        entity_context: str,
-    ) -> str:
-        return (
-            "너는 KBO 도구 라우터다. JSON 한 줄만 출력한다.\n"
-            "목표: 팀 분석 질문에 필요한 최소 도구만 계획한다.\n"
-            "규칙: "
-            "tool_calls 최대 2개. "
-            "허용 도구: get_team_summary, get_team_advanced_metrics, get_team_rank, get_team_last_game. "
-            "우선순위: get_team_summary, get_team_advanced_metrics. "
-            "선수명이 없으면 선수 도구 금지. "
-            "parameters.year는 질문 연도 없으면 기본 시즌 연도 사용.\n"
-            "출력: "
-            '{"analysis":"짧게","tool_calls":[{"tool_name":"...","parameters":{}}],"expected_result":"짧게"}'
-            "\n"
-            "analysis와 expected_result는 12자 이내로 짧게 쓰고 설명문은 금지한다.\n"
-            f"현재 날짜: {current_date}\n"
-            f"기본 시즌 연도: {current_year}\n"
-            f"팀: {team_name}\n"
-            f"질문: {query_text}{entity_context}\n"
-        )
-
-    def _build_player_llm_planner_prompt(
-        self,
-        *,
-        query_text: str,
-        current_date: str,
-        current_year: int,
-        player_name: str,
-        player_names: List[str],
-        entity_context: str,
-    ) -> str:
-        prefers_career = any(
-            token in query_text.lower() for token in ["통산", "커리어", "총"]
-        )
-        primary_tool = "get_career_stats" if prefers_career else "get_player_stats"
-        secondary_tool = "get_player_stats" if prefers_career else "get_career_stats"
-        tool_call_cap = max(2, min(PLAYER_LLM_MULTI_NAME_CAP, len(player_names or [])))
-        multi_player_rules = ""
-        player_scope_line = f"선수: {player_name}\n"
-        if len(player_names) >= 2:
-            joined_player_names = ", ".join(player_names)
-            multi_player_rules = (
-                f"질문 등장 선수: {joined_player_names}. "
-                "여러 선수 질문이면 각 선수마다 별도 tool_call을 만든다. "
-                "player_names 배열은 금지하고 각 tool_call에는 player_name 하나만 넣는다. "
-                "질문에 나온 선수명을 누락하지 마라. "
-            )
-            player_scope_line = f"선수들: {joined_player_names}\n"
-        return (
-            "너는 KBO 도구 라우터다. JSON 한 줄만 출력한다.\n"
-            "목표: 선수 분석 질문에 필요한 최소 도구만 계획한다.\n"
-            "규칙: "
-            f"tool_calls 최대 {tool_call_cap}개. "
-            "허용 도구: validate_player, get_player_stats, get_career_stats. "
-            f"우선순위: {primary_tool}, {secondary_tool}. "
-            "이름이 불확실할 때만 validate_player 사용. "
-            "통산/커리어/총 질문이면 get_career_stats 우선. "
-            "그 외에는 get_player_stats 우선, year는 질문 연도 없으면 기본 시즌 연도 사용. "
-            "팀/리더보드/규정/문서 검색 도구는 금지. "
-            f"{multi_player_rules}\n"
-            "출력: "
-            '{"analysis":"짧게","tool_calls":[{"tool_name":"...","parameters":{}}],"expected_result":"짧게"}'
-            "\n"
-            "analysis와 expected_result는 12자 이내로 짧게 쓰고 설명문은 금지한다.\n"
-            f"현재 날짜: {current_date}\n"
-            f"기본 시즌 연도: {current_year}\n"
-            f"{player_scope_line}"
-            f"질문: {query_text}{entity_context}\n"
-        )
-
     def _resolve_llm_planner_max_tokens(self, planner_mode: str) -> Optional[int]:
         analysis_max_tokens = (
             self.chat_analysis_max_tokens if self.chat_dynamic_token_enabled else None
@@ -4661,23 +4447,6 @@ class BaseballStatisticsAgent:
             return None
 
         return ToolCall(tool_name=tool_name, parameters=parameters)
-
-    def _extract_player_name_batch(self, parameters: Dict[str, Any]) -> List[str]:
-        raw_names = parameters.get("player_names")
-        if not isinstance(raw_names, list):
-            return []
-
-        normalized: List[str] = []
-        seen: set[str] = set()
-        for value in raw_names:
-            name = self._normalize_player_name_candidate(value)
-            if len(name) < 2 or name in INVALID_PLAYER_NAME_TOKENS or name in seen:
-                continue
-            normalized.append(name)
-            seen.add(name)
-            if len(normalized) >= PLAYER_LLM_MULTI_NAME_CAP:
-                break
-        return normalized
 
     def _coerce_tool_calls(self, raw_call: Any) -> List[ToolCall]:
         call = self._coerce_tool_call(raw_call)
@@ -9290,237 +9059,6 @@ class BaseballStatisticsAgent:
             f"{table_text}\n\n"
             "## 인사이트\n" + "\n".join(insight_lines) + "\n\n출처: DB 조회 결과"
         )
-
-    def _format_chatbot_table_row(self, cells: List[str]) -> Optional[str]:
-        normalized = [str(cell).strip() for cell in cells if str(cell).strip()]
-        if not normalized:
-            return None
-        label = normalized[0]
-        particle = self._select_topic_particle(label)
-        if len(normalized) >= 3:
-            return (
-                f"{label}{particle} {normalized[1]}이고, "
-                f"{normalized[2]} 정도로 보면 됩니다."
-            )
-        if len(normalized) == 2:
-            return f"{label}{particle} {normalized[1]}입니다."
-        return normalized[0]
-
-    def _extract_particle_target(self, text: str) -> str:
-        cleaned = text.strip()
-        if cleaned.startswith("**") and cleaned.endswith("**") and len(cleaned) > 4:
-            cleaned = cleaned[2:-2].strip()
-        cleaned = re.sub(r"[`*_~]+", "", cleaned)
-        return cleaned.strip()
-
-    def _has_batchim(self, text: str) -> bool:
-        cleaned = self._extract_particle_target(text)
-        if not cleaned:
-            return False
-        last_char = cleaned[-1]
-        if "가" <= last_char <= "힣":
-            return (ord(last_char) - ord("가")) % 28 != 0
-        return False
-
-    def _select_topic_particle(self, text: str) -> str:
-        return "은" if self._has_batchim(text) else "는"
-
-    def _select_subject_particle(self, text: str) -> str:
-        return "이" if self._has_batchim(text) else "가"
-
-    def _select_direction_particle(self, text: str) -> str:
-        cleaned = self._extract_particle_target(text)
-        if not cleaned:
-            return "로"
-        last_char = cleaned[-1]
-        if "가" <= last_char <= "힣":
-            final_consonant = (ord(last_char) - ord("가")) % 28
-            if final_consonant == 0 or final_consonant == 8:
-                return "로"
-            return "으로"
-        return "로"
-
-    def _postprocess_chatbot_answer_text(self, text: str) -> str:
-        normalized = text.strip()
-        if not normalized:
-            return normalized
-
-        normalized = re.sub(
-            r"(^|\n)\s*##\s+[^\n]+",
-            r"\1",
-            normalized,
-            flags=re.MULTILINE,
-        )
-        normalized = re.sub(
-            r"(^|\n)\s*\*\*분석 결과:\*\*\s*",
-            r"\1",
-            normalized,
-            flags=re.MULTILINE,
-        )
-        normalized = re.sub(
-            r"(^|\n)\s*분석 결과:\s*",
-            r"\1",
-            normalized,
-            flags=re.MULTILINE,
-        )
-        normalized = re.sub(
-            r"^\s*안녕하세요[!,. ]*(?:저는 [^.!\n]+입니다[!.]?)?\s*",
-            "",
-            normalized,
-            count=1,
-        )
-        normalized = re.sub(
-            r"^\s*질문하신\s+`?[^`\n]+`?\s*(?:기준으로 보면|관련해서는)?\s*",
-            "",
-            normalized,
-            count=1,
-        )
-        normalized = re.sub(
-            r"^\s*(?:\*\*)?분석 결과(?:\*\*)?\s*[:：]\s*",
-            "",
-            normalized,
-            count=1,
-        )
-        normalized = re.sub(
-            r"^\s*규정은 이렇게 이해하면 됩니다\.?\s*",
-            "",
-            normalized,
-            count=1,
-        )
-        normalized = re.sub(
-            r"(^|\n)\s*(?:KBO\s+)?[^.\n]{0,80}?(?:개요|해설|스토리라인)\s*$",
-            r"\1",
-            normalized,
-            flags=re.MULTILINE,
-        )
-        normalized = re.sub(
-            r"(^|\n)\s*(?:[-*]\s*)?(?:\*\*)?[A-Za-z0-9_./-]+\.md(?:\*\*)?\s*[:：]\s*",
-            r"\1",
-            normalized,
-            flags=re.MULTILINE,
-        )
-        normalized = re.sub(
-            r"(^|\n)\s*(?:[-*]\s*)?(?:\*\*)?[A-Za-z0-9_./-]+\.md(?:\*\*)?\s*$",
-            r"\1",
-            normalized,
-            flags=re.MULTILINE,
-        )
-        normalized = re.sub(
-            r"(^|\n)\s*(?:[-*]\s*)?(?:출처|source)\s*[:：].*$",
-            r"\1",
-            normalized,
-            flags=re.IGNORECASE | re.MULTILINE,
-        )
-        normalized = re.sub(
-            r"(^|\n)\s*근거 요약\s*$",
-            r"\1",
-            normalized,
-            flags=re.MULTILINE,
-        )
-
-        normalized = re.sub(
-            r"^(.*?는) 타선은 ([^,]+), 마운드는 ([^.]+) 기준으로 현재 전력의 방향성은 확인 가능합니다\.$",
-            r"\1 \2의 타선과 \3의 마운드를 보면 지금 전력 흐름은 읽힙니다.",
-            normalized,
-            count=1,
-            flags=re.MULTILINE,
-        )
-
-        def replace_bold_particle(match: re.Match[str]) -> str:
-            token = match.group(1)
-            particle = match.group(2)
-            if particle in {"은", "는"}:
-                fixed = self._select_topic_particle(token)
-            elif particle in {"이", "가"}:
-                fixed = self._select_subject_particle(token)
-            else:
-                fixed = self._select_direction_particle(token)
-            return f"{token}{fixed}"
-
-        normalized = re.sub(
-            r"(\*\*[^*]+\*\*)(은|는|이|가|로)(?=[\s,.)!?]|$)",
-            replace_bold_particle,
-            normalized,
-        )
-        normalized = re.sub(r"\n{3,}", "\n\n", normalized).strip()
-        return normalized
-
-    def _normalize_chatbot_answer_text(self, text: str) -> str:
-        if not text:
-            return ""
-
-        paragraphs: List[str] = []
-        table_rows: List[List[str]] = []
-        table_headers: List[str] = []
-
-        def flush_table() -> None:
-            nonlocal table_rows, table_headers
-            if not table_rows:
-                return
-            table_sentences: List[str] = []
-            for row in table_rows[:4]:
-                sentence = self._format_chatbot_table_row(row)
-                if sentence:
-                    table_sentences.append(sentence)
-            if table_sentences:
-                paragraphs.append(" ".join(table_sentences))
-            table_rows = []
-            table_headers = []
-
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped:
-                flush_table()
-                continue
-
-            lowered = stripped.lower()
-            if stripped.startswith("## ") or stripped.startswith("### "):
-                flush_table()
-                continue
-            if stripped.startswith("질문하신 "):
-                flush_table()
-                continue
-            if stripped.startswith("분석 결과:") or stripped.startswith(
-                "**분석 결과:**"
-            ):
-                flush_table()
-                continue
-            if lowered.startswith("출처:") or lowered.startswith("- 출처:"):
-                flush_table()
-                continue
-            if lowered.startswith("source:") or lowered.startswith("- source:"):
-                flush_table()
-                continue
-            if re.fullmatch(
-                r"(?:[-*]\s*)?(?:\*\*)?[A-Za-z0-9_./-]+\.md(?:\*\*)?",
-                stripped,
-            ):
-                flush_table()
-                continue
-
-            if stripped.startswith("|"):
-                cells = [cell.strip() for cell in stripped.strip("|").split("|")]
-                is_divider = all(
-                    cell and set(cell) <= {"-", ":", " "} for cell in cells
-                )
-                if is_divider:
-                    continue
-                if not table_headers:
-                    table_headers = cells
-                else:
-                    table_rows.append(cells)
-                continue
-
-            flush_table()
-
-            if stripped.startswith("- ") or stripped.startswith("* "):
-                stripped = stripped[2:].strip()
-            if stripped:
-                paragraphs.append(stripped)
-
-        flush_table()
-        normalized = "\n\n".join(part for part in paragraphs if part).strip()
-        return self._postprocess_chatbot_answer_text(normalized or text.strip())
 
     def _resolve_answer_max_tokens(
         self, query: str, tool_results: List[ToolResult]
