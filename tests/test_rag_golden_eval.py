@@ -69,16 +69,27 @@ def test_live_retrieval_preserves_returned_topic_identity(monkeypatch):
         return [0.1]
 
     async def search(*args, **kwargs):
-        return [{"source_table": "definitions", "source_row_id": "file#part1",
-                 "topic_key": "definitions:ops"}], "vector"
+        return [
+            {
+                "source_table": "definitions",
+                "source_row_id": "file#part1",
+                "topic_key": "definitions:ops",
+            }
+        ], "vector"
 
-    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(embed_provider=None))
+    monkeypatch.setattr(
+        config, "get_settings", lambda: SimpleNamespace(embed_provider=None)
+    )
     monkeypatch.setattr(deps, "get_rag_connection_pool", Pool)
     monkeypatch.setattr(embeddings, "async_embed_query", embed)
     monkeypatch.setattr(retrieval, "similarity_search_with_fallback", search)
     case = rm.RetrievalCase.from_dict({"id": "topic", "question": "q"})
     assert asyncio.run(gate._live_retrieval([case]))["topic"] == [
-        {"source_table": "definitions", "source_row_id": "file#part1", "topic_key": "definitions:ops"}
+        {
+            "source_table": "definitions",
+            "source_row_id": "file#part1",
+            "topic_key": "definitions:ops",
+        }
     ]
 
 
@@ -120,14 +131,26 @@ def test_no_answer_case_flags_violation_when_docs_returned():
 
 
 def test_retrieval_uses_exact_topic_identity_without_double_counting():
-    case = rm.RetrievalCase.from_dict({
-        "id": "topic", "question": "q", "relevant_doc_keys": ["definitions:ops"],
-        "required_source_tables": ["definitions"],
-    })
+    case = rm.RetrievalCase.from_dict(
+        {
+            "id": "topic",
+            "question": "q",
+            "relevant_doc_keys": ["definitions:ops"],
+            "required_source_tables": ["definitions"],
+        }
+    )
     docs = [
         {"source_table": "other", "source_row_id": "1", "topic_key": "definitions:ops"},
-        {"source_table": "definitions", "source_row_id": "file#part1", "topic_key": "definitions:ops"},
-        {"source_table": "definitions", "source_row_id": "file#part2", "topic_key": "definitions:ops"},
+        {
+            "source_table": "definitions",
+            "source_row_id": "file#part1",
+            "topic_key": "definitions:ops",
+        },
+        {
+            "source_table": "definitions",
+            "source_row_id": "file#part2",
+            "topic_key": "definitions:ops",
+        },
     ]
     assert rm.evaluate_case(case, docs[:1])["recall@5"] == 0
     result = rm.evaluate_case(case, docs)
@@ -136,11 +159,17 @@ def test_retrieval_uses_exact_topic_identity_without_double_counting():
     assert rm.evaluate_case(case, [_doc("definitions", "file#part1")])["recall@5"] == 0
 
 
-@pytest.mark.parametrize("topic", [None, "definitions:other", "other:ops", "definitions:ops-extra"])
+@pytest.mark.parametrize(
+    "topic", [None, "definitions:other", "other:ops", "definitions:ops-extra"]
+)
 def test_matching_row_id_cannot_replace_returned_topic_key(topic):
-    case = rm.RetrievalCase.from_dict({
-        "id": "topic", "question": "q", "relevant_doc_keys": ["definitions:ops"],
-    })
+    case = rm.RetrievalCase.from_dict(
+        {
+            "id": "topic",
+            "question": "q",
+            "relevant_doc_keys": ["definitions:ops"],
+        }
+    )
     doc = {"source_table": "definitions", "source_row_id": "ops", "topic_key": topic}
     result = rm.evaluate_case(case, [doc])
     assert result["recall@5"] == 0
@@ -149,12 +178,24 @@ def test_matching_row_id_cannot_replace_returned_topic_key(topic):
 
 
 def test_forbidden_topic_is_detected():
-    case = rm.RetrievalCase.from_dict({
-        "id": "forbidden", "question": "q", "relevant_doc_keys": [],
-        "must_not_sources": ["definitions:ops"],
-    })
-    assert rm.evaluate_case(case, [{"source_table": "definitions", "source_row_id": "file#part1",
-                                    "topic_key": "definitions:ops"}])["wrong_source"]
+    case = rm.RetrievalCase.from_dict(
+        {
+            "id": "forbidden",
+            "question": "q",
+            "relevant_doc_keys": [],
+            "must_not_sources": ["definitions:ops"],
+        }
+    )
+    assert rm.evaluate_case(
+        case,
+        [
+            {
+                "source_table": "definitions",
+                "source_row_id": "file#part1",
+                "topic_key": "definitions:ops",
+            }
+        ],
+    )["wrong_source"]
 
 
 def test_baseline_comparison_flags_regressions_only():
@@ -194,10 +235,14 @@ def test_grounded_answer_passes_and_maps_claims_to_sources():
 
 
 def test_required_citations_are_enforced_per_case():
-    result = grounding.evaluate_generation(_case(), "LG 트윈스는 2025 시즌 85승을 기록했습니다.", [])
+    result = grounding.evaluate_generation(
+        _case(), "LG 트윈스는 2025 시즌 85승을 기록했습니다.", []
+    )
     assert not result["passed"]
     assert result["missing_citations"] == ["s1"]
-    assert grounding.evaluate_generation(_case(), "LG 트윈스는 2025 시즌 85승을 기록했습니다.", ["s1"])["passed"]
+    assert grounding.evaluate_generation(
+        _case(), "LG 트윈스는 2025 시즌 85승을 기록했습니다.", ["s1"]
+    )["passed"]
 
 
 def test_numeric_hallucination_is_caught():

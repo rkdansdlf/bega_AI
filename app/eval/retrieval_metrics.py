@@ -18,8 +18,13 @@ def doc_key(doc: Mapping[str, Any]) -> str:
 def topic_identity(doc: Mapping[str, Any]) -> Optional[str]:
     """Return only an explicit topic belonging to the returned source table."""
     table, topic = doc.get("source_table"), doc.get("topic_key")
-    if (isinstance(table, str) and table and isinstance(topic, str)
-            and topic.startswith(f"{table}:") and len(topic) > len(table) + 1):
+    if (
+        isinstance(table, str)
+        and table
+        and isinstance(topic, str)
+        and topic.startswith(f"{table}:")
+        and len(topic) > len(table) + 1
+    ):
         return topic
     return None
 

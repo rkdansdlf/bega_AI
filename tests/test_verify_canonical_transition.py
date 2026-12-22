@@ -253,7 +253,9 @@ def test_matrix_workers_accepts_valid_range_and_defaults_to_four():
     assert guard.build_parser().parse_args([]).matrix_workers == 4
     for workers in (1, 2, 3, 4):
         assert (
-            guard.build_parser().parse_args(["--matrix-workers", str(workers)]).matrix_workers
+            guard.build_parser()
+            .parse_args(["--matrix-workers", str(workers)])
+            .matrix_workers
             == workers
         )
 
@@ -266,12 +268,15 @@ def test_canonical_guard_nightly_uses_lightweight_requirements_guard():
     project_root = Path(__file__).resolve().parents[1]
     guard_req_path = project_root / "requirements-guard.txt"
     full_req_path = project_root / "requirements.txt"
-    workflow_path = project_root / ".github" / "workflows" / "canonical-guard-nightly.yml"
+    workflow_path = (
+        project_root / ".github" / "workflows" / "canonical-guard-nightly.yml"
+    )
 
     assert guard_req_path.is_file()
-    assert "!/requirements-guard.txt" in (
-        project_root / ".gitignore"
-    ).read_text(encoding="utf-8").splitlines()
+    assert (
+        "!/requirements-guard.txt"
+        in (project_root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    )
     guard_lines = [
         line.strip()
         for line in guard_req_path.read_text(encoding="utf-8").splitlines()
@@ -309,7 +314,9 @@ def test_canonical_guard_nightly_uses_lightweight_requirements_guard():
             for top in names:
                 if top in stdlib or top in {"app", "scripts", "__future__"}:
                     continue
-                assert top in allowed_third_party, f"Unexpected import {top} in {rel_path}"
+                assert (
+                    top in allowed_third_party
+                ), f"Unexpected import {top} in {rel_path}"
 
 
 def test_extra_matrix_connection_is_read_only_and_closed(monkeypatch):

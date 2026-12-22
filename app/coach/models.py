@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+
 @dataclass
 class EvidenceSeriesState:
     stage_label: str = "REGULAR"
@@ -96,6 +97,7 @@ class GameEvidenceAssessment:
     summary_present: bool
     metadata_present: bool
     series_context_available: bool
+
 
 __all__ = [
     "EvidenceSeriesState",

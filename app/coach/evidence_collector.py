@@ -637,6 +637,7 @@ def _is_starter_flag(value: Any) -> bool:
         return value.strip().upper() in {"1", "T", "TRUE", "Y", "YES"}
     return value is True or value == 1
 
+
 __all__ = [
     "LEAGUE_TYPE_CODE_TO_STAGE",
     "STAGE_TO_LEAGUE_TYPE_CODE",

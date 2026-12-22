@@ -375,7 +375,9 @@ def get_baseball_connection_pool() -> Any:
             )
         else:
             _baseball_connection_pool = _create_async_connection_pool(
-                min_size=getattr(settings, "baseball_db_pool_min_size", BASEBALL_DB_POOL_MIN_SIZE),
+                min_size=getattr(
+                    settings, "baseball_db_pool_min_size", BASEBALL_DB_POOL_MIN_SIZE
+                ),
                 max_size=max_size,
                 conninfo=settings.baseball_db_url,
                 read_only=True,

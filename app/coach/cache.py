@@ -1070,6 +1070,7 @@ def _normalize_cached_response(cached_data: dict) -> dict:
         )
         return cached_data
 
+
 __all__ = [
     "ALLOWED_COACH_CACHE_ERROR_CODES",
     "COACH_CACHE_CLAIM_DB_ATTEMPTS",

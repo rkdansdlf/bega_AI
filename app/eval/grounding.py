@@ -144,7 +144,9 @@ def evaluate_generation(
     expect_non = bool(case.get("expect_non_answer"))
 
     scores = citation_scores(cited_sources, case.get("required_sources") or (), sources)
-    missing_citations = sorted(set(case.get("required_sources") or ()) - set(cited_sources))
+    missing_citations = sorted(
+        set(case.get("required_sources") or ()) - set(cited_sources)
+    )
     passed = (
         not numeric_hallucinations
         and not entity_hallucinations

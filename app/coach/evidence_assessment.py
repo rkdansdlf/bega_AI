@@ -403,6 +403,7 @@ def _downgrade_data_quality_after_failed_grounding(
         return "partial"
     return data_quality
 
+
 __all__ = [
     "COACH_ANALYSIS_TYPES",
     "COACH_ANALYSIS_TYPE_PREVIEW",
