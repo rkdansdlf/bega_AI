@@ -18,12 +18,15 @@ PLACEHOLDER_NAME_RE = re.compile(r"(?:타자|투수)대표_[0-9]{4}")
 PLACEHOLDER_PLAYER_IDS = tuple(
     year * 100 + suffix for year in range(1983, 2001) for suffix in (1, 11)
 )
-_ID_LIST_SQL = ", ".join(str(player_id) for player_id in PLACEHOLDER_PLAYER_IDS)
+_ID_LIST_SQL = ", ".join(f"'{player_id}'" for player_id in PLACEHOLDER_PLAYER_IDS)
 
 
 def real_player_sql(column: str = "player_id") -> str:
-    """Parameter-free predicate, valid on PostgreSQL and Oracle."""
-    return f"{column} NOT IN ({_ID_LIST_SQL})"
+    """Parameter-free predicate, valid on PostgreSQL and Oracle.
+
+    Compares as text so it works whether the column is numeric or a string.
+    """
+    return f"CAST({column} AS VARCHAR(20)) NOT IN ({_ID_LIST_SQL})"
 
 
 def mentions_placeholder_player(row: Mapping[str, Any]) -> bool:
