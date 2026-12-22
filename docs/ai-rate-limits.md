@@ -27,6 +27,14 @@ Redis 서버 시간을 기준으로 Lua에서 만료 정리, 개수 확인, 기�
 
 운영 활성화 전 전용 Redis 7 이상의 `noeviction` 정책, 용량, 장애 대응과 최소 ACL을 확인한다. 필요한 명령은 `EVAL`, `TIME`, `ZREMRANGEBYSCORE`, `ZSCORE`, `ZCARD`, `ZRANGE`, `ZADD`, `PEXPIRE`이며 키 범위는 `kbo:ai:rate-limit:*`이다. Lua는 쓰기 전에 키와 명령 권한을 점검한다. 기존 Compose의 AI Redis는 `allkeys-lru`이므로 키 축출 시 제한이 초기화될 수 있다. DB 번호 분리로 축출을 막을 수 없다. 현재 클라이언트는 단일 Redis 또는 호환 프록시를 대상으로 하며 Redis Cluster의 리다이렉션을 처리하지 않는다. 이 변경은 운영 Redis 설정이나 배포를 수정하지 않는다.
 
-Compose에서는 일반 설정에 `AI_RATE_LIMIT_BACKEND=redis`를 지정하고 두 자격 설정은 중앙 시크릿에서 AI 런타임 파일로 분리한다. 로컬 격리 Compose는 로컬 환경변수에서 두 값을 전달한다. 활성화 전에 전용 Redis 연결과 ACL을 검증한다. 문제가 생기면 이전 설정인 `memory`로 되돌리고 AI 컨테이너를 재생성한다. 이때 제한은 인스턴스별로 적용된다.
+로컬 격리 Compose는 `AI_RATE_LIMIT_BACKEND`와 두 자격 설정을 환경변수에서
+전달한다. 운영 Compose는 현재 AI 서비스에 공유 `env_file`을 연결하고 이
+세 키를 별도로 명시하지 않는다. 루트 `.env`나 `.env.prod`에만 넣으면
+해당 값이 자동 전달되지 않는다. 운영 서비스별 시크릿 분리는 아직 Compose에
+연결되지 않았으므로 실제 배포의 전달 경로를 확인한다.
+
+운영 활성화는 전용 Redis 연결, ACL, 축출 정책과 시크릿 범위를 검증한 뒤
+승인된 배포 절차로 수행한다. 문제가 생기면 이전 설정인 `memory`로 되돌리고
+AI 컨테이너를 재생성한다. 이때 제한은 인스턴스별로 적용된다.
 
 격리 Redis에서 동시 클라이언트, TTL, ACL 거부를 검증하려면 `TEST_AI_RATE_LIMIT_REDIS_URL`을 폐기 가능한 Redis에만 지정하고 `pytest tests/test_redis_ratelimit.py`를 실행한다. 테스트는 임시 ACL 사용자를 생성하고 제거한다.

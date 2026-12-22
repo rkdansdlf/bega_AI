@@ -141,11 +141,19 @@ def main(argv: List[str] | None = None) -> int:
     p.add_argument("--recorded")
     p.add_argument("--baseline")
     p.add_argument("--tolerance", type=float, default=0.02)
-    p.add_argument("--live", action="store_true")
-    p.add_argument("--write-recorded", action="store_true")
+    p.add_argument(
+        "--live", action="store_true", help="Run retrieval against the configured DB"
+    )
+    p.add_argument(
+        "--write-recorded", action="store_true", help="Save live retrieval results"
+    )
     p.add_argument("--update-baseline", action="store_true")
     p.add_argument("--json", action="store_true", help="print full report as JSON")
     args = p.parse_args(argv)
+    if args.live and args.kind != "retrieval":
+        p.error("--live is supported only for retrieval")
+    if args.write_recorded and not (args.kind == "retrieval" and args.live):
+        p.error("--write-recorded requires retrieval --live")
     args.dataset = args.dataset or str(EVALS / f"rag_{args.kind}_v1.jsonl")
     args.recorded = args.recorded or str(EVALS / f"rag_{args.kind}_v1.recorded.json")
 
