@@ -128,6 +128,9 @@ class Settings(BaseSettings):
     baseball_db_pool_max_size: int = Field(
         6, validation_alias="AI_BASEBALL_DB_POOL_MAX_SIZE"
     )
+    baseball_db_pool_min_size: int = Field(
+        1, ge=0, validation_alias="AI_BASEBALL_DB_POOL_MIN_SIZE"
+    )
     rag_db_pool_max_size: int = Field(8, validation_alias="AI_RAG_DB_POOL_MAX_SIZE")
     db_connection_budget: int = Field(32, validation_alias="AI_DB_CONNECTION_BUDGET")
     # `auto` keeps local/dev startup compatibility. `managed` requires the
@@ -1025,6 +1028,8 @@ class Settings(BaseSettings):
     def validate_database_pool_budget(self) -> None:
         """Fail fast when configured pools can exceed the process DB budget."""
 
+        if self.baseball_db_pool_min_size > self.baseball_db_pool_max_size:
+            raise RuntimeError("AI baseball pool minimum exceeds its maximum")
         configured = self.configured_db_connection_total
         if configured > self.db_connection_budget:
             raise RuntimeError(

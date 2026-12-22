@@ -35,6 +35,13 @@ def test_pool_allocation_over_budget_fails_fast(monkeypatch) -> None:
         settings.validate_database_pool_budget()
 
 
+def test_baseball_pool_minimum_cannot_exceed_maximum() -> None:
+    settings = Settings(baseball_db_pool_min_size=7, baseball_db_pool_max_size=6)
+
+    with pytest.raises(RuntimeError, match="baseball pool minimum"):
+        settings.validate_database_pool_budget()
+
+
 def test_pool_factories_use_configured_limits(monkeypatch) -> None:
     from app import deps
 
@@ -47,6 +54,7 @@ def test_pool_factories_use_configured_limits(monkeypatch) -> None:
         db_pool_max_size=11,
         ingest_db_pool_max_size=2,
         baseball_db_pool_max_size=5,
+        baseball_db_pool_min_size=0,
         rag_db_pool_max_size=7,
         db_connection_budget=25,
     )
@@ -72,6 +80,7 @@ def test_pool_factories_use_configured_limits(monkeypatch) -> None:
     deps.get_rag_connection_pool()
 
     assert [entry[1] for entry in created] == [11, 2, 5, 7]
+    assert created[2][0] == 0
     assert [entry[3] for entry in created] == [False, False, True, False]
 
 
