@@ -246,5 +246,10 @@ jobs:
           # Re-run to verify idempotency on real PostgreSQL 16
           bash scripts/migrate_ai_runtime_schema.sh
 
-      - name: Run live PostgreSQL + pgvector lifecycle & game-status integration tests
-        run: pytest tests/test_rag_lifecycle_pg.py -v
+      - name: Run live PostgreSQL + pgvector integration tests
+        run: >-
+          pytest
+          tests/test_rag_lifecycle_pg.py
+          tests/test_inline_vector_index_pg.py
+          tests/test_canonical_matrix_payloads_pg.py
+          -v
