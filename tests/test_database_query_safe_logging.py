@@ -237,6 +237,7 @@ def test_ai_logs_do_not_format_exception_objects() -> None:
         app_root / "core/chat_semantic_cache.py",
         app_root / "core/coach_validator.py",
         app_root / "core/embedding_cache.py",
+        app_root / "coach/fact_sheet.py",
         app_root / "core/game_strategist.py",
         app_root / "core/oracle_rag.py",
         app_root / "core/reranker.py",
