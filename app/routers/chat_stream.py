@@ -7,18 +7,14 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import logging
-import math
 import openai
 import os
-import re
 import secrets
 import tempfile
 import time
-from datetime import date, datetime
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from dotenv import load_dotenv
@@ -35,20 +31,17 @@ from fastapi import (
     UploadFile,
     File,
 )
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
 
 from .. import deps as ai_deps
 from ..config import explicit_env_only_enabled, get_settings
-from ..contracts.stream_requests import ChatFiltersRequest, ChatStreamRequest
+from ..contracts.stream_requests import ChatStreamRequest
 from ..deps import (
     get_agent,
     get_baseball_connection_pool,
     get_connection_pool,
-    get_rag_pipeline,
     require_ai_internal_token,
 )
 from ..agents.baseball_agent import BaseballStatisticsAgent
@@ -78,7 +71,6 @@ from ..core.chat_cache import (
     delete_by_key,
 )
 from ..core.chat_cost_metrics import (
-    classify_chat_question_type,
     record_chat_token_estimate,
 )
 from ..core.chat_semantic_cache import (
@@ -91,12 +83,10 @@ from ..core.chat_semantic_cache import (
     update_semantic_hit_count,
 )
 from ..core.embeddings import async_embed_query
-from ..core.entity_extractor import extract_player_names
 from ..core.rag import (
     _build_manual_baseball_data_required_result,
     _build_static_kbo_faq_result,
 )
-from ..tools.team_code_resolver import CANONICAL_CODES, TeamCodeResolver
 from ..tools.operator_data_query import (
     get_operator_data_query_domain,
     is_operator_data_query,
