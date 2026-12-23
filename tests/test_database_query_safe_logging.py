@@ -226,6 +226,7 @@ def test_ai_logs_do_not_format_exception_objects() -> None:
         app_root / "tools/database_query.py",
         app_root / "tools/database_query_common.py",
         app_root / "tools/database_query_player.py",
+        app_root / "tools/database_query_team.py",
         app_root / "tools/database_query_wpa.py",
         app_root / "tools/form_scores.py",
         app_root / "tools/ttl_cache.py",
