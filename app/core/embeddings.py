@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
-from ..config import DEFAULT_OPENROUTER_EMBED_MODEL, Settings
+from ..config import DEFAULT_OPENROUTER_EMBED_MODEL, LOCAL_EMBEDDING_MODEL, Settings
 from .http_clients import get_shared_httpx_client
 
 logger = logging.getLogger(__name__)
@@ -185,7 +185,7 @@ def _embed_signature(settings: Settings) -> str:
         )
         return f"{provider}:{model}:{embed_dim}"
     if provider == "local":
-        return f"{provider}:local:{embed_dim}"
+        return f"{provider}:{LOCAL_EMBEDDING_MODEL}:{embed_dim}"
 
     model = getattr(settings, "embed_model", None) or ""
     return f"{provider}:{model}:{embed_dim}"
@@ -320,7 +320,8 @@ async def _embed_local(texts: Sequence[str], settings: Settings) -> List[List[fl
 
     vectors: List[List[float]] = []
     for text in texts:
-        seed = hash(text) % 1000
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        seed = int.from_bytes(digest[:8], "big") % 1000
         # simple deterministic vector
         vector = [math.sin(idx + seed) for idx in range(dim)]
         vectors.append(vector)

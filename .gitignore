@@ -66,6 +66,7 @@ test_rag_search.py
 !/tests/test_database_query_safe_logging.py
 !/tests/test_semantic_cache_shadow_eval.py
 !/tests/test_embedding_cache.py
+!/tests/test_local_embedding_reproducibility.py
 !/tests/test_cleanup_embedding_256_warnings.py
 !/tests/test_coach_cleanup_workflows.py
 !/tests/test_coach_oracle_queries.py

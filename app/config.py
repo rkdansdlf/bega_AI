@@ -29,6 +29,7 @@ LOCAL_DEV_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "host.docker.intern
 DEFAULT_VISION_MODEL = "google/gemma-4-31b-it:free"
 DEFAULT_VISION_FALLBACK_MODELS = "mistralai/mistral-small-3.2-24b-instruct"
 DEFAULT_EMBED_DIM = 1536
+LOCAL_EMBEDDING_MODEL = "sha256-v1"
 DEFAULT_OPENROUTER_EMBED_MODEL = "perplexity/pplx-embed-v1-4b"
 
 
