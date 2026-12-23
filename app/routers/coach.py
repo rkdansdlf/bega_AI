@@ -256,6 +256,7 @@ from ..coach.fact_sheet import (  # noqa: F401 - re-exported
     _append_team_comparison_fact_lines,
     _append_team_fact_lines,
     _build_coach_fact_sheet,
+    _LIVE_GAME_BASELINE_CAVEAT,
     _has_batchim,
     _topic_particle,
     _join_with_korean_and,
@@ -7074,6 +7075,7 @@ def _build_coach_query(
     normalized_status_bucket = _normalize_game_status_bucket(game_status_bucket)
     review_mode = normalized_status_bucket == "COMPLETED"
     scheduled_mode = normalized_status_bucket == "SCHEDULED"
+    live_mode = normalized_status_bucket == "LIVE"
 
     if opponent_name:
         if review_mode:
@@ -7081,11 +7083,21 @@ def _build_coach_query(
                 f"{team_name}와 {opponent_name}의 {focus_text}를 바탕으로 "
                 "경기 종료 기준 리뷰를 해줘."
             )
+        elif live_mode:
+            query = (
+                f"{team_name}와 {opponent_name}의 진행 중 경기를 경기 전 전력·{focus_text} 기준으로 "
+                "비교 분석해줘. 실시간 이닝이나 스코어는 추정하지 마."
+            )
         else:
             query = f"{team_name}와 {opponent_name}의 {focus_text}에 대해 냉철하고 다각적인 비교 분석을 수행해줘."
     else:
         if review_mode:
             query = f"{team_name}의 {focus_text}를 바탕으로 경기 종료 기준 리뷰를 해줘."
+        elif live_mode:
+            query = (
+                f"{team_name}의 진행 중 경기를 경기 전 전력·{focus_text} 기준으로 분석해줘. "
+                "실시간 이닝이나 스코어는 추정하지 마."
+            )
         else:
             query = (
                 f"{team_name}의 {focus_text}에 대해 냉철하고 다각적인 분석을 수행해줘."

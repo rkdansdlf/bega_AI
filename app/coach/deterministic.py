@@ -143,14 +143,22 @@ def _build_deterministic_headline(
             f"{review_summary_item}, "
             f"{evidence.away_team_name}-{evidence.home_team_name} 경기 리뷰"
         )
+    live_mode = _normalize_game_status_bucket(evidence.game_status_bucket) == "LIVE"
     if evidence.home_pitcher or evidence.away_pitcher:
+        suffix = (
+            "경기 리뷰"
+            if review_mode
+            else ("진행 중 경기 브리핑" if live_mode else "승부처 해석")
+        )
         return (
             f"{evidence.away_pitcher or evidence.away_team_name} vs "
             f"{evidence.home_pitcher or evidence.home_team_name}, "
-            f"{'경기 리뷰' if review_mode else '승부처 해석'}"
+            f"{suffix}"
         )
     if review_mode:
         return f"{evidence.away_team_name} vs {evidence.home_team_name}, 데이터 기반 경기 리뷰"
+    if live_mode:
+        return f"{evidence.away_team_name} vs {evidence.home_team_name}, 진행 중 경기 브리핑"
     return f"{evidence.away_team_name} vs {evidence.home_team_name}, 데이터 기반 코치 브리핑"
 
 

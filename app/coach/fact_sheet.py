@@ -21,6 +21,7 @@ from .evidence_assessment import (
     _has_confirmed_lineup_details,
     _is_completed_review,
     _normalize_analysis_type,
+    _normalize_game_status_bucket,
     _normalize_raw_game_status,
 )
 from .evidence_collector import _clean_summary_text, _normalize_name_token
@@ -784,6 +785,12 @@ def _append_team_fact_lines(
             extend_numeric_tokens([fact], numeric_tokens)
 
 
+_LIVE_GAME_BASELINE_CAVEAT = (
+    "현재 진행 중인 경기이며 실시간 이닝별 문자중계는 연동되지 않습니다. "
+    "경기 전 전력·최근 흐름 데이터를 바탕으로 해석하며 실시간 스코어나 이닝 상황을 추정하지 않습니다."
+)
+
+
 def _build_coach_fact_sheet(
     evidence: GameEvidence,
     tool_results: Dict[str, Any],
@@ -945,6 +952,10 @@ def _build_coach_fact_sheet(
     caveat_lines = list(dict.fromkeys(line for line in caveat_lines if line))
     extend_numeric_tokens(fact_lines, numeric_tokens)
 
+    if _normalize_game_status_bucket(evidence.game_status_bucket) == "LIVE":
+        if _LIVE_GAME_BASELINE_CAVEAT not in caveat_lines:
+            caveat_lines.append(_LIVE_GAME_BASELINE_CAVEAT)
+
     return CoachFactSheet(
         fact_lines=fact_lines,
         caveat_lines=caveat_lines,
@@ -1040,10 +1051,12 @@ def _build_game_status_label(game_status_bucket: str) -> str:
 
 def _get_unavailable_game_status_message(game_status: Optional[str]) -> Optional[str]:
     normalized = _normalize_raw_game_status(game_status)
-    if normalized in {"CANCELLED", "CANCELED"}:
+    if normalized in {"CANCELLED", "CANCELED", "RAIN_CANCELLED"}:
         return "취소된 경기는 AI 코치 분석을 제공하지 않습니다."
     if normalized == "POSTPONED":
         return "연기된 경기는 일정 확정 후 AI 코치 분석을 제공합니다."
+    if normalized == "DELAYED":
+        return "지연된 경기는 경기 재개 및 상태 확정 후 AI 코치 분석을 제공합니다."
     if normalized == "SUSPENDED":
         return "중단된 경기는 경기 상태가 확정된 뒤 AI 코치 분석을 제공합니다."
     if normalized == "UNRESOLVED_MISSING":
