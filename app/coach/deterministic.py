@@ -55,9 +55,12 @@ def _should_short_circuit_to_deterministic_response(
     # (균형 커버리지 + 최소 fact 수)가 LLM 호출 여부를 결정하도록 위임한다.
     # 미발표 라인업 환각은 _sanitize_scheduled_unconfirmed_lineup_entities,
     # validate_response_against_fact_sheet, _scheduled_output_guard_reasons 가 방어한다.
-    if _coach._is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
+    if (
+        not _coach._coach_llm_completed_manual_review_enabled()
+        and _coach._is_completed_manual_review_request(
+            request_mode,
+            game_status_bucket=game_status_bucket,
+        )
     ):
         return True
     # 팀 균형: away 가 있는데 한 팀만 tool 커버 → 비대칭 근거로 LLM 환각 위험 → deterministic.

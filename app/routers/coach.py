@@ -278,6 +278,15 @@ def _coach_fast_path_manual_recent_form_enabled() -> bool:
     return _read_flag_env("COACH_FAST_PATH_MANUAL_RECENT_FORM", "0")
 
 
+def _coach_llm_completed_manual_review_enabled() -> bool:
+    """종료 경기(COMPLETED) manual_detail 요청에서 팩트시트 기반 LLM 리뷰를 허용할지.
+
+    기본 비활성화(0, 기존 결정론적 단락 유지). ``COACH_LLM_COMPLETED_MANUAL_REVIEW_ENABLED=1``로
+    활성화하면 균형 커버리지·최소 팩트 수·팩트시트 검증 가드를 통과하는 경우에 한해 LLM 리뷰를 생성합니다.
+    """
+    return _read_flag_env("COACH_LLM_COMPLETED_MANUAL_REVIEW_ENABLED", "0")
+
+
 COACH_YEAR_MIN = 1982
 MAX_COACH_FOCUS_ITEMS = 6
 MAX_COACH_QUESTION_OVERRIDE_LENGTH = 2000
