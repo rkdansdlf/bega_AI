@@ -660,9 +660,9 @@ EMBED_PROVIDER=local
 스택에서 실행됩니다. 프론트엔드는 Backend BFF를 호출하고, AI 서비스는
 내부 토큰으로 보호된 내부 경로에서만 호출됩니다.
 
-운영 Compose는 현재 `AI_DB_SCHEMA_MODE`를 명시적으로 고정하지 않습니다.
-실행 환경에서 값을 전달하지 않으면 애플리케이션 기본값은 `auto`이며
-시작 시 호환 DDL을 실행할 수 있습니다. 대상 환경의 실제 값을 확인하세요.
+운영 Compose는 `AI_DB_SCHEMA_MODE`의 기본값으로 `managed`를 전달합니다.
+운영 release preflight는 다른 값을 거부합니다. 앱을 Compose 없이 실행하면
+기본값이 `auto`이므로 대상 환경의 실제 값을 확인하세요.
 운영자는 백업과 복원 절차를 확인하고 승인된 migration role로
 `app/db/schema.sql` 및 `scripts/migrate_ai_runtime_schema.sh`를 적용한 뒤
 `scripts/validate_ai_runtime_schema.py`로 검증합니다.
