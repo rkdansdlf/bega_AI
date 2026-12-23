@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
-from ..core.time import kst_today
 from ..core.tools.datetime_tool import (
     get_baseball_season_info,
     get_current_datetime,
@@ -48,6 +47,13 @@ TEAM_CODE_TO_NAME = {
 
 _LEADERBOARD_LIMIT_MIN = 1
 _LEADERBOARD_LIMIT_MAX = 100
+
+
+def _agent_module():
+    # 테스트가 baseball_agent.kst_today 를 바꾸면 믹스인에도 적용되도록 호출 시점에 조회한다.
+    from . import baseball_agent
+
+    return baseball_agent
 
 
 class BaseballAgentToolsMixin:
@@ -616,7 +622,7 @@ class BaseballAgentToolsMixin:
     ) -> ToolResult:
         """투타 맞대결 예측 도구"""
         if year is None:
-            year = kst_today().year
+            year = _agent_module().kst_today().year
 
         try:
             predictor = self._current_request_context().match_predictor
@@ -1141,7 +1147,10 @@ class BaseballAgentToolsMixin:
         required_data: str,
         required_fields: str,
     ) -> Optional[ToolResult]:
-        if year != kst_today().year or data.get("season_data_available") is not False:
+        if (
+            year != _agent_module().kst_today().year
+            or data.get("season_data_available") is not False
+        ):
             return None
 
         message = (
@@ -1299,7 +1308,7 @@ class BaseballAgentToolsMixin:
         """선수 존재 여부 확인 도구"""
         try:
             if year is None:
-                year = kst_today().year
+                year = _agent_module().kst_today().year
             result = await self.db_query_tool.validate_player_exists(player_name, year)
 
             if result["error"]:
