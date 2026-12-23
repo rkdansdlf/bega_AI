@@ -256,6 +256,7 @@ from ..coach.fact_sheet import (  # noqa: F401 - re-exported
     _append_team_comparison_fact_lines,
     _append_team_fact_lines,
     _build_coach_fact_sheet,
+    _format_starter_pitcher_stats_summary,
     _has_batchim,
     _topic_particle,
     _join_with_korean_and,
@@ -7188,6 +7189,8 @@ async def _execute_coach_tools_parallel(
     matchup_season_id: Optional[int] = None,
     game_id: Optional[str] = None,
     include_clutch: bool = False,
+    home_pitcher_name: Optional[str] = None,
+    away_pitcher_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Coach에 필요한 도구들을 병렬로 실행합니다.
@@ -7283,6 +7286,49 @@ async def _execute_coach_tools_parallel(
             db_query = DatabaseQueryTool(conn)
             return await db_query.get_clutch_moments(target_game_id, limit=3)
 
+    async def get_starter_pitcher_stats_sync(
+        pitcher_name: str,
+        expected_team_code: Optional[str],
+    ) -> Dict[str, Any]:
+        async with _get_coach_fanout_semaphore(), pool.connection() as conn:
+            db_query = DatabaseQueryTool(conn)
+            result = await db_query.get_player_season_stats(
+                pitcher_name,
+                year,
+                position="pitching",
+            )
+            if not isinstance(result, dict) or not result.get("found"):
+                return {}
+            pitching_stats = result.get("pitching_stats")
+            if not isinstance(pitching_stats, dict) or not pitching_stats:
+                return {}
+            expected_canonical = (
+                db_query.get_team_code(expected_team_code)
+                if expected_team_code
+                else None
+            )
+            actual_team_raw = pitching_stats.get("team_code")
+            actual_canonical = (
+                db_query.get_team_code(actual_team_raw) if actual_team_raw else None
+            )
+            if (
+                expected_canonical
+                and actual_canonical
+                and expected_canonical != actual_canonical
+            ):
+                logger.info(
+                    "[CoachStarterStats] Skipping team-mismatched pitcher %s (expected=%s actual=%s)",
+                    pitcher_name,
+                    expected_canonical,
+                    actual_canonical,
+                )
+                return {}
+            return {
+                "player_name": result.get("player_name") or pitcher_name,
+                "team_code": actual_canonical or expected_canonical,
+                "pitching_stats": pitching_stats,
+            }
+
     async def get_matchup_stats_sync(team1: str, team2: str):
         async with _get_coach_fanout_semaphore(), pool.connection() as conn:
             from app.tools.game_query import GameQueryTool
@@ -7323,6 +7369,26 @@ async def _execute_coach_tools_parallel(
         )
     if include_clutch and game_id:
         tasks.append(_timed("clutch_moments", get_clutch_moments_sync)(game_id))
+
+    starter_task_indices: Dict[str, int] = {}
+    normalized_home_pitcher = _normalize_name_token(home_pitcher_name)
+    normalized_away_pitcher = _normalize_name_token(away_pitcher_name)
+    if normalized_home_pitcher:
+        starter_task_indices["home"] = len(tasks)
+        tasks.append(
+            _timed("home_starter", get_starter_pitcher_stats_sync)(
+                normalized_home_pitcher,
+                home_team_id,
+            )
+        )
+    if normalized_away_pitcher and away_team_id:
+        starter_task_indices["away"] = len(tasks)
+        tasks.append(
+            _timed("away_starter", get_starter_pitcher_stats_sync)(
+                normalized_away_pitcher,
+                away_team_id,
+            )
+        )
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
     gather_elapsed = perf_counter() - gather_started
@@ -7383,6 +7449,21 @@ async def _execute_coach_tools_parallel(
             tool_results["clutch_moments"] = {"error": COACH_TOOL_FETCH_FAILED_CODE}
         elif len(tasks) > clutch_index:
             tool_results["clutch_moments"] = results[clutch_index]
+
+    if starter_task_indices:
+        starter_matchup_payload: Dict[str, Any] = {}
+        for side_key, task_idx in starter_task_indices.items():
+            raw_starter = results[task_idx]
+            if isinstance(raw_starter, Exception):
+                logger.warning(
+                    "[CoachStarterStats] %s starter query failed (error_type=%s)",
+                    side_key,
+                    type(raw_starter).__name__,
+                )
+            elif isinstance(raw_starter, dict) and raw_starter.get("pitching_stats"):
+                starter_matchup_payload[side_key] = raw_starter
+        if starter_matchup_payload:
+            tool_results["starter_matchup"] = starter_matchup_payload
 
     # Coach 페이로드 압축: 도구 결과 dict의 미사용 필드 제거 + top_n 절단
     # 환경변수 COACH_PAYLOAD_COMPRESSION_ENABLED=0으로 옵트아웃 가능
@@ -7769,6 +7850,25 @@ def _format_coach_context(
             result_val = g.get("game_result", "")
             parts.append(f"| {game_date} | {score} | {result_val} |")
         parts.append("")
+
+    starter_matchup = tool_results.get("starter_matchup")
+    if isinstance(starter_matchup, dict):
+        starter_lines: List[str] = []
+        for side_key, side_label in (("away", "원정"), ("home", "홈")):
+            side_entry = starter_matchup.get(side_key)
+            if not isinstance(side_entry, dict):
+                continue
+            formatted = _format_starter_pitcher_stats_summary(
+                side_label,
+                str(side_entry.get("player_name") or ""),
+                side_entry.get("pitching_stats"),
+            )
+            if formatted:
+                starter_lines.append(f"- {formatted}")
+        if starter_lines:
+            parts.append("### ⚾ 예고 선발 투수 시즌 기록")
+            parts.extend(starter_lines)
+            parts.append("")
 
     clutch_moments = _clutch_moments(tool_results)
     if clutch_moments:
@@ -8817,6 +8917,16 @@ async def analyze_team(
                     ),
                     game_id=game_evidence.game_id,
                     include_clutch=_is_completed_review(game_evidence),
+                    home_pitcher_name=(
+                        None
+                        if _is_completed_review(game_evidence)
+                        else game_evidence.home_pitcher
+                    ),
+                    away_pitcher_name=(
+                        None
+                        if _is_completed_review(game_evidence)
+                        else game_evidence.away_pitcher
+                    ),
                 )
                 latency_tracker.mark_tool_fetch_complete()
                 matchup_scope_sanitized = False

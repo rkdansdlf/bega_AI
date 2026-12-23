@@ -784,6 +784,53 @@ def _append_team_fact_lines(
             extend_numeric_tokens([fact], numeric_tokens)
 
 
+def _format_starter_pitcher_stats_summary(
+    team_name: str,
+    pitcher_name: str,
+    stats: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    if not pitcher_name or not isinstance(stats, dict) or not stats:
+        return None
+    segments: List[str] = []
+    games = _safe_int_value(stats.get("games"))
+    games_started = _safe_int_value(stats.get("games_started"))
+    if games is not None:
+        if games_started is not None and games_started > 0:
+            segments.append(f"{games}경기({games_started}선발)")
+        else:
+            segments.append(f"{games}경기")
+    wins = _safe_int_value(stats.get("wins"))
+    losses = _safe_int_value(stats.get("losses"))
+    if wins is not None and losses is not None:
+        segments.append(f"{wins}승 {losses}패")
+    era = stats.get("era")
+    if era is not None:
+        try:
+            segments.append(f"ERA {float(era):.2f}")
+        except (TypeError, ValueError):
+            pass
+    whip = stats.get("whip")
+    if whip is not None:
+        try:
+            segments.append(f"WHIP {float(whip):.2f}")
+        except (TypeError, ValueError):
+            pass
+    innings = stats.get("innings_pitched")
+    if innings is not None:
+        try:
+            segments.append(f"{float(innings):.1f}이닝")
+        except (TypeError, ValueError):
+            pass
+    strikeouts = _safe_int_value(stats.get("strikeouts"))
+    if strikeouts is not None:
+        segments.append(f"{strikeouts}탈삼진")
+    if not segments:
+        return None
+    season_year = _safe_int_value(stats.get("season_year") or stats.get("season"))
+    season_prefix = f" ({season_year}시즌)" if season_year is not None else ""
+    return f"{team_name} {pitcher_name}{season_prefix}: {', '.join(segments)}"
+
+
 def _build_coach_fact_sheet(
     evidence: GameEvidence,
     tool_results: Dict[str, Any],
@@ -862,6 +909,27 @@ def _build_coach_fact_sheet(
             )
         else:
             caveat_lines.append("선발 정보가 완전히 확정되지 않았습니다.")
+
+    starter_matchup = tool_results.get("starter_matchup")
+    if isinstance(starter_matchup, dict):
+        for side_key, side_team, side_pitcher in (
+            ("away", evidence.away_team_name, evidence.away_pitcher),
+            ("home", evidence.home_team_name, evidence.home_pitcher),
+        ):
+            side_entry = starter_matchup.get(side_key)
+            if not isinstance(side_entry, dict):
+                continue
+            pitcher_label = side_pitcher or side_entry.get("player_name") or ""
+            summary_text = _format_starter_pitcher_stats_summary(
+                side_team,
+                pitcher_label,
+                side_entry.get("pitching_stats"),
+            )
+            if summary_text:
+                starter_fact = _build_fact_line("예고 선발 기록", summary_text)
+                if starter_fact:
+                    fact_lines.append(starter_fact)
+                    extend_numeric_tokens([starter_fact], numeric_tokens)
 
     if _has_confirmed_lineup_details(evidence):
         fact = _build_fact_line(

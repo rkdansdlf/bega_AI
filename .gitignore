@@ -41,6 +41,7 @@ test_rag_search.py
 /tests/*
 !/tests/
 !/tests/test_build_info.py
+!/tests/test_coach_starter_matchup.py
 !/tests/test_cross_team_duplicate_workflow.py
 !/tests/test_placeholder_player_block.py
 !/tests/test_resolve_unresolved_cross_team_csv.py
