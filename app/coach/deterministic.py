@@ -55,9 +55,12 @@ def _should_short_circuit_to_deterministic_response(
     # (균형 커버리지 + 최소 fact 수)가 LLM 호출 여부를 결정하도록 위임한다.
     # 미발표 라인업 환각은 _sanitize_scheduled_unconfirmed_lineup_entities,
     # validate_response_against_fact_sheet, _scheduled_output_guard_reasons 가 방어한다.
-    if _coach._is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
+    if (
+        not _coach._coach_llm_completed_manual_review_enabled()
+        and _coach._is_completed_manual_review_request(
+            request_mode,
+            game_status_bucket=game_status_bucket,
+        )
     ):
         return True
     # 팀 균형: away 가 있는데 한 팀만 tool 커버 → 비대칭 근거로 LLM 환각 위험 → deterministic.
@@ -143,14 +146,22 @@ def _build_deterministic_headline(
             f"{review_summary_item}, "
             f"{evidence.away_team_name}-{evidence.home_team_name} 경기 리뷰"
         )
+    live_mode = _normalize_game_status_bucket(evidence.game_status_bucket) == "LIVE"
     if evidence.home_pitcher or evidence.away_pitcher:
+        suffix = (
+            "경기 리뷰"
+            if review_mode
+            else ("진행 중 경기 브리핑" if live_mode else "승부처 해석")
+        )
         return (
             f"{evidence.away_pitcher or evidence.away_team_name} vs "
             f"{evidence.home_pitcher or evidence.home_team_name}, "
-            f"{'경기 리뷰' if review_mode else '승부처 해석'}"
+            f"{suffix}"
         )
     if review_mode:
         return f"{evidence.away_team_name} vs {evidence.home_team_name}, 데이터 기반 경기 리뷰"
+    if live_mode:
+        return f"{evidence.away_team_name} vs {evidence.home_team_name}, 진행 중 경기 브리핑"
     return f"{evidence.away_team_name} vs {evidence.home_team_name}, 데이터 기반 코치 브리핑"
 
 

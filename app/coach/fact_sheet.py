@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 from ..core.coach_grounding import CoachFactSheet, extend_numeric_tokens
@@ -18,9 +19,11 @@ from .evidence_assessment import (
     COACH_ANALYSIS_TYPE_PREVIEW,
     COACH_ANALYSIS_TYPE_REVIEW,
     COACH_STARTER_ANNOUNCEMENT_PENDING_CODE,
+    _coach_now_kst,
     _has_confirmed_lineup_details,
     _is_completed_review,
     _normalize_analysis_type,
+    _normalize_game_status_bucket,
     _normalize_raw_game_status,
 )
 from .evidence_collector import _clean_summary_text, _normalize_name_token
@@ -784,6 +787,109 @@ def _append_team_fact_lines(
             extend_numeric_tokens([fact], numeric_tokens)
 
 
+def _format_starter_pitcher_stats_summary(
+    team_name: str,
+    pitcher_name: str,
+    stats: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    if not pitcher_name or not isinstance(stats, dict) or not stats:
+        return None
+    segments: List[str] = []
+    games = _safe_int_value(stats.get("games"))
+    games_started = _safe_int_value(stats.get("games_started"))
+    if games is not None:
+        if games_started is not None and games_started > 0:
+            segments.append(f"{games}경기({games_started}선발)")
+        else:
+            segments.append(f"{games}경기")
+    wins = _safe_int_value(stats.get("wins"))
+    losses = _safe_int_value(stats.get("losses"))
+    if wins is not None and losses is not None:
+        segments.append(f"{wins}승 {losses}패")
+    era = stats.get("era")
+    if era is not None:
+        try:
+            segments.append(f"ERA {float(era):.2f}")
+        except (TypeError, ValueError):
+            pass
+    whip = stats.get("whip")
+    if whip is not None:
+        try:
+            segments.append(f"WHIP {float(whip):.2f}")
+        except (TypeError, ValueError):
+            pass
+    innings = stats.get("innings_pitched")
+    if innings is not None:
+        try:
+            segments.append(f"{float(innings):.1f}이닝")
+        except (TypeError, ValueError):
+            pass
+    strikeouts = _safe_int_value(stats.get("strikeouts"))
+    if strikeouts is not None:
+        segments.append(f"{strikeouts}탈삼진")
+    if not segments:
+        return None
+    season_year = _safe_int_value(stats.get("season_year") or stats.get("season"))
+    season_prefix = f" ({season_year}시즌)" if season_year is not None else ""
+    return f"{team_name} {pitcher_name}{season_prefix}: {', '.join(segments)}"
+
+
+_HISTORICAL_SEASON_METRICS_CAVEAT = (
+    "팀 시즌 요약·고급 지표(OPS·불펜 비중·주요 선수)와 선수 폼의 시즌 지표는 "
+    "해당 경기 시점이 아닌 시즌 누적 기준입니다."
+)
+
+
+def _is_historical_completed_review(
+    evidence: GameEvidence,
+    now: Optional[datetime] = None,
+) -> bool:
+    if not _is_completed_review(evidence):
+        return False
+    game_date_raw = str(getattr(evidence, "game_date", "") or "").strip()
+    if len(game_date_raw) < 10:
+        return False
+    try:
+        parsed_date = datetime.strptime(game_date_raw[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    current_kst = now if now is not None else _coach_now_kst()
+    return parsed_date < current_kst.date()
+
+
+def _has_season_cumulative_team_metrics(tool_results: Dict[str, Any]) -> bool:
+    for team_key in ("home", "away"):
+        team_data = tool_results.get(team_key) or {}
+        summary = team_data.get("summary") or {}
+        if summary.get("top_batters") or summary.get("top_pitchers"):
+            return True
+        # 압축 페이로드는 데이터가 없어도 {"ops": None} 형태를 채우므로 값을 확인한다.
+        advanced = team_data.get("advanced") or {}
+        metric_groups = list((advanced.get("metrics") or {}).values())
+        metric_groups.append(advanced.get("fatigue_index") or {})
+        if any(
+            value is not None
+            for group in metric_groups
+            if isinstance(group, dict)
+            for value in group.values()
+        ):
+            return True
+        form = team_data.get("player_form_signals") or {}
+        if any(
+            signal.get("season_metrics")
+            for role in ("batters", "pitchers")
+            for signal in form.get(role) or []
+        ):
+            return True
+    return False
+
+
+_LIVE_GAME_BASELINE_CAVEAT = (
+    "현재 진행 중인 경기이며 실시간 이닝별 문자중계는 연동되지 않습니다. "
+    "경기 전 전력·최근 흐름 데이터를 바탕으로 해석하며 실시간 스코어나 이닝 상황을 추정하지 않습니다."
+)
+
+
 def _build_coach_fact_sheet(
     evidence: GameEvidence,
     tool_results: Dict[str, Any],
@@ -862,6 +968,27 @@ def _build_coach_fact_sheet(
             )
         else:
             caveat_lines.append("선발 정보가 완전히 확정되지 않았습니다.")
+
+    starter_matchup = tool_results.get("starter_matchup")
+    if isinstance(starter_matchup, dict):
+        for side_key, side_team, side_pitcher in (
+            ("away", evidence.away_team_name, evidence.away_pitcher),
+            ("home", evidence.home_team_name, evidence.home_pitcher),
+        ):
+            side_entry = starter_matchup.get(side_key)
+            if not isinstance(side_entry, dict):
+                continue
+            pitcher_label = side_pitcher or side_entry.get("player_name") or ""
+            summary_text = _format_starter_pitcher_stats_summary(
+                side_team,
+                pitcher_label,
+                side_entry.get("pitching_stats"),
+            )
+            if summary_text:
+                starter_fact = _build_fact_line("예고 선발 기록", summary_text)
+                if starter_fact:
+                    fact_lines.append(starter_fact)
+                    extend_numeric_tokens([starter_fact], numeric_tokens)
 
     if _has_confirmed_lineup_details(evidence):
         fact = _build_fact_line(
@@ -944,6 +1071,16 @@ def _build_coach_fact_sheet(
     )
     caveat_lines = list(dict.fromkeys(line for line in caveat_lines if line))
     extend_numeric_tokens(fact_lines, numeric_tokens)
+
+    if _is_historical_completed_review(
+        evidence
+    ) and _has_season_cumulative_team_metrics(tool_results):
+        if _HISTORICAL_SEASON_METRICS_CAVEAT not in caveat_lines:
+            caveat_lines.append(_HISTORICAL_SEASON_METRICS_CAVEAT)
+
+    if _normalize_game_status_bucket(evidence.game_status_bucket) == "LIVE":
+        if _LIVE_GAME_BASELINE_CAVEAT not in caveat_lines:
+            caveat_lines.append(_LIVE_GAME_BASELINE_CAVEAT)
 
     return CoachFactSheet(
         fact_lines=fact_lines,
@@ -1040,10 +1177,12 @@ def _build_game_status_label(game_status_bucket: str) -> str:
 
 def _get_unavailable_game_status_message(game_status: Optional[str]) -> Optional[str]:
     normalized = _normalize_raw_game_status(game_status)
-    if normalized in {"CANCELLED", "CANCELED"}:
+    if normalized in {"CANCELLED", "CANCELED", "RAIN_CANCELLED"}:
         return "취소된 경기는 AI 코치 분석을 제공하지 않습니다."
     if normalized == "POSTPONED":
         return "연기된 경기는 일정 확정 후 AI 코치 분석을 제공합니다."
+    if normalized == "DELAYED":
+        return "지연된 경기는 경기 재개 및 상태 확정 후 AI 코치 분석을 제공합니다."
     if normalized == "SUSPENDED":
         return "중단된 경기는 경기 상태가 확정된 뒤 AI 코치 분석을 제공합니다."
     if normalized == "UNRESOLVED_MISSING":
