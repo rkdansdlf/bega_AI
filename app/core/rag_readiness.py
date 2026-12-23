@@ -279,6 +279,12 @@ async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, objec
     quantization = (
         str(getattr(settings, "ai_vector_quantization", "none")).lower().strip()
     )
+    # Only an explicit AI_VECTOR_INDEX=ivfflat accepts IVFFlat. "auto" and the
+    # default stay on the HNSW contract so a missing HNSW index is not hidden.
+    vector_index = str(getattr(settings, "ai_vector_index", "hnsw") or "hnsw")
+    use_ivfflat = vector_index.lower().strip() == "ivfflat"
+    access_method = "ivfflat" if use_ivfflat else "hnsw"
+    index_params: tuple[object, ...]
     if quantization == "halfvec":
         expected_index = "idx_rag_chunks_embedding_halfvec_hnsw"
         expected_index_key = (
@@ -294,11 +300,7 @@ async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, objec
                       ) ~ %s
         """
         expected_opclass = "halfvec_cosine_ops"
-        index_params: tuple[object, ...] = (
-            expected_index,
-            expected_index_key,
-            expected_opclass,
-        )
+        index_params = (expected_index_key, expected_opclass)
     else:
         expected_index = "idx_rag_chunks_embedding_hnsw"
         index_key_condition = """
@@ -306,7 +308,22 @@ async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, objec
                       AND i.indkey[0] = embedding_attribute.attnum
         """
         expected_opclass = "vector_cosine_ops"
-        index_params = (expected_index, expected_opclass)
+        index_params = (expected_opclass,)
+    if use_ivfflat:
+        # IVFFlat index names differ between deployments, so match what the
+        # search query can use: key, operator class, and a compatible predicate.
+        index_identity_condition = """
+                      (
+                          i.indpred IS NULL
+                          OR regexp_replace(
+                              pg_get_expr(i.indpred, i.indrelid),
+                              '[[:space:]()]', '', 'g'
+                          ) = 'embeddingISNOTNULL'
+                      )
+        """
+    else:
+        index_identity_condition = "index_class.relname = %s"
+        index_params = (expected_index, *index_params)
     async with pool.connection(timeout=1.5) as conn:
         await conn.execute("SELECT 1")
         cursor = await conn.execute(
@@ -346,7 +363,7 @@ async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, objec
                      AND embedding_attribute.attname = 'embedding'
                      AND NOT embedding_attribute.attisdropped
                     JOIN pg_opclass opclass ON opclass.oid = i.indclass[0]
-                    WHERE index_class.relname = %s
+                    WHERE {index_identity_condition}
                       AND table_class.oid = to_regclass('rag_chunks')
                       AND table_class.relkind IN ('r', 'p')
                       AND table_namespace.nspname = ANY(current_schemas(false))
@@ -355,7 +372,7 @@ async def _probe_postgres(pool: Any, settings: Any) -> dict[str, dict[str, objec
                       AND opclass.opcname = %s
                       AND i.indisvalid
                       AND i.indisready
-                      AND am.amname = 'hnsw'
+                      AND am.amname = '{access_method}'
                 ) AS index_ready
             """,
             index_params,
