@@ -246,6 +246,8 @@ def test_ai_logs_do_not_format_exception_objects() -> None:
         app_root / "main.py",
         app_root / "agents/runtime_factory.py",
         app_root / "routers/chat_stream.py",
+        app_root / "routers/chat_stream_semantic_guard.py",
+        app_root / "routers/chat_stream_text.py",
         app_root / "routers/ingest.py",
         app_root / "routers/coach.py",
         app_root / "tools/team_display.py",
