@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
+from app import deps
 from app.routers import chat_stream
 
 
@@ -122,9 +123,7 @@ def client(monkeypatch):
     test_app.include_router(chat_stream.router)
 
     test_app.dependency_overrides[chat_stream._get_chat_agent] = lambda: _FakeAgent()
-    test_app.dependency_overrides[chat_stream.get_rag_pipeline] = (
-        lambda: _FakePipeline()
-    )
+    test_app.dependency_overrides[deps.get_rag_pipeline] = lambda: _FakePipeline()
     test_app.dependency_overrides[chat_stream.rate_limit_chat_dependency] = lambda: None
 
     monkeypatch.setattr(

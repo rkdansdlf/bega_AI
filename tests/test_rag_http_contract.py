@@ -957,6 +957,7 @@ def test_get_stream_static_faq_skips_agent_and_rag_dependencies(
     app_and_client,
 ) -> None:
     app, client, _main = app_and_client
+    from app import deps
     from app.routers import chat_stream
 
     dependency_calls: list[str] = []
@@ -970,7 +971,7 @@ def test_get_stream_static_faq_skips_agent_and_rag_dependencies(
         raise RuntimeError("RAG dependency should be skipped for static FAQ")
 
     app.dependency_overrides[chat_stream.get_agent] = unexpected_agent
-    app.dependency_overrides[chat_stream.get_rag_pipeline] = unexpected_pipeline
+    app.dependency_overrides[deps.get_rag_pipeline] = unexpected_pipeline
 
     response = client.get(
         "/ai/chat/stream",
