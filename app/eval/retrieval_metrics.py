@@ -1,7 +1,7 @@
 """Retrieval-quality metrics over golden relevance judgments.
 
-Documents are identified by a stable key ``"<source_table>:<source_row_id>"``
-(never a serial ``rag_chunks.id``, which changes on re-ingest).
+Relevance is scored using the returned topic key. Row keys remain available
+for source diagnostics and forbidden-source checks.
 """
 
 from __future__ import annotations
@@ -13,6 +13,26 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 def doc_key(doc: Mapping[str, Any]) -> str:
     return f"{doc.get('source_table')}:{doc.get('source_row_id')}"
+
+
+def topic_identity(doc: Mapping[str, Any]) -> Optional[str]:
+    """Return only an explicit topic belonging to the returned source table."""
+    table, topic = doc.get("source_table"), doc.get("topic_key")
+    if (
+        isinstance(table, str)
+        and table
+        and isinstance(topic, str)
+        and topic.startswith(f"{table}:")
+        and len(topic) > len(table) + 1
+    ):
+        return topic
+    return None
+
+
+def doc_identities(doc: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return source identities for forbidden-source checks."""
+    row_key, topic = doc_key(doc), topic_identity(doc)
+    return (row_key, topic) if topic and topic != row_key else (row_key,)
 
 
 @dataclass(frozen=True)
@@ -60,9 +80,12 @@ def ndcg_at_k(retrieved: Sequence[str], relevant: frozenset, k: int) -> Optional
     """Binary-gain nDCG@k."""
     if not relevant:
         return None
-    dcg = sum(
-        1.0 / math.log2(i + 2) for i, key in enumerate(retrieved[:k]) if key in relevant
-    )
+    seen: set[str] = set()
+    dcg = 0.0
+    for i, key in enumerate(retrieved[:k]):
+        if key in relevant and key not in seen:
+            dcg += 1.0 / math.log2(i + 2)
+            seen.add(key)
     ideal = sum(1.0 / math.log2(i + 2) for i in range(min(len(relevant), k)))
     return dcg / ideal if ideal else 0.0
 
@@ -74,7 +97,7 @@ def is_wrong_source(
     top = list(docs[:k])
     for doc in top:
         if (
-            doc_key(doc) in case.must_not_sources
+            any(key in case.must_not_sources for key in doc_identities(doc))
             or str(doc.get("source_table")) in case.must_not_sources
         ):
             return True
@@ -94,14 +117,16 @@ def evaluate_case(
     case: RetrievalCase, docs: Sequence[Mapping[str, Any]]
 ) -> Dict[str, Any]:
     keys = [doc_key(d) for d in docs]
+    ranking_keys = [topic_identity(doc) or "" for doc in docs]
     return {
         "id": case.id,
         "retrieved": keys[:10],
         "zero_hit": len(docs) == 0,
-        "recall@5": recall_at_k(keys, case.relevant, 5),
-        "recall@10": recall_at_k(keys, case.relevant, 10),
-        "mrr": reciprocal_rank(keys, case.relevant),
-        "ndcg@10": ndcg_at_k(keys, case.relevant, 10),
+        "scored_keys": ranking_keys[:10],
+        "recall@5": recall_at_k(ranking_keys, case.relevant, 5),
+        "recall@10": recall_at_k(ranking_keys, case.relevant, 10),
+        "mrr": reciprocal_rank(ranking_keys, case.relevant),
+        "ndcg@10": ndcg_at_k(ranking_keys, case.relevant, 10),
         "wrong_source": is_wrong_source(docs, case),
         # expect_no_answer cases pass only when retrieval returns nothing.
         "no_answer_violation": bool(case.expect_no_answer and docs),

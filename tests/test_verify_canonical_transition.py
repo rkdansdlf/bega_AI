@@ -243,10 +243,80 @@ def test_parallel_matrix_keeps_mapping_retries_after_degraded_preload(monkeypatc
     assert all(row["found"] for (_, _, op), row in rows.items() if op == "last_game")
 
 
-@pytest.mark.parametrize("workers", ["0", "5"])
+@pytest.mark.parametrize("workers", ["0", "5", "9"])
 def test_matrix_workers_rejects_out_of_bounds(workers):
     with pytest.raises(SystemExit):
         guard.build_parser().parse_args(["--matrix-workers", workers])
+
+
+def test_matrix_workers_accepts_valid_range_and_defaults_to_four():
+    assert guard.build_parser().parse_args([]).matrix_workers == 4
+    for workers in (1, 2, 3, 4):
+        assert (
+            guard.build_parser()
+            .parse_args(["--matrix-workers", str(workers)])
+            .matrix_workers
+            == workers
+        )
+
+
+def test_canonical_guard_nightly_uses_lightweight_requirements_guard():
+    import ast
+    from pathlib import Path
+    import sys
+
+    project_root = Path(__file__).resolve().parents[1]
+    guard_req_path = project_root / "requirements-guard.txt"
+    full_req_path = project_root / "requirements.txt"
+    workflow_path = (
+        project_root / ".github" / "workflows" / "canonical-guard-nightly.yml"
+    )
+
+    assert guard_req_path.is_file()
+    assert (
+        "!/requirements-guard.txt"
+        in (project_root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    )
+    guard_lines = [
+        line.strip()
+        for line in guard_req_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    full_lines = {
+        line.strip()
+        for line in full_req_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert guard_lines
+    for line in guard_lines:
+        assert "torch" not in line.lower()
+        assert "sentence-transformers" not in line.lower()
+        assert line in full_lines
+
+    workflow_text = workflow_path.read_text(encoding="utf-8")
+    assert "cache-dependency-path: requirements-guard.txt" in workflow_text
+    assert "pip install -r requirements-guard.txt" in workflow_text
+    assert "pip install -r requirements.txt" not in workflow_text
+
+    allowed_third_party = {"pydantic", "pydantic_settings", "psycopg", "oracledb"}
+    stdlib = sys.stdlib_module_names
+    for rel_path in (
+        "scripts/verify_canonical_transition.py",
+        "scripts/summarize_canonical_guard_profile.py",
+    ):
+        tree = ast.parse((project_root / rel_path).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module.split(".")[0]]
+            for top in names:
+                if top in stdlib or top in {"app", "scripts", "__future__"}:
+                    continue
+                assert (
+                    top in allowed_third_party
+                ), f"Unexpected import {top} in {rel_path}"
 
 
 def test_extra_matrix_connection_is_read_only_and_closed(monkeypatch):

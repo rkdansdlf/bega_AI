@@ -36,14 +36,14 @@ jobs:
         with:
           python-version: "3.14"
           cache: "pip"
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements-guard.txt
 
       - name: Install dependencies
         id: install
         run: |
           trap 'echo "seconds=${SECONDS}" >> "${GITHUB_OUTPUT}"' EXIT
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-guard.txt
 
       - name: Run outside-window regression report
         id: report
@@ -80,4 +80,48 @@ jobs:
         with:
           name: ai-outside-window-regression-report
           path: outside_window_regression.json
+          retention-days: 7
+
+  cross-team-duplicate-reaudit:
+    name: Cross-team Duplicate Re-audit
+    # Set the repository variable to 'true' once the duplicates are retired and
+    # migration 012 is applied; before that this job can only fail.
+    if: vars.CROSS_TEAM_REAUDIT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AI_BASEBALL_DB_URL: ${{ secrets.CANONICAL_GUARD_DB_URL_RO || secrets.POSTGRES_DB_URL || secrets.DB_URL }}
+      AI_RAG_DB_URL: ${{ secrets.POSTGRES_DB_URL || secrets.DB_URL }}
+      CROSS_TEAM_MAX_UNRESOLVED: ${{ vars.CROSS_TEAM_MAX_UNRESOLVED || '36' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: requirements-guard.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-guard.txt
+
+      - name: Re-audit cross-team duplicates
+        run: |
+          python scripts/audit_cross_team_duplicates.py \
+            --max-unresolved "${CROSS_TEAM_MAX_UNRESOLVED}" \
+            --fail-on-delete-pending \
+            --require-db-guards \
+            --output cross_team_reaudit.json
+
+      - name: Upload re-audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-cross-team-duplicate-reaudit
+          path: cross_team_reaudit.json
           retention-days: 7

@@ -60,18 +60,20 @@ def _build_tool() -> tuple[DatabaseQueryTool, sqlite3.Connection]:
     raw.row_factory = sqlite3.Row
     raw.executescript("""
         CREATE TABLE player_season_batting(
+            player_id INTEGER,
             team_code TEXT, season INTEGER, league TEXT, level TEXT,
             plate_appearances INTEGER, avg REAL, ops REAL,
             home_runs INTEGER, rbi INTEGER
         );
         CREATE TABLE player_season_pitching(
+            player_id INTEGER,
             team_code TEXT, season INTEGER, league TEXT, level TEXT,
             games INTEGER, games_started INTEGER, quality_starts INTEGER,
             innings_pitched REAL, earned_runs INTEGER, era REAL
         );
         """)
     raw.executemany(
-        "INSERT INTO player_season_batting VALUES (?, 2025, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO player_season_batting VALUES (1, ?, 2025, ?, ?, ?, ?, ?, ?, ?)",
         [
             ("LG", "REGULAR", "KBO1", 150, 0.280, 0.700, 10, 40),
             ("LG", "REGULAR", "KBO1", 60, 0.500, 1.200, 1, 5),
@@ -82,7 +84,7 @@ def _build_tool() -> tuple[DatabaseQueryTool, sqlite3.Connection]:
         ],
     )
     raw.executemany(
-        "INSERT INTO player_season_pitching VALUES (?, 2025, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO player_season_pitching VALUES (1, ?, 2025, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             ("LG", "REGULAR", "KBO1", 10, 10, 5, 40.0, 14, 3.15),
             ("LG", "REGULAR", "KBO1", 10, 0, 0, 10.0, 4, 3.60),
@@ -91,6 +93,15 @@ def _build_tool() -> tuple[DatabaseQueryTool, sqlite3.Connection]:
             ("KT", "REGULAR", "KBO1", 10, 10, 5, 40.0, 20, 4.50),
             ("KT", "REGULAR", "KBO1", 10, 0, 0, 10.0, 5, 4.50),
         ],
+    )
+    # Fabricated players must not change any expected metric below.
+    raw.execute(
+        "INSERT INTO player_season_batting VALUES "
+        "(199001, 'LG', 2025, 'REGULAR', 'KBO1', 400, 0.315, 1.5, 15, 70)"
+    )
+    raw.execute(
+        "INSERT INTO player_season_pitching VALUES "
+        "(199011, 'LG', 2025, 'REGULAR', 'KBO1', 30, 0, 0, 200.0, 0, 0.0)"
     )
     raw.commit()
 

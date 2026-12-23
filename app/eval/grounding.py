@@ -144,12 +144,16 @@ def evaluate_generation(
     expect_non = bool(case.get("expect_non_answer"))
 
     scores = citation_scores(cited_sources, case.get("required_sources") or (), sources)
+    missing_citations = sorted(
+        set(case.get("required_sources") or ()) - set(cited_sources)
+    )
     passed = (
         not numeric_hallucinations
         and not entity_hallucinations
         and not forbidden_hits
         and not missing_numbers
         and not scores["phantom_citations"]
+        and not missing_citations
         and (non_answer if expect_non else not non_answer)
     )
     return {
@@ -162,6 +166,7 @@ def evaluate_generation(
         "missing_numbers": missing_numbers,
         "forbidden_hits": forbidden_hits,
         "non_answer_correct": non_answer if expect_non else not non_answer,
+        "missing_citations": missing_citations,
         **scores,
         "grounding": [
             {"claim": g.claim, "sources": g.supporting_sources} for g in grounding

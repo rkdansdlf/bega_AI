@@ -90,6 +90,149 @@ from ..streaming.versioned_sse import (
 )
 from ..tools.database_query import DatabaseQueryTool
 from ..tools.team_code_resolver import CANONICAL_CODES, TeamCodeResolver
+from ..coach.cache import (
+    ALLOWED_COACH_CACHE_ERROR_CODES,
+    COACH_CACHE_CLAIM_DB_ATTEMPTS,
+    COACH_CACHE_ERROR_MESSAGES,
+    COACH_CACHE_HEARTBEAT_INTERVAL_SECONDS,
+    COACH_CACHE_LEASE_STALE_SECONDS,
+    COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+    COACH_DATA_INSUFFICIENT_CODE,
+    COACH_EMPTY_RESPONSE_ERROR_CODE,
+    COACH_INTERNAL_ERROR_CODE,
+    COACH_JSON_DECODE_ERROR_CODE,
+    COACH_LLM_TIMEOUT_ERROR_CODE,
+    COACH_NON_RETRYABLE_ERROR_CODE,
+    COACH_NO_JSON_FOUND_ERROR_CODE,
+    COACH_OCI_MAPPING_DEGRADED_ERROR_CODE,
+    COACH_REQUEST_MODE_MANUAL,
+    COACH_STREAM_CANCELLED_ERROR_CODE,
+    COACH_TOOL_FETCH_FAILED_CODE,
+    COACH_UNSUPPORTED_CLAIM_ERROR_CODE,
+    COACH_UNSUPPORTED_ENTITY_ERROR_CODE,
+    COACH_VALIDATION_FAILED_CODE,
+    COMPLETED_CACHE_TTL_SECONDS,
+    FAILED_RETRY_AFTER_SECONDS,
+    PENDING_STALE_SECONDS,
+    RETRYABLE_CACHE_ERROR_CODES,
+    VOLATILE_CACHE_TTL_SECONDS,
+    _attach_response_analysis_type,
+    _build_cache_lease_owner,
+    _cache_error_code_from_exception,
+    _cache_error_code_from_parse_meta,
+    _cache_error_message_for_user,
+    _cache_status_response,
+    _cache_ttl_seconds_for_status_bucket,
+    _cached_payload_meta,
+    _calc_pending_reference_age_seconds,
+    _calc_row_age_seconds,
+    _cancel_heartbeat_task,
+    _claim_cache_generation as _cache_claim_cache_generation,
+    _claim_cache_generation_once,
+    _determine_cache_gate,
+    _extract_cached_payload,
+    _heartbeat_cache_lease as _cache_heartbeat_cache_lease,
+    _insert_pending_cache_row,
+    _is_pending_cache_stale,
+    _is_retryable_cache_error_code,
+    _merge_cache_contract_meta,
+    _normalize_attempt_count,
+    _normalize_cached_response,
+    _read_completed_cache_if_fresh,
+    _refresh_cache_pool_after_operational_error,
+    _reset_failed_coach_cache_rows,
+    _sanitize_cache_error_code,
+    _should_regenerate_completed_cache,
+    _store_completed_cache,
+    _store_failed_cache,
+    _wrap_cached_payload,
+)
+from ..coach.deterministic import (
+    _build_deterministic_coach_response,
+    _build_deterministic_headline,
+    _build_deterministic_markdown,
+    _completed_focus_fallback_summary,
+    _finalize_deterministic_metrics,
+    _should_short_circuit_to_deterministic_response,
+    _should_use_team_level_scheduled_fallback,
+)
+from ..coach.evidence_assessment import (
+    COACH_ANALYSIS_TYPE_PREVIEW,
+    COACH_ANALYSIS_TYPE_REVIEW,
+    COACH_ANALYSIS_TYPES,
+    COACH_DATA_QUALITY_RANK,
+    COACH_EVIDENCE_ROOT_CAUSE_ORDER,
+    COACH_EVIDENCE_WEIGHTS,
+    COACH_GROUNDED_MIN_SCORE,
+    COACH_GROUNDING_HARD_FAILURE_REASONS,
+    COACH_META_DATA_QUALITIES,
+    COACH_PARTIAL_MIN_SCORE,
+    COACH_STARTER_ANNOUNCEMENT_PENDING_CODE,
+    KBO_STARTER_ANNOUNCEMENT_HOUR,
+    KBO_TIMEZONE,
+    SCHEDULED_PARTIAL_GROUNDING_REASONS,
+    _coach_now_kst,
+    _default_used_evidence,
+    _determine_data_quality,
+    _downgrade_data_quality_after_failed_grounding,
+    _grounding_evidence_score,
+    _has_balanced_tool_coverage,
+    _has_confirmed_lineup_details,
+    _has_game_row_context,
+    _is_completed_review,
+    _is_completed_review_bucket,
+    _is_scheduled_partial_context,
+    _is_starter_announcement_pending,
+    _normalize_analysis_type,
+    _normalize_game_status_bucket,
+    _normalize_raw_game_status,
+    _parse_game_date_for_announcement,
+    _parse_optional_int,
+    _starter_announcement_due_at_kst,
+    _starter_missing_reason_present,
+    assess_game_evidence,
+)
+from ..coach.evidence_collector import (
+    LEAGUE_TYPE_CODE_TO_STAGE,
+    STAGE_TO_LEAGUE_TYPE_CODE,
+    STAGE_TO_ROUND_DISPLAY,
+    UNANNOUNCED_PITCHER_LABELS,
+    _build_fallback_evidence,
+    _clean_summary_text,
+    _collect_game_evidence,
+    _fetch_series_state,
+    _format_game_summary_item,
+    _format_game_summary_items,
+    _has_canonical_game_team_pair,
+    _is_starter_flag,
+    _looks_like_structured_json_text,
+    _normalize_name_token,
+    _normalize_pitcher_name_token,
+    _normalize_stage_label,
+    _parse_iso_date,
+    _reconcile_series_state_with_hint,
+    _resolve_league_type_code_hint,
+    _round_display_for_stage,
+)
+from ..coach.manual_data import (
+    BASEBALL_DATA_SYNC_EXTERNAL_SOURCE,
+    BASEBALL_DATA_SYNC_HANDOFF,
+    BASEBALL_DATA_SYNC_REQUIRED_CODE,
+    BASEBALL_DATA_SYNC_REQUIRED_FIELDS_BY_MISSING_KEY,
+    MANUAL_BASEBALL_DATA_REQUIRED_CODE,
+    _baseball_data_sync_required_fields,
+    _build_baseball_data_sync_request,
+    _build_manual_data_request,
+    _has_stage_context_mismatch,
+    _is_past_game_missing_final_state,
+    _lookup_stage_start_date,
+    _manual_data_missing_item,
+)
+from ..coach.models import (
+    EvidenceSeriesState,
+    GameEvidence,
+    GameEvidenceAssessment,
+)
 
 logger = logging.getLogger(__name__)
 TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
@@ -138,18 +281,12 @@ def _coach_fast_path_manual_recent_form_enabled() -> bool:
 COACH_YEAR_MIN = 1982
 MAX_COACH_FOCUS_ITEMS = 6
 MAX_COACH_QUESTION_OVERRIDE_LENGTH = 2000
-PENDING_STALE_SECONDS = 90
 PENDING_WAIT_TIMEOUT_SECONDS = 45
 PENDING_WAIT_POLL_MS = 1000
 # Coach 도구 병렬 실행 시 동시 DB 커넥션 체크아웃 상한.
 # get_team_data 병렬화로 1요청당 최대 ~10개 커넥션을 동시 사용할 수 있어
 # DB_POOL_MAX_SIZE(30) 고갈을 막기 위해 전역 fan-out을 제한한다.
 COACH_DB_FANOUT_MAX = int(os.getenv("COACH_DB_FANOUT_MAX", "12"))
-FAILED_RETRY_AFTER_SECONDS = 30
-COACH_CACHE_HEARTBEAT_INTERVAL_SECONDS = 5
-COACH_CACHE_LEASE_STALE_SECONDS = 90
-COACH_CACHE_MAX_RETRYABLE_ATTEMPTS = 3
-COACH_CACHE_CLAIM_DB_ATTEMPTS = 2
 COACH_PENDING_RECHECK_AFTER_SECONDS = 120
 COACH_AUTO_BRIEF_BACKGROUND_MAX_TASKS = max(
     1,
@@ -160,8 +297,6 @@ COACH_AUTO_BRIEF_BACKGROUND_TIMEOUT_SECONDS = max(
     float(os.getenv("COACH_AUTO_BRIEF_BACKGROUND_TIMEOUT_SECONDS", "120")),
 )
 _AUTO_BRIEF_BACKGROUND_TASKS: Set[asyncio.Task[None]] = set()
-VOLATILE_CACHE_TTL_SECONDS = 300
-COMPLETED_CACHE_TTL_SECONDS = 86400
 COACH_LLM_STATUS_HEARTBEAT_SECONDS = 3.0
 COACH_STREAM_PREVIEW_ENABLED = _coach_stream_preview_enabled()
 COACH_PROMPT_CACHE_ENABLED = _coach_prompt_cache_enabled()
@@ -184,72 +319,10 @@ COACH_COMPLETED_MANUAL_TOTAL_TIMEOUT_SECONDS = 24.0
 COACH_COMPLETED_MANUAL_REQUEST_TIMEOUT_SECONDS = 24.0
 COACH_COMPLETED_MANUAL_EMPTY_CHUNK_RETRIES = 0
 COACH_REQUEST_MODE_AUTO = "auto_brief"
-COACH_REQUEST_MODE_MANUAL = "manual_detail"
-COACH_INTERNAL_ERROR_CODE = "coach_internal_error"
 COACH_INTERNAL_ERROR_MESSAGE = (
     "분석 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
 )
-COACH_TOOL_FETCH_FAILED_CODE = "coach_tool_fetch_failed"
-COACH_DATA_INSUFFICIENT_CODE = "coach_data_insufficient"
-COACH_VALIDATION_FAILED_CODE = "coach_response_validation_failed"
-COACH_EMPTY_RESPONSE_ERROR_CODE = "empty_response"
-COACH_NO_JSON_FOUND_ERROR_CODE = "no_json_found"
-COACH_JSON_DECODE_ERROR_CODE = "json_decode_error"
-COACH_STREAM_CANCELLED_ERROR_CODE = "stream_cancelled"
-COACH_LLM_TIMEOUT_ERROR_CODE = "coach_llm_timeout"
-COACH_OCI_MAPPING_DEGRADED_ERROR_CODE = "oci_mapping_degraded"
-COACH_UNSUPPORTED_ENTITY_ERROR_CODE = "unsupported_entity_name"
-COACH_UNSUPPORTED_CLAIM_ERROR_CODE = "grounding_validation_failed"
-COACH_NON_RETRYABLE_ERROR_CODE = "non_retryable_internal_error"
-MANUAL_BASEBALL_DATA_REQUIRED_CODE = "MANUAL_BASEBALL_DATA_REQUIRED"
 MANUAL_BASEBALL_DATA_REQUIRED_MESSAGE = "야구 데이터 준비가 필요합니다. trusted baseball data sync 반영 후 다시 확인할 수 있습니다."
-BASEBALL_DATA_SYNC_REQUIRED_CODE = "BASEBALL_DATA_SYNC_REQUIRED"
-BASEBALL_DATA_SYNC_EXTERNAL_SOURCE = "trusted_baseball_data_project"
-BASEBALL_DATA_SYNC_HANDOFF = "external_trusted_baseball_data_sync"
-BASEBALL_DATA_SYNC_REQUIRED_FIELDS_BY_MISSING_KEY: Dict[str, Sequence[str]] = {
-    "game_id": ("game.game_id",),
-    "game_date": ("game.game_date",),
-    "season_league_context": (
-        "game.season_id",
-        "game.season_year",
-        "game.league_type_code",
-    ),
-    "game_status": ("game.game_status",),
-    "final_score": ("game.home_score", "game.away_score"),
-    "starters": ("game.home_pitcher", "game.away_pitcher"),
-    "lineup": (
-        "game_lineups.team_code",
-        "game_lineups.batting_order",
-        "game_lineups.player_name",
-    ),
-}
-COACH_STARTER_ANNOUNCEMENT_PENDING_CODE = "starter_announcement_pending"
-KBO_TIMEZONE = ZoneInfo("Asia/Seoul")
-KBO_STARTER_ANNOUNCEMENT_HOUR = 18
-COACH_CACHE_ERROR_MESSAGES: Dict[str, str] = {
-    COACH_INTERNAL_ERROR_CODE: "분석 시스템 내부 오류로 캐시를 생성하지 못했습니다.",
-    COACH_TOOL_FETCH_FAILED_CODE: "분석에 필요한 팀 데이터를 조회하지 못했습니다.",
-    COACH_DATA_INSUFFICIENT_CODE: "분석에 필요한 데이터가 충분하지 않습니다.",
-    COACH_VALIDATION_FAILED_CODE: "분석 응답 검증에 실패해 결과를 저장하지 못했습니다.",
-    COACH_EMPTY_RESPONSE_ERROR_CODE: "LLM 응답이 비어 자동 복구 대기 중입니다.",
-    COACH_NO_JSON_FOUND_ERROR_CODE: "LLM 응답에서 JSON을 추출하지 못해 자동 복구 대기 중입니다.",
-    COACH_JSON_DECODE_ERROR_CODE: "LLM 응답 JSON 파싱에 실패해 자동 복구 대기 중입니다.",
-    COACH_STREAM_CANCELLED_ERROR_CODE: "분석 스트림이 중단되어 자동 복구 대기 중입니다.",
-    COACH_LLM_TIMEOUT_ERROR_CODE: "LLM 응답 시간이 초과되어 보수 응답 또는 자동 복구가 필요합니다.",
-    COACH_OCI_MAPPING_DEGRADED_ERROR_CODE: "팀 매핑 조회가 일시적으로 불안정했습니다. 잠시 후 재시도해주세요.",
-    COACH_UNSUPPORTED_ENTITY_ERROR_CODE: "근거에 없는 엔티티가 감지되어 결과를 잠갔습니다.",
-    COACH_UNSUPPORTED_CLAIM_ERROR_CODE: "근거 검증에 실패해 결과를 잠갔습니다.",
-    COACH_NON_RETRYABLE_ERROR_CODE: "자동 복구가 불가능한 내부 오류가 발생했습니다.",
-}
-ALLOWED_COACH_CACHE_ERROR_CODES = set(COACH_CACHE_ERROR_MESSAGES.keys())
-RETRYABLE_CACHE_ERROR_CODES = {
-    COACH_EMPTY_RESPONSE_ERROR_CODE,
-    COACH_NO_JSON_FOUND_ERROR_CODE,
-    COACH_JSON_DECODE_ERROR_CODE,
-    COACH_STREAM_CANCELLED_ERROR_CODE,
-    COACH_LLM_TIMEOUT_ERROR_CODE,
-    COACH_OCI_MAPPING_DEGRADED_ERROR_CODE,
-}
 FOCUS_SECTION_HEADERS: Dict[str, str] = {
     "recent_form": "## 최근 전력",
     "bullpen": "## 불펜 상태",
@@ -357,25 +430,6 @@ COMPLETED_FOCUS_FALLBACK_VARIANTS: Dict[str, Tuple[str, ...]] = {
         "공격 지표 표본이 부족해 직접 비교는 제한적입니다.",
     ),
 }
-LEAGUE_TYPE_CODE_TO_STAGE: Dict[int, str] = {
-    0: "REGULAR",
-    1: "PRE",
-    2: "WC",
-    3: "SEMI_PO",
-    4: "PO",
-    5: "KS",
-}
-STAGE_TO_LEAGUE_TYPE_CODE: Dict[str, int] = {
-    stage: code for code, stage in LEAGUE_TYPE_CODE_TO_STAGE.items()
-}
-STAGE_TO_ROUND_DISPLAY: Dict[str, str] = {
-    "REGULAR": "정규시즌",
-    "PRE": "시범경기",
-    "WC": "와일드카드",
-    "SEMI_PO": "준플레이오프",
-    "PO": "플레이오프",
-    "KS": "한국시리즈",
-}
 COACH_META_GENERATION_MODES = {
     "deterministic_auto",
     "deterministic_review",
@@ -383,29 +437,9 @@ COACH_META_GENERATION_MODES = {
     "llm_manual",
     "evidence_fallback",
 }
-COACH_ANALYSIS_TYPE_REVIEW = "game_review"
-COACH_ANALYSIS_TYPE_PREVIEW = "game_preview"
-COACH_ANALYSIS_TYPES = {COACH_ANALYSIS_TYPE_REVIEW, COACH_ANALYSIS_TYPE_PREVIEW}
-COACH_META_DATA_QUALITIES = {"grounded", "partial", "insufficient"}
-COACH_DATA_QUALITY_RANK = {
-    "insufficient": 0,
-    "partial": 1,
-    "grounded": 2,
-}
 # 근거 가중치: recent-form summary 는 고신호(2), advanced 지표/구조 신호는 1.
 # grounded 승격은 단순 tool-fetch 개수(>=2)가 아니라 가중 합산 점수로 판정해
 # "실데이터 기반" 배지의 과신을 줄인다.
-COACH_EVIDENCE_WEIGHTS = {
-    "home_summary": 2,
-    "away_summary": 2,
-    "home_advanced": 1,
-    "away_advanced": 1,
-    "starters_pair": 1,
-    "lineup": 1,
-    "summary_items": 1,
-}
-COACH_PARTIAL_MIN_SCORE = 2
-COACH_GROUNDED_MIN_SCORE = 4
 # LLM 호출(manual)을 정당화하는 최소 실데이터 fact 수. 미만이면 deterministic 으로 단락.
 COACH_MIN_LLM_FACT_COUNT = 2
 # supported_fact_count 에서 제외하는 보일러플레이트 라벨(항상 존재 → 신뢰 신호 부풀림 방지).
@@ -421,15 +455,6 @@ COACH_CONTEXTUAL_FACT_LABELS = {
 # sanitize 로도 못 고친 환각성 grounding 실패 → deterministic fallback 시
 # "grounded(실데이터 기반)" 배지는 과신이므로 data_quality 를 한 단계 강등한다.
 # (*_sanitized 변형은 근거 내로 정리된 것이므로 강등 대상에서 제외)
-COACH_GROUNDING_HARD_FAILURE_REASONS = {
-    "unsupported_entity_name",
-    "unsupported_numeric_claim",
-    "unconfirmed_starter_claim",
-    "unconfirmed_lineup_claim",
-    "unconfirmed_series_claim",
-    "empty_response",
-    "llm_parse_failed",
-}
 COACH_GROUNDING_REASON_MESSAGES: Dict[str, str] = {
     "missing_game_context": "경기 기본 맥락이 충분하지 않아 보수적으로 해석합니다.",
     "missing_starters": "선발 정보가 완전하지 않아 선발 관련 표현을 제한합니다.",
@@ -452,112 +477,6 @@ COACH_GROUNDING_REASON_MESSAGES: Dict[str, str] = {
     "llm_parse_failed": "LLM 응답 형식이 불안정해 보수 요약으로 전환했습니다.",
     COACH_OCI_MAPPING_DEGRADED_ERROR_CODE: "팀 매핑 조회가 일시적으로 불안정해 재연결 또는 마지막 정상 스냅샷으로 이어갔습니다.",
 }
-COACH_EVIDENCE_ROOT_CAUSE_ORDER = (
-    "missing_game_context",
-    COACH_STARTER_ANNOUNCEMENT_PENDING_CODE,
-    "missing_starters",
-    "missing_lineups",
-    "missing_summary",
-    "missing_metadata",
-    "missing_series_context",
-)
-SCHEDULED_PARTIAL_GROUNDING_REASONS = (
-    COACH_STARTER_ANNOUNCEMENT_PENDING_CODE,
-    "missing_starters",
-    "missing_lineups",
-    "missing_summary",
-    "missing_metadata",
-    "focus_data_unavailable",
-)
-
-
-@dataclass
-class EvidenceSeriesState:
-    stage_label: str = "REGULAR"
-    round_display: str = "정규시즌"
-    game_no: Optional[int] = None
-    previous_games: int = 0
-    confirmed_previous_games: int = 0
-    home_team_wins: int = 0
-    away_team_wins: int = 0
-    series_state_partial: bool = False
-    series_state_hint_mismatch: bool = False
-
-    def matchup_label(self) -> str:
-        if self.game_no is None:
-            return self.round_display
-        return f"{self.round_display} {self.game_no}차전"
-
-    def has_confirmed_score(self) -> bool:
-        return (
-            self.game_no is not None
-            and self.previous_games > 0
-            and not self.series_state_partial
-        )
-
-    def summary_text(self, home_team_name: str, away_team_name: str) -> str:
-        if self.game_no is None:
-            return f"{self.round_display} 전황 데이터가 없습니다."
-        if self.previous_games <= 0:
-            return f"{self.matchup_label()} 시작 전입니다."
-        if self.series_state_partial:
-            return (
-                f"{self.matchup_label()}입니다. "
-                "시리즈 전적은 DB 이력 부족으로 축약 표시합니다."
-            )
-        return (
-            f"{self.round_display} 시리즈 전적: "
-            f"{away_team_name} {self.away_team_wins}승 "
-            f"{home_team_name} {self.home_team_wins}승 "
-            f"(이번 경기는 {self.game_no}차전)"
-        )
-
-
-@dataclass
-class GameEvidence:
-    season_year: int
-    home_team_code: str
-    away_team_code: Optional[str]
-    home_team_name: str
-    away_team_name: str
-    game_id: Optional[str] = None
-    game_row_found: bool = False
-    season_id: Optional[int] = None
-    game_date: Optional[str] = None
-    game_status: str = "UNKNOWN"
-    game_status_bucket: str = "UNKNOWN"
-    league_type_code: Optional[int] = None
-    stage_label: str = "REGULAR"
-    round_display: str = "정규시즌"
-    stage_game_no_hint: Optional[int] = None
-    home_score: Optional[int] = None
-    away_score: Optional[int] = None
-    winning_team_code: Optional[str] = None
-    winning_team_name: Optional[str] = None
-    home_pitcher: Optional[str] = None
-    away_pitcher: Optional[str] = None
-    lineup_announced: bool = False
-    home_lineup: List[str] = field(default_factory=list)
-    away_lineup: List[str] = field(default_factory=list)
-    summary_items: List[str] = field(default_factory=list)
-    stadium_name: Optional[str] = None
-    start_time: Optional[str] = None
-    weather: Optional[str] = None
-    series_state: Optional[EvidenceSeriesState] = None
-    used_evidence: List[str] = field(default_factory=list)
-
-
-@dataclass(frozen=True)
-class GameEvidenceAssessment:
-    used_evidence: List[str]
-    root_causes: List[str]
-    expected_data_quality: str
-    home_pitcher_present: bool
-    away_pitcher_present: bool
-    lineup_announced: bool
-    summary_present: bool
-    metadata_present: bool
-    series_context_available: bool
 
 
 def _grounding_reason_message(code: str) -> str:
@@ -569,14 +488,6 @@ def _grounding_reason_message(code: str) -> str:
 
 def _normalize_grounding_reasons(codes: List[str]) -> List[str]:
     return [code for code in dict.fromkeys(code for code in codes if code)]
-
-
-def _has_confirmed_lineup_details(evidence: GameEvidence) -> bool:
-    return (
-        bool(evidence.lineup_announced)
-        and bool(evidence.home_lineup)
-        and bool(evidence.away_lineup)
-    )
 
 
 def _merge_grounding_warnings(
@@ -1453,213 +1364,6 @@ def _build_coach_fact_sheet(
     )
 
 
-def _normalize_stage_label(
-    league_type_code: Optional[int], round_hint: Optional[str] = None
-) -> str:
-    if round_hint:
-        normalized_hint = str(round_hint).strip().upper()
-        if normalized_hint in {"PRE", "PRESEASON", "시범경기"}:
-            return "PRE"
-        if normalized_hint in {"KS", "KOREAN_SERIES", "한국시리즈"}:
-            return "KS"
-        if normalized_hint in {"PO", "PLAYOFF", "플레이오프"}:
-            return "PO"
-        if normalized_hint in {"SEMI_PO", "SEMIPO", "준플레이오프", "준PO", "DS"}:
-            return "SEMI_PO"
-        if normalized_hint in {"WC", "WILD_CARD", "와일드카드"}:
-            return "WC"
-        if normalized_hint in {"REGULAR", "정규시즌"}:
-            return "REGULAR"
-    return LEAGUE_TYPE_CODE_TO_STAGE.get(int(league_type_code or 0), "UNKNOWN")
-
-
-def _resolve_league_type_code_hint(
-    league_context: Optional[Dict[str, Any]],
-) -> Optional[int]:
-    context = league_context or {}
-    explicit_code = _parse_optional_int(context.get("league_type_code"))
-    if explicit_code is not None:
-        return explicit_code
-
-    stage_label = _normalize_stage_label(
-        None,
-        context.get("stage_label") or context.get("round"),
-    )
-    if stage_label in STAGE_TO_LEAGUE_TYPE_CODE:
-        return STAGE_TO_LEAGUE_TYPE_CODE[stage_label]
-
-    league_type = str(context.get("league_type") or "").strip().upper()
-    if league_type == "PRE":
-        return 1
-    if league_type == "REGULAR":
-        return 0
-    return None
-
-
-def _round_display_for_stage(stage_label: str) -> str:
-    return STAGE_TO_ROUND_DISPLAY.get(stage_label, "경기")
-
-
-def _normalize_raw_game_status(game_status: Optional[str]) -> str:
-    return str(game_status or "").strip().upper()
-
-
-def _normalize_game_status_bucket(game_status: Optional[str]) -> str:
-    normalized = _normalize_raw_game_status(game_status)
-    if normalized in {
-        "COMPLETED",
-        "FINAL",
-        "FINISHED",
-        "DONE",
-        "END",
-        "E",
-        "F",
-        "DRAW",
-        "TIE",
-        "D",
-    }:
-        return "COMPLETED"
-    if normalized in {"LIVE", "IN_PROGRESS", "INPROGRESS", "PLAYING"}:
-        return "LIVE"
-    if normalized in {"SCHEDULED", "READY", "NOT_STARTED", "PENDING"}:
-        return "SCHEDULED"
-    if normalized in {
-        "POSTPONED",
-        "CANCELLED",
-        "CANCELED",
-        "DELAYED",
-        "SUSPENDED",
-        "UNRESOLVED_MISSING",
-    }:
-        return "UNKNOWN"
-    return "UNKNOWN"
-
-
-def _cache_ttl_seconds_for_status_bucket(game_status_bucket: str) -> int:
-    if game_status_bucket == "COMPLETED":
-        return COMPLETED_CACHE_TTL_SECONDS
-    return VOLATILE_CACHE_TTL_SECONDS
-
-
-def _normalize_name_token(value: Optional[str]) -> Optional[str]:
-    normalized = " ".join(str(value or "").split()).strip()
-    return normalized or None
-
-
-UNANNOUNCED_PITCHER_LABELS = {
-    "발표 전",
-    "발표전",
-    "미정",
-    "선발 발표 전",
-    "선발발표전",
-    "선발 미정",
-    "선발미정",
-    "선발 미발표",
-    "선발미발표",
-    "TBD",
-    "N/A",
-    "-",
-}
-
-
-def _normalize_pitcher_name_token(value: Optional[str]) -> Optional[str]:
-    normalized = _normalize_name_token(value)
-    if not normalized:
-        return None
-    normalized_key = normalized.upper()
-    compact_key = "".join(normalized_key.split())
-    if (
-        normalized_key in UNANNOUNCED_PITCHER_LABELS
-        or compact_key in UNANNOUNCED_PITCHER_LABELS
-    ):
-        return None
-    return normalized
-
-
-def _is_scheduled_partial_context(
-    game_status_bucket: str,
-    grounding_reasons: List[str],
-) -> bool:
-    if game_status_bucket != "SCHEDULED":
-        return False
-    return any(
-        reason in grounding_reasons for reason in SCHEDULED_PARTIAL_GROUNDING_REASONS
-    )
-
-
-def _parse_game_date_for_announcement(value: Optional[str]) -> Optional[date_cls]:
-    normalized = str(value or "").strip()
-    if not normalized:
-        return None
-    try:
-        return datetime.strptime(normalized[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return None
-
-
-def _coach_now_kst() -> datetime:
-    override = (os.getenv("COACH_AUDIT_NOW_KST", "") or "").strip()
-    if override:
-        parsed = datetime.fromisoformat(override)
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=KBO_TIMEZONE)
-        return parsed.astimezone(KBO_TIMEZONE)
-    return datetime.now(KBO_TIMEZONE)
-
-
-def _starter_announcement_due_at_kst(
-    game_date: Optional[str],
-) -> Optional[datetime]:
-    parsed_date = _parse_game_date_for_announcement(game_date)
-    if parsed_date is None:
-        return None
-    return datetime.combine(
-        parsed_date - timedelta(days=1),
-        dt_time(hour=KBO_STARTER_ANNOUNCEMENT_HOUR),
-        tzinfo=KBO_TIMEZONE,
-    )
-
-
-def _is_starter_announcement_pending(
-    evidence: GameEvidence,
-    *,
-    now_kst: Optional[datetime] = None,
-) -> bool:
-    if _normalize_game_status_bucket(evidence.game_status_bucket) != "SCHEDULED":
-        return False
-    due_at = _starter_announcement_due_at_kst(evidence.game_date)
-    if due_at is None:
-        return False
-    current = now_kst or _coach_now_kst()
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=KBO_TIMEZONE)
-    return current.astimezone(KBO_TIMEZONE) < due_at
-
-
-def _starter_missing_reason_present(reasons: Optional[List[str]]) -> bool:
-    values = set(reasons or [])
-    return bool(
-        "missing_starters" in values
-        or COACH_STARTER_ANNOUNCEMENT_PENDING_CODE in values
-    )
-
-
-def _clean_summary_text(value: Optional[str]) -> Optional[str]:
-    text = " ".join(str(value or "").split()).strip()
-    return text or None
-
-
-def _looks_like_structured_json_text(value: Optional[str]) -> bool:
-    text = _clean_summary_text(value)
-    if not text or text[0] not in {"{", "["}:
-        return False
-    try:
-        parsed = json.loads(text)
-    except (TypeError, json.JSONDecodeError):
-        return False
-    return isinstance(parsed, (dict, list))
-
-
 def _has_batchim(text: str) -> bool:
     for char in reversed(text.strip()):
         if "가" <= char <= "힣":
@@ -1674,58 +1378,6 @@ def _topic_particle(text: str) -> str:
 def _join_with_korean_and(left: str, right: str) -> str:
     connector = "과" if _has_batchim(left) else "와"
     return f"{left}{connector} {right}"
-
-
-def _format_game_summary_item(
-    summary_type: Optional[str],
-    player_name: Optional[str],
-    detail_text: Optional[str],
-) -> Optional[str]:
-    summary_label = _clean_summary_text(summary_type)
-    player = _normalize_name_token(player_name)
-    if _looks_like_structured_json_text(detail_text):
-        return None
-    detail = _clean_summary_text(detail_text)
-
-    if detail and player and detail.startswith(player):
-        detail = detail[len(player) :].strip()
-        detail = detail.lstrip("/-:")
-        detail = detail.strip()
-
-    parts: List[str] = []
-    if summary_label:
-        parts.append(summary_label)
-    if player:
-        parts.append(player)
-
-    base = " ".join(parts).strip()
-    if detail:
-        if detail.startswith("("):
-            return _clean_summary_text(f"{base} {detail}")
-        if "(" in detail and ")" in detail:
-            return _clean_summary_text(f"{base} {detail}" if base else detail)
-        return _clean_summary_text(f"{base} ({detail})" if base else detail)
-    return base or None
-
-
-def _format_game_summary_items(
-    rows: List[Dict[str, Any]],
-    *,
-    limit: int = 6,
-) -> List[str]:
-    items: List[str] = []
-    for row in rows or []:
-        text = _format_game_summary_item(
-            row.get("summary_type"),
-            row.get("player_name"),
-            row.get("detail_text"),
-        )
-        if not text:
-            continue
-        items.append(text)
-        if len(items) >= limit:
-            break
-    return items
 
 
 def _ensure_sentence(value: Optional[str]) -> Optional[str]:
@@ -1771,15 +1423,6 @@ def _compact_key_metric_value(value: Any) -> str:
     return _truncate_text_naturally(text, max_length=MAX_KEY_METRIC_VALUE_LENGTH)
 
 
-def _finalize_deterministic_metrics(
-    metrics: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    for metric in metrics:
-        if isinstance(metric, dict):
-            metric["value"] = _compact_key_metric_value(metric.get("value"))
-    return metrics[:5]
-
-
 def _summarize_lineup_players(players: List[str], limit: int = 4) -> str:
     normalized = [player for player in players if player][:limit]
     if not normalized:
@@ -1808,25 +1451,6 @@ def _get_unavailable_game_status_message(game_status: Optional[str]) -> Optional
     if normalized == "UNRESOLVED_MISSING":
         return "경기 결과가 아직 확정되지 않아 AI 코치 분석을 제공하지 않습니다."
     return None
-
-
-def _has_canonical_game_team_pair(
-    home_team_code: Optional[str], away_team_code: Optional[str]
-) -> bool:
-    return bool(home_team_code in CANONICAL_CODES and away_team_code in CANONICAL_CODES)
-
-
-def _is_completed_review_bucket(game_status_bucket: Optional[str]) -> bool:
-    return _normalize_game_status_bucket(game_status_bucket) == "COMPLETED"
-
-
-def _is_completed_review(evidence: GameEvidence) -> bool:
-    return _is_completed_review_bucket(evidence.game_status_bucket)
-
-
-def _normalize_analysis_type(value: Optional[str]) -> Optional[str]:
-    normalized = str(value or "").strip().lower()
-    return normalized if normalized in COACH_ANALYSIS_TYPES else None
 
 
 def _resolve_analysis_type(
@@ -1862,588 +1486,6 @@ def _generation_mode_for_analysis_type(
 def _should_include_auto_brief_clutch(evidence: GameEvidence) -> bool:
     """auto_brief cache generation should include WPA moments for completed games."""
     return _is_completed_review(evidence)
-
-
-def _has_game_row_context(evidence: GameEvidence) -> bool:
-    if getattr(evidence, "game_row_found", False):
-        return True
-
-    game_id = getattr(evidence, "game_id", None)
-    game_date = getattr(evidence, "game_date", None)
-    season_year = getattr(evidence, "season_year", None)
-    home_team_code = getattr(evidence, "home_team_code", None)
-    away_team_code = getattr(evidence, "away_team_code", None)
-    stage_label = getattr(evidence, "stage_label", "UNKNOWN")
-    return bool(
-        game_id
-        and game_date
-        and season_year
-        and home_team_code
-        and away_team_code
-        and stage_label != "UNKNOWN"
-    )
-
-
-def _default_used_evidence(evidence: GameEvidence) -> List[str]:
-    sources: List[str] = []
-    if _has_game_row_context(evidence):
-        sources.extend(["game", "kbo_seasons"])
-    if evidence.stadium_name or evidence.start_time or evidence.weather:
-        sources.append("game_metadata")
-    if _has_confirmed_lineup_details(evidence):
-        sources.append("game_lineups")
-    if evidence.summary_items:
-        sources.append("game_summary")
-    if evidence.series_state and evidence.stage_label != "REGULAR":
-        sources.append("series_history")
-    return sources
-
-
-def assess_game_evidence(
-    evidence: GameEvidence,
-    analysis_type: str = COACH_ANALYSIS_TYPE_REVIEW,
-) -> GameEvidenceAssessment:
-    normalized_analysis_type = (
-        _normalize_analysis_type(analysis_type) or COACH_ANALYSIS_TYPE_REVIEW
-    )
-    used_evidence = _default_used_evidence(evidence)
-    home_pitcher_present = bool(evidence.home_pitcher)
-    away_pitcher_present = bool(evidence.away_pitcher)
-    lineup_announced = _has_confirmed_lineup_details(evidence)
-    summary_present = bool(evidence.summary_items)
-    metadata_present = bool(
-        evidence.stadium_name or evidence.start_time or evidence.weather
-    )
-    series_required = evidence.stage_label not in {"REGULAR", "PRE", "UNKNOWN"}
-    # 부분 시리즈(DB 이력 부족으로 축약)는 '확보'로 보지 않는다 → 포스트시즌 과신 방지.
-    series_context_available = bool(evidence.series_state) and not (
-        evidence.series_state is not None and evidence.series_state.series_state_partial
-    )
-    has_game_row_context = _has_game_row_context(evidence)
-    missing_game_context = not bool(
-        has_game_row_context
-        and evidence.game_id
-        and evidence.game_date
-        and evidence.home_team_code
-        and evidence.away_team_code
-        and evidence.season_year
-        and evidence.stage_label != "UNKNOWN"
-    )
-
-    root_causes: List[str] = []
-    if missing_game_context:
-        root_causes.append("missing_game_context")
-    if not (home_pitcher_present and away_pitcher_present):
-        if _is_starter_announcement_pending(evidence):
-            root_causes.append(COACH_STARTER_ANNOUNCEMENT_PENDING_CODE)
-        else:
-            root_causes.append("missing_starters")
-    if not lineup_announced:
-        root_causes.append("missing_lineups")
-    if normalized_analysis_type == COACH_ANALYSIS_TYPE_REVIEW and not summary_present:
-        root_causes.append("missing_summary")
-    if not metadata_present:
-        root_causes.append("missing_metadata")
-    if series_required and not series_context_available:
-        root_causes.append("missing_series_context")
-
-    ordered_root_causes = [
-        code for code in COACH_EVIDENCE_ROOT_CAUSE_ORDER if code in root_causes
-    ]
-    if missing_game_context or not evidence.game_id:
-        expected_data_quality = "insufficient"
-    elif ordered_root_causes:
-        expected_data_quality = "partial"
-    else:
-        expected_data_quality = "grounded"
-
-    return GameEvidenceAssessment(
-        used_evidence=used_evidence,
-        root_causes=ordered_root_causes,
-        expected_data_quality=expected_data_quality,
-        home_pitcher_present=home_pitcher_present,
-        away_pitcher_present=away_pitcher_present,
-        lineup_announced=lineup_announced,
-        summary_present=summary_present,
-        metadata_present=metadata_present,
-        series_context_available=series_context_available,
-    )
-
-
-def _grounding_evidence_score(
-    assessment: GameEvidenceAssessment,
-    tool_results: Dict[str, Any],
-    evidence: GameEvidence,
-) -> int:
-    """근거 풍부도를 가중 합산한 점수.
-
-    tool 로 실제 조회된 통계(summary=recent form, advanced)와 구조 신호(양 선발 확정,
-    라인업 확정, 경기 요약)를 가중합한다. away 팀이 없으면 away 가중은 제외한다.
-    """
-    has_away = bool(evidence.away_team_code)
-    score = 0
-    if tool_results.get("home", {}).get("summary", {}).get("found"):
-        score += COACH_EVIDENCE_WEIGHTS["home_summary"]
-    if tool_results.get("home", {}).get("advanced", {}).get("found"):
-        score += COACH_EVIDENCE_WEIGHTS["home_advanced"]
-    if has_away:
-        if tool_results.get("away", {}).get("summary", {}).get("found"):
-            score += COACH_EVIDENCE_WEIGHTS["away_summary"]
-        if tool_results.get("away", {}).get("advanced", {}).get("found"):
-            score += COACH_EVIDENCE_WEIGHTS["away_advanced"]
-    if assessment.home_pitcher_present and assessment.away_pitcher_present:
-        score += COACH_EVIDENCE_WEIGHTS["starters_pair"]
-    if assessment.lineup_announced:
-        score += COACH_EVIDENCE_WEIGHTS["lineup"]
-    if assessment.summary_present:
-        score += COACH_EVIDENCE_WEIGHTS["summary_items"]
-    return score
-
-
-def _has_balanced_tool_coverage(
-    tool_results: Dict[str, Any],
-    evidence: GameEvidence,
-) -> bool:
-    """grounded 승격용 균형 조건: away 가 있으면 양 팀 모두 최소 1개 tool-found."""
-    home_found = bool(
-        tool_results.get("home", {}).get("summary", {}).get("found")
-        or tool_results.get("home", {}).get("advanced", {}).get("found")
-    )
-    if not evidence.away_team_code:
-        return home_found
-    away_found = bool(
-        tool_results.get("away", {}).get("summary", {}).get("found")
-        or tool_results.get("away", {}).get("advanced", {}).get("found")
-    )
-    return home_found and away_found
-
-
-def _determine_data_quality(
-    evidence: GameEvidence,
-    tool_results: Optional[Dict[str, Any]] = None,
-    analysis_type: str = COACH_ANALYSIS_TYPE_REVIEW,
-) -> str:
-    assessment = assess_game_evidence(evidence, analysis_type=analysis_type)
-    if tool_results is None:
-        return assessment.expected_data_quality
-
-    score = _grounding_evidence_score(assessment, tool_results, evidence)
-
-    if assessment.expected_data_quality == "insufficient":
-        if score >= COACH_PARTIAL_MIN_SCORE and evidence.game_id:
-            return "partial"
-        return "insufficient"
-    if assessment.expected_data_quality == "partial":
-        return "partial"
-    if _is_completed_review(evidence) and not tool_results.get(
-        "clutch_moments", {}
-    ).get("found"):
-        return "partial"
-    # grounded 승격: 가중 점수 + 균형 조건(양 팀 커버리지) 모두 충족해야 함.
-    if (
-        evidence.game_id
-        and score >= COACH_GROUNDED_MIN_SCORE
-        and _has_balanced_tool_coverage(tool_results, evidence)
-    ):
-        return "grounded"
-    return "partial"
-
-
-def _downgrade_data_quality_after_failed_grounding(
-    data_quality: str,
-    failure_reasons: Optional[List[str]] = None,
-) -> str:
-    """환각성 grounding 실패로 deterministic fallback 된 경우 grounded→partial 강등.
-
-    grounded 만 한 단계 강등하고 partial/insufficient 는 그대로 둔다(바닥 partial).
-    sanitize 로 정리된(*_sanitized) 사유는 강등 트리거가 아니다.
-    """
-    if (
-        COACH_DATA_QUALITY_RANK.get(data_quality, 1)
-        < COACH_DATA_QUALITY_RANK["grounded"]
-    ):
-        return data_quality
-    if any(
-        reason in COACH_GROUNDING_HARD_FAILURE_REASONS
-        for reason in (failure_reasons or [])
-    ):
-        return "partial"
-    return data_quality
-
-
-def _manual_data_missing_item(
-    key: str,
-    label: str,
-    reason: str,
-    expected_format: str,
-) -> Dict[str, str]:
-    return {
-        "key": key,
-        "label": label,
-        "reason": reason,
-        "expected_format": expected_format,
-    }
-
-
-def _baseball_data_sync_required_fields(item: Dict[str, str]) -> List[str]:
-    key = str(item.get("key") or "").strip()
-    mapped = BASEBALL_DATA_SYNC_REQUIRED_FIELDS_BY_MISSING_KEY.get(key)
-    if mapped:
-        return [str(field) for field in mapped]
-    expected_format = str(item.get("expected_format") or "").strip()
-    if expected_format:
-        return [part.strip() for part in expected_format.split(",") if part.strip()]
-    return [key] if key else []
-
-
-def _build_baseball_data_sync_request(
-    *,
-    request_game_id: Optional[str],
-    request_game_date: Optional[date_cls],
-    season_year: Optional[int],
-    home_team_id: Optional[str],
-    away_team_id: Optional[str],
-    stage_label: str,
-    analysis_type: str,
-    missing_items: Sequence[Dict[str, str]],
-) -> Dict[str, Any]:
-    request_identity = (
-        request_game_id
-        or (request_game_date.isoformat() if request_game_date is not None else "")
-        or "unknown"
-    )
-    return {
-        "code": BASEBALL_DATA_SYNC_REQUIRED_CODE,
-        "requestId": f"coach:{request_identity}:{analysis_type}",
-        "consumer": "ai_coach",
-        "scope": "coach.analyze",
-        "analysisType": analysis_type,
-        "targetSource": BASEBALL_DATA_SYNC_EXTERNAL_SOURCE,
-        "handoff": BASEBALL_DATA_SYNC_HANDOFF,
-        "blocking": True,
-        "entity": {
-            "gameId": request_game_id,
-            "gameDate": (
-                request_game_date.isoformat() if request_game_date is not None else None
-            ),
-            "seasonYear": season_year,
-            "homeTeamId": home_team_id,
-            "awayTeamId": away_team_id,
-            "stage": stage_label,
-        },
-        "missingItems": [
-            {
-                "key": str(item.get("key") or ""),
-                "label": str(item.get("label") or ""),
-                "reason": str(item.get("reason") or ""),
-                "expectedFormat": str(item.get("expected_format") or ""),
-                "requiredFields": _baseball_data_sync_required_fields(item),
-            }
-            for item in missing_items
-        ],
-    }
-
-
-def _parse_iso_date(value: Optional[str]) -> Optional[date_cls]:
-    normalized = str(value or "").strip()
-    if not normalized:
-        return None
-    try:
-        return datetime.strptime(normalized[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return None
-
-
-async def _lookup_stage_start_date(
-    pool: AsyncConnectionPool,
-    *,
-    season_year: int,
-    league_type_code: int,
-) -> Optional[date_cls]:
-    try:
-        async with pool.connection() as conn:
-            row = await fetch_baseball_one(
-                conn,
-                """
-                SELECT start_date
-                FROM kbo_seasons
-                WHERE season_year = %s
-                  AND league_type_code = %s
-                  AND start_date IS NOT NULL
-                ORDER BY season_id DESC
-                LIMIT 1
-                """,
-                (season_year, league_type_code),
-            )
-            if row and row.get("start_date") is not None:
-                start_date = row["start_date"]
-                if hasattr(start_date, "date"):
-                    return start_date.date()
-                return start_date
-
-            fallback_row = await fetch_baseball_one(
-                conn,
-                """
-                SELECT MIN(g.game_date) AS start_date
-                FROM game g
-                LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
-                WHERE COALESCE(ks.season_year, CAST(EXTRACT(YEAR FROM g.game_date) AS INTEGER)) = %s
-                  AND COALESCE(ks.league_type_code, 0) = %s
-                """,
-                (season_year, league_type_code),
-            )
-            if fallback_row and fallback_row.get("start_date") is not None:
-                start_date = fallback_row["start_date"]
-                if hasattr(start_date, "date"):
-                    return start_date.date()
-                return start_date
-    except Exception as exc:
-        logger.warning(
-            "[Coach] Failed to look up stage start date season_year=%s league_type_code=%s error_type=%s",
-            season_year,
-            league_type_code,
-            type(exc).__name__,
-        )
-        raise_baseball_connection_unavailable_if_needed(exc)
-        raise
-
-
-async def _has_stage_context_mismatch(
-    pool: AsyncConnectionPool,
-    evidence: GameEvidence,
-    game_date: Optional[date_cls],
-) -> bool:
-    league_type_code = _parse_optional_int(getattr(evidence, "league_type_code", None))
-    season_year = _parse_optional_int(getattr(evidence, "season_year", None))
-    if (
-        league_type_code is None
-        or league_type_code < 2
-        or league_type_code > 5
-        or game_date is None
-        or season_year is None
-    ):
-        return False
-
-    stage_start = await _lookup_stage_start_date(
-        pool,
-        season_year=season_year,
-        league_type_code=league_type_code,
-    )
-    if stage_start is not None:
-        return game_date < stage_start
-    return game_date.month < 9
-
-
-def _is_past_game_missing_final_state(
-    game_date: Optional[date_cls],
-    game_status: str,
-    *,
-    home_score: Optional[int] = None,
-    away_score: Optional[int] = None,
-) -> bool:
-    if game_date is None or game_date >= datetime.now().date():
-        return False
-
-    normalized_status = str(game_status or "").strip().upper()
-    scores_present = home_score is not None and away_score is not None
-    if normalized_status in {
-        "COMPLETED",
-        "FINAL",
-        "FINISHED",
-        "DONE",
-        "END",
-        "E",
-        "F",
-        "DRAW",
-        "TIE",
-    }:
-        return not scores_present
-    return normalized_status in {
-        "",
-        "UNKNOWN",
-        "SCHEDULED",
-        "LIVE",
-        "IN_PROGRESS",
-        "INPROGRESS",
-        "DELAYED",
-        "SUSPENDED",
-    }
-
-
-async def _build_manual_data_request(
-    pool: AsyncConnectionPool,
-    payload: "AnalyzeRequest",
-    evidence: GameEvidence,
-    assessment: GameEvidenceAssessment,
-    analysis_type: str = COACH_ANALYSIS_TYPE_REVIEW,
-) -> Optional[Dict[str, Any]]:
-    normalized_analysis_type = (
-        _normalize_analysis_type(analysis_type) or COACH_ANALYSIS_TYPE_REVIEW
-    )
-    missing_items: List[Dict[str, str]] = []
-    seen_keys: Set[str] = set()
-
-    def add_item(
-        key: str,
-        label: str,
-        reason: str,
-        expected_format: str,
-    ) -> None:
-        if key in seen_keys:
-            return
-        seen_keys.add(key)
-        missing_items.append(
-            _manual_data_missing_item(key, label, reason, expected_format)
-        )
-
-    evidence_game_id = getattr(evidence, "game_id", None)
-    evidence_game_date = getattr(evidence, "game_date", None)
-    evidence_season_year = getattr(evidence, "season_year", None)
-    evidence_home_team_code = getattr(evidence, "home_team_code", None)
-    evidence_away_team_code = getattr(evidence, "away_team_code", None)
-    evidence_stage_label = getattr(evidence, "stage_label", "UNKNOWN")
-    evidence_game_status = str(getattr(evidence, "game_status", "UNKNOWN"))
-    evidence_home_score = getattr(evidence, "home_score", None)
-    evidence_away_score = getattr(evidence, "away_score", None)
-    parsed_evidence_season_year = _parse_optional_int(evidence_season_year)
-
-    request_game_id = str(payload.game_id or evidence_game_id or "").strip() or None
-    request_game_date = _parse_iso_date(
-        evidence_game_date or (payload.league_context or {}).get("game_date")
-    )
-    has_game_row = _has_game_row_context(evidence)
-    missing_game_row = not has_game_row
-    season_year_for_context = (
-        parsed_evidence_season_year if request_game_date is not None else None
-    )
-    stage_context_mismatch = (
-        request_game_date is not None
-        and (
-            season_year_for_context is None
-            or season_year_for_context != request_game_date.year
-        )
-    ) or await _has_stage_context_mismatch(pool, evidence, request_game_date)
-    missing_final_state = _is_past_game_missing_final_state(
-        request_game_date,
-        evidence_game_status,
-        home_score=evidence_home_score,
-        away_score=evidence_away_score,
-    )
-    missing_critical_context = not bool(
-        has_game_row
-        and request_game_date
-        and evidence_home_team_code
-        and evidence_away_team_code
-        and evidence_stage_label != "UNKNOWN"
-    )
-
-    if missing_game_row:
-        add_item(
-            "game_id",
-            "경기 ID",
-            "요청한 경기의 game row가 없어 분석 대상을 식별할 수 없습니다.",
-            "예: 20260405HHOB0",
-        )
-        add_item(
-            "game_date",
-            "경기 날짜",
-            "요청한 경기의 일정 날짜가 필요합니다.",
-            "YYYY-MM-DD",
-        )
-
-    if stage_context_mismatch or missing_critical_context:
-        add_item(
-            "season_league_context",
-            "시즌/리그 구분",
-            "시즌 연도 또는 리그 단계가 경기 날짜와 맞지 않아 경기 단계를 확정할 수 없습니다.",
-            "season_id, season_year, league_type_code",
-        )
-
-    if normalized_analysis_type == COACH_ANALYSIS_TYPE_REVIEW and missing_final_state:
-        add_item(
-            "game_status",
-            "경기 상태",
-            "과거 경기의 상태가 종료 기준으로 확정되지 않았습니다.",
-            "SCHEDULED, COMPLETED, CANCELLED 등",
-        )
-        add_item(
-            "final_score",
-            "최종 점수",
-            "과거 경기의 최종 점수가 비어 있습니다.",
-            "home_score, away_score",
-        )
-
-    if missing_game_row or missing_critical_context:
-        home_pitcher_present = bool(getattr(assessment, "home_pitcher_present", False))
-        away_pitcher_present = bool(getattr(assessment, "away_pitcher_present", False))
-        lineup_announced = bool(getattr(assessment, "lineup_announced", False))
-        if not (home_pitcher_present and away_pitcher_present):
-            add_item(
-                "starters",
-                "선발 정보",
-                "분석에 필요한 선발 정보가 부족합니다.",
-                "home_pitcher, away_pitcher",
-            )
-        if not lineup_announced:
-            add_item(
-                "lineup",
-                "라인업",
-                "분석에 필요한 선발 라인업 정보가 부족합니다.",
-                "team_code, batting_order, player_name",
-            )
-    elif (
-        normalized_analysis_type == COACH_ANALYSIS_TYPE_REVIEW
-        and _normalize_game_status_bucket(evidence_game_status) == "SCHEDULED"
-        and not _is_starter_announcement_pending(evidence)
-        and not (assessment.home_pitcher_present and assessment.away_pitcher_present)
-    ):
-        add_item(
-            "starters",
-            "선발 정보",
-            "선발 발표 예정 시간(경기 전일 18시)이 지났으나 선발 정보가 입력되지 않았습니다.",
-            "home_pitcher, away_pitcher",
-        )
-
-    if not missing_items:
-        return None
-
-    identifier_parts: List[str] = []
-    if request_game_id:
-        identifier_parts.append(f"경기 ID={request_game_id}")
-    if request_game_date is not None:
-        identifier_parts.append(f"날짜={request_game_date.isoformat()}")
-    identifier_parts.extend(
-        f"{item['label']}({item['reason']})" for item in missing_items
-    )
-
-    logger.warning(
-        "[Coach] manual_data_required scope=%s game_id=%s missing_keys=%s",
-        "coach.analyze",
-        request_game_id,
-        [item["key"] for item in missing_items],
-    )
-    data_sync_request = _build_baseball_data_sync_request(
-        request_game_id=request_game_id,
-        request_game_date=request_game_date,
-        season_year=parsed_evidence_season_year,
-        home_team_id=evidence_home_team_code,
-        away_team_id=evidence_away_team_code,
-        stage_label=evidence_stage_label,
-        analysis_type=normalized_analysis_type,
-        missing_items=missing_items,
-    )
-    return {
-        "scope": "coach.analyze",
-        "missingItems": missing_items,
-        "operatorMessage": "다음 야구 데이터가 필요합니다: "
-        + ", ".join(identifier_parts),
-        "blocking": True,
-        "code": MANUAL_BASEBALL_DATA_REQUIRED_CODE,
-        "dataSyncRequired": True,
-        "dataSyncCode": BASEBALL_DATA_SYNC_REQUIRED_CODE,
-        "externalSource": BASEBALL_DATA_SYNC_EXTERNAL_SOURCE,
-        "dataSyncRequest": data_sync_request,
-    }
 
 
 def _build_meta_payload_defaults(
@@ -2628,74 +1670,6 @@ def _ensure_stream_meta_contract(payload: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
-def _cached_payload_meta(cached_data: Any) -> Dict[str, Any]:
-    payload = cached_data
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except (TypeError, json.JSONDecodeError):
-            return {}
-    if not isinstance(payload, dict):
-        return {}
-    meta = payload.get("_meta")
-    return meta if isinstance(meta, dict) else {}
-
-
-def _should_regenerate_completed_cache(
-    *,
-    cached_data: Any,
-    request_mode: str,
-    expected_data_quality: Optional[str] = None,
-    expected_used_evidence: Optional[Sequence[str]] = None,
-    expected_game_status_bucket: Optional[str] = None,
-    current_root_causes: Optional[Sequence[str]] = None,
-) -> bool:
-    if request_mode != COACH_REQUEST_MODE_MANUAL:
-        return False
-    payload = cached_data
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except (TypeError, json.JSONDecodeError):
-            return False
-    response = payload.get("response") if isinstance(payload, dict) else None
-    if isinstance(response, dict) and response_is_semantically_empty(response):
-        return True
-    meta = _cached_payload_meta(payload)
-    cached_bucket = _normalize_game_status_bucket(meta.get("game_status_bucket"))
-    expected_bucket = _normalize_game_status_bucket(expected_game_status_bucket)
-    if expected_bucket != "UNKNOWN" and cached_bucket != expected_bucket:
-        return True
-
-    cached_quality = str(meta.get("data_quality") or "partial").strip()
-    expected_quality = str(expected_data_quality or "").strip()
-    if (
-        expected_quality in COACH_DATA_QUALITY_RANK
-        and COACH_DATA_QUALITY_RANK.get(cached_quality, 1)
-        < COACH_DATA_QUALITY_RANK[expected_quality]
-    ):
-        return True
-
-    expected_evidence = {
-        str(item) for item in expected_used_evidence or [] if str(item or "").strip()
-    }
-    cached_evidence = {
-        str(item) for item in meta.get("used_evidence") or [] if str(item or "").strip()
-    }
-    if expected_evidence and not expected_evidence.issubset(cached_evidence):
-        return True
-
-    current_causes = {str(item) for item in current_root_causes or []}
-    cached_stale_root_causes = {
-        str(item)
-        for item in meta.get("grounding_reasons") or []
-        if str(item) in COACH_EVIDENCE_ROOT_CAUSE_ORDER
-    }
-    if cached_stale_root_causes - current_causes:
-        return True
-    return False
-
-
 @dataclass
 class _CoachLatencyTracker:
     """Lightweight per-request timing aggregator for the coach analyze path.
@@ -2872,45 +1846,6 @@ def _is_manual_recent_form_fast_path_eligible(
         return False
     focus = list(resolved_focus or [])
     return focus == ["recent_form"]
-
-
-def _should_short_circuit_to_deterministic_response(
-    *,
-    request_mode: str,
-    fact_sheet: CoachFactSheet,
-    game_status_bucket: str = "UNKNOWN",
-    grounding_reasons: Optional[List[str]] = None,
-    resolved_focus: Optional[List[str]] = None,
-    tool_results: Optional[Dict[str, Any]] = None,
-    evidence: Optional[GameEvidence] = None,
-) -> bool:
-    if request_mode == COACH_REQUEST_MODE_AUTO:
-        return True
-    if _is_manual_recent_form_fast_path_eligible(request_mode, resolved_focus):
-        return True
-    # 경기 예측(SCHEDULED manual_detail)에서도 LLM을 호출한다.
-    # 과거에는 선발·라인업이 모두 미확정이면 무조건 deterministic 으로 단락했으나,
-    # 미래 경기는 거의 항상 라인업 미발표라 예측이 결정론 boilerplate 로 고정됐다.
-    # 라인업/선발 미확정 자체로는 단락하지 않고, 아래의 데이터 충분성 게이트
-    # (균형 커버리지 + 최소 fact 수)가 LLM 호출 여부를 결정하도록 위임한다.
-    # 미발표 라인업 환각은 _sanitize_scheduled_unconfirmed_lineup_entities,
-    # validate_response_against_fact_sheet, _scheduled_output_guard_reasons 가 방어한다.
-    if _is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-    ):
-        return True
-    # 팀 균형: away 가 있는데 한 팀만 tool 커버 → 비대칭 근거로 LLM 환각 위험 → deterministic.
-    if (
-        tool_results is not None
-        and evidence is not None
-        and not _has_balanced_tool_coverage(tool_results, evidence)
-    ):
-        return True
-    # 최소 근거: 실데이터 fact 가 너무 적으면 LLM 호출이 무의미 → deterministic.
-    if fact_sheet.supported_fact_count < COACH_MIN_LLM_FACT_COUNT:
-        return True
-    return fact_sheet.supported_fact_count <= 0
 
 
 def _is_scheduled_partial_manual_request(
@@ -3131,148 +2066,6 @@ def _resolve_coach_empty_chunk_retry_limit(
     return -1
 
 
-def _attach_response_analysis_type(
-    response_data: Dict[str, Any],
-    analysis_type: Optional[str],
-) -> Dict[str, Any]:
-    normalized_analysis_type = _normalize_analysis_type(analysis_type)
-    if not normalized_analysis_type:
-        return response_data
-    response_data["analysisType"] = normalized_analysis_type
-    response_data["analysis_type"] = normalized_analysis_type
-    return response_data
-
-
-def _wrap_cached_payload(
-    response_data: Dict[str, Any], meta: Dict[str, Any]
-) -> Dict[str, Any]:
-    analysis_type = _normalize_analysis_type(meta.get("analysis_type"))
-    return {
-        "response": _attach_response_analysis_type(response_data, analysis_type),
-        "_meta": {
-            "generation_mode": meta.get("generation_mode"),
-            "data_quality": meta.get("data_quality"),
-            "cache_key": meta.get("cache_key"),
-            "resolved_cache_key": meta.get("resolved_cache_key"),
-            "expected_cache_key": meta.get("expected_cache_key"),
-            "prompt_version": meta.get("prompt_version"),
-            "starter_signature": meta.get("starter_signature"),
-            "lineup_signature": meta.get("lineup_signature"),
-            "cache_key_mismatch": bool(meta.get("cache_key_mismatch")),
-            "analysis_type": analysis_type,
-            "game_status_bucket": meta.get("game_status_bucket"),
-            "used_evidence": list(meta.get("used_evidence") or []),
-            "grounding_warnings": list(meta.get("grounding_warnings") or []),
-            "grounding_reasons": list(meta.get("grounding_reasons") or []),
-            "supported_fact_count": int(meta.get("supported_fact_count") or 0),
-            "cache_error_code": meta.get("cache_error_code"),
-            "retryable_failure": bool(meta.get("retryable_failure")),
-            "dependency_degraded": bool(meta.get("dependency_degraded")),
-            "attempt_count": _normalize_attempt_count(meta.get("attempt_count")),
-            "cache_row_missing": bool(meta.get("cache_row_missing")),
-            "recovered_from_missing_row": bool(meta.get("recovered_from_missing_row")),
-            "cache_finalize_conflict": bool(meta.get("cache_finalize_conflict")),
-            "lease_lost": bool(meta.get("lease_lost")),
-        },
-    }
-
-
-def _extract_cached_payload(
-    cached_data: Dict[str, Any],
-    *,
-    request_mode: str = COACH_REQUEST_MODE_MANUAL,
-    analysis_type: Optional[str] = None,
-) -> tuple[Dict[str, Any], Dict[str, Any]]:
-    if isinstance(cached_data, dict) and isinstance(cached_data.get("response"), dict):
-        response = cached_data["response"]
-        meta = cached_data.get("_meta", {})
-    else:
-        response = cached_data
-        meta = {}
-    normalized_analysis_type = _normalize_analysis_type(
-        analysis_type
-    ) or _normalize_analysis_type(meta.get("analysis_type"))
-    normalized = _attach_response_analysis_type(
-        _normalize_cached_response(response),
-        normalized_analysis_type,
-    )
-    meta_defaults = _build_meta_payload_defaults(
-        generation_mode=_default_generation_mode_for_request_mode(
-            request_mode=request_mode,
-            analysis_type=normalized_analysis_type,
-            generation_mode=meta.get("generation_mode"),
-            validation_status="success",
-        ),
-        data_quality=str(meta.get("data_quality") or "partial"),
-        used_evidence=list(meta.get("used_evidence") or []),
-        cache_key=meta.get("cache_key"),
-        resolved_cache_key=meta.get("resolved_cache_key"),
-        expected_cache_key=meta.get("expected_cache_key"),
-        prompt_version=meta.get("prompt_version"),
-        starter_signature=meta.get("starter_signature"),
-        lineup_signature=meta.get("lineup_signature"),
-        cache_key_mismatch=bool(meta.get("cache_key_mismatch")),
-        analysis_type=normalized_analysis_type,
-        game_status_bucket=str(meta.get("game_status_bucket") or "UNKNOWN"),
-        grounding_warnings=list(meta.get("grounding_warnings") or []),
-        grounding_reasons=list(meta.get("grounding_reasons") or []),
-        supported_fact_count=int(meta.get("supported_fact_count") or 0),
-        cache_error_code=meta.get("cache_error_code"),
-        retryable_failure=bool(meta.get("retryable_failure")),
-        dependency_degraded=bool(meta.get("dependency_degraded")),
-        attempt_count=int(meta.get("attempt_count") or 0),
-        cache_row_missing=bool(meta.get("cache_row_missing")),
-        recovered_from_missing_row=bool(meta.get("recovered_from_missing_row")),
-        cache_finalize_conflict=bool(meta.get("cache_finalize_conflict")),
-        lease_lost=bool(meta.get("lease_lost")),
-    )
-    return normalized, meta_defaults
-
-
-def _merge_cache_contract_meta(
-    meta_payload: Dict[str, Any],
-    contract_meta: Dict[str, Any],
-) -> Dict[str, Any]:
-    merged = dict(meta_payload)
-    for key, value in contract_meta.items():
-        if merged.get(key) in (None, "", []):
-            merged[key] = value
-    return merged
-
-
-def _cache_status_response(
-    *,
-    headline: str,
-    coach_note: str,
-    detail: str,
-) -> Dict[str, Any]:
-    return {
-        "headline": headline,
-        "sentiment": "neutral",
-        "key_metrics": [],
-        "analysis": {
-            "strengths": [],
-            "weaknesses": [],
-            "risks": [],
-        },
-        "detailed_markdown": detail,
-        "coach_note": coach_note,
-    }
-
-
-def _sanitize_cache_error_code(value: Any) -> str:
-    if isinstance(value, str) and value in ALLOWED_COACH_CACHE_ERROR_CODES:
-        return value
-    return COACH_INTERNAL_ERROR_CODE
-
-
-def _cache_error_message_for_user(code: str) -> str:
-    normalized = _sanitize_cache_error_code(code)
-    return COACH_CACHE_ERROR_MESSAGES.get(
-        normalized, COACH_CACHE_ERROR_MESSAGES[COACH_INTERNAL_ERROR_CODE]
-    )
-
-
 def _coach_public_error_payload(
     code: str = COACH_INTERNAL_ERROR_CODE,
     *,
@@ -3289,65 +2082,6 @@ def _coach_public_error_payload(
         "message": message,
         "retryable": retryable,
     }
-
-
-def _calc_row_age_seconds(updated_at: Any) -> float:
-    if not isinstance(updated_at, datetime):
-        return float("inf")
-    now_ref = (
-        datetime.now(updated_at.tzinfo)
-        if updated_at.tzinfo is not None
-        else datetime.now()
-    )
-    return max(0.0, (now_ref - updated_at).total_seconds())
-
-
-def _normalize_attempt_count(value: Any) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _is_retryable_cache_error_code(code: Any) -> bool:
-    return str(code or "").strip().lower() in RETRYABLE_CACHE_ERROR_CODES
-
-
-def _cache_error_code_from_exception(exc: Exception) -> str:
-    text = str(exc or "").lower()
-    if isinstance(exc, TimeoutError) or ("coach_llm" in text and "timeout" in text):
-        return COACH_LLM_TIMEOUT_ERROR_CODE
-    if "readtimeout" in text or "request timeout" in text:
-        return COACH_LLM_TIMEOUT_ERROR_CODE
-    if "empty response" in text or "empty_choices" in text:
-        return COACH_EMPTY_RESPONSE_ERROR_CODE
-    if "no json found" in text:
-        return COACH_NO_JSON_FOUND_ERROR_CODE
-    if "json decode error" in text or "invalid control character" in text:
-        return COACH_JSON_DECODE_ERROR_CODE
-    if (
-        "failed to load mappings from oci" in text
-        or "server closed the connection unexpectedly" in text
-        or "oci" in text
-        and "mapping" in text
-    ):
-        return COACH_OCI_MAPPING_DEGRADED_ERROR_CODE
-    if "unsupported_entity_name" in text:
-        return COACH_UNSUPPORTED_ENTITY_ERROR_CODE
-    if "grounding_validation_failed" in text:
-        return COACH_UNSUPPORTED_CLAIM_ERROR_CODE
-    return COACH_INTERNAL_ERROR_CODE
-
-
-def _cache_error_code_from_parse_meta(parse_meta: Dict[str, Any]) -> str:
-    code = str(parse_meta.get("error_code") or "").strip().lower()
-    if code in {
-        COACH_EMPTY_RESPONSE_ERROR_CODE,
-        COACH_NO_JSON_FOUND_ERROR_CODE,
-        COACH_JSON_DECODE_ERROR_CODE,
-    }:
-        return code
-    return COACH_INTERNAL_ERROR_CODE
 
 
 async def _iterate_coach_llm_with_keepalive(
@@ -3447,91 +2181,6 @@ async def _iterate_coach_llm_with_keepalive(
             pass
 
 
-def _calc_pending_reference_age_seconds(
-    updated_at: Any,
-    last_heartbeat_at: Any,
-    lease_expires_at: Any,
-) -> float:
-    age_candidates = [
-        _calc_row_age_seconds(updated_at),
-        _calc_row_age_seconds(last_heartbeat_at),
-    ]
-    lease_age = _calc_row_age_seconds(lease_expires_at)
-    if lease_age != float("inf"):
-        age_candidates.append(lease_age)
-    return min(age_candidates) if age_candidates else float("inf")
-
-
-def _is_pending_cache_stale(
-    *,
-    updated_at: Any,
-    last_heartbeat_at: Any,
-    lease_expires_at: Any,
-    pending_stale_seconds: int,
-) -> bool:
-    if isinstance(lease_expires_at, datetime):
-        now_ref = (
-            datetime.now(lease_expires_at.tzinfo)
-            if lease_expires_at.tzinfo is not None
-            else datetime.now()
-        )
-        if now_ref > lease_expires_at:
-            return True
-
-    age_seconds = _calc_pending_reference_age_seconds(
-        updated_at, last_heartbeat_at, lease_expires_at
-    )
-    return age_seconds > pending_stale_seconds
-
-
-def _determine_cache_gate(
-    *,
-    status: Optional[str],
-    has_cached_json: bool,
-    updated_at: Any,
-    error_code: Any = None,
-    attempt_count: Any = 0,
-    last_heartbeat_at: Any = None,
-    lease_expires_at: Any = None,
-    pending_stale_seconds: int = PENDING_STALE_SECONDS,
-    completed_ttl_seconds: Optional[int] = None,
-) -> str:
-    if status == "COMPLETED" and has_cached_json:
-        if completed_ttl_seconds is not None:
-            age_seconds = _calc_row_age_seconds(updated_at)
-            if age_seconds > completed_ttl_seconds:
-                return "MISS_GENERATE"
-        return "HIT"
-    if status == "PENDING":
-        if _is_pending_cache_stale(
-            updated_at=updated_at,
-            last_heartbeat_at=last_heartbeat_at,
-            lease_expires_at=lease_expires_at,
-            pending_stale_seconds=pending_stale_seconds,
-        ):
-            return "PENDING_STALE_TAKEOVER"
-        return "PENDING_WAIT"
-    if status == "FAILED":
-        age_seconds = _calc_row_age_seconds(updated_at)
-        attempts = _normalize_attempt_count(attempt_count)
-        if str(error_code or "").strip().lower() == COACH_STREAM_CANCELLED_ERROR_CODE:
-            return "MISS_GENERATE"
-        if _is_retryable_cache_error_code(error_code) and (
-            attempts >= COACH_CACHE_MAX_RETRYABLE_ATTEMPTS
-        ):
-            return "FAILED_LOCKED"
-        if (
-            _is_retryable_cache_error_code(error_code)
-            and attempts < COACH_CACHE_MAX_RETRYABLE_ATTEMPTS
-            and age_seconds > FAILED_RETRY_AFTER_SECONDS
-        ):
-            return "MISS_GENERATE"
-        if _is_retryable_cache_error_code(error_code):
-            return "FAILED_RETRY_WAIT"
-        return "FAILED_LOCKED"
-    return "MISS_GENERATE"
-
-
 def _should_generate_from_gate(gate: str) -> bool:
     return gate in {"MISS_GENERATE", "PENDING_STALE_TAKEOVER", "ROW_RECREATED"}
 
@@ -3607,16 +2256,6 @@ async def _wait_for_cache_terminal_state(
     return None
 
 
-def _build_cache_lease_owner() -> str:
-    # hostname+pid 포함으로 멀티 워커 환경에서 어느 프로세스가 lease를 소유하는지 추적 가능
-    try:
-        host = socket.gethostname()[:16]
-    except Exception:
-        host = "unknown"
-    pid = os.getpid()
-    return f"coach-{host}-{pid}-{uuid.uuid4().hex[:12]}"
-
-
 def _dependency_degraded_from_tool_payload(payload: Any) -> bool:
     return isinstance(payload, dict) and bool(payload.get("_dependency_degraded"))
 
@@ -3639,47 +2278,6 @@ def _collect_dependency_degraded_reasons(tool_results: Dict[str, Any]) -> List[s
     return list(dict.fromkeys(reasons))
 
 
-async def _insert_pending_cache_row(
-    conn: Any,
-    *,
-    cache_key: str,
-    team_id: str,
-    year: int,
-    prompt_version: str,
-    model_name: str,
-    lease_owner: str,
-    attempt_count: int,
-) -> bool:
-    inserted = await (
-        await conn.execute(
-            """
-        INSERT INTO coach_analysis_cache (
-            cache_key, team_id, year, prompt_version, model_name, status,
-            error_message, error_code, attempt_count,
-            lease_owner, lease_expires_at, last_heartbeat_at, updated_at
-        ) VALUES (
-            %s, %s, %s, %s, %s, 'PENDING',
-            NULL, NULL, %s,
-            %s, now() + make_interval(secs => %s), now(), now()
-        )
-        ON CONFLICT (cache_key) DO NOTHING
-        RETURNING cache_key
-        """,
-            (
-                cache_key,
-                team_id,
-                year,
-                prompt_version,
-                model_name,
-                max(1, _normalize_attempt_count(attempt_count)),
-                lease_owner,
-                COACH_CACHE_LEASE_STALE_SECONDS,
-            ),
-        )
-    ).fetchone()
-    return bool(inserted)
-
-
 async def _heartbeat_cache_lease(
     *,
     pool: AsyncConnectionPool,
@@ -3687,54 +2285,47 @@ async def _heartbeat_cache_lease(
     lease_owner: str,
     lease_lost_event: Optional[asyncio.Event] = None,
 ) -> None:
-    while True:
-        await asyncio.sleep(COACH_CACHE_HEARTBEAT_INTERVAL_SECONDS)
-        try:
-            async with pool.connection() as conn:
-                result = await conn.execute(
-                    """
-                    UPDATE coach_analysis_cache
-                    SET updated_at = now(),
-                        last_heartbeat_at = now(),
-                        lease_expires_at = now() + make_interval(secs => %s)
-                    WHERE cache_key = %s
-                      AND status = 'PENDING'
-                      AND lease_owner = %s
-                    """,
-                    (
-                        COACH_CACHE_LEASE_STALE_SECONDS,
-                        cache_key,
-                        lease_owner,
-                    ),
-                )
-                await conn.commit()
-                if not result.rowcount:
-                    if lease_lost_event is not None:
-                        lease_lost_event.set()
-                    logger.warning(
-                        "[Coach] Cache lease lost for %s owner=%s",
-                        cache_key,
-                        lease_owner,
-                    )
-                    return
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "[Coach] Cache heartbeat update failed for %s (error_type=%s)",
-                cache_key,
-                type(exc).__name__,
-            )
+    await _cache_heartbeat_cache_lease(
+        pool=pool,
+        cache_key=cache_key,
+        lease_owner=lease_owner,
+        lease_lost_event=lease_lost_event,
+        interval_seconds=COACH_CACHE_HEARTBEAT_INTERVAL_SECONDS,
+    )
 
 
-async def _cancel_heartbeat_task(task: Optional[asyncio.Task]) -> None:
-    if task is None:
-        return
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+async def _claim_cache_generation(
+    *,
+    pool: AsyncConnectionPool,
+    cache_key: str,
+    team_id: str,
+    year: int,
+    prompt_version: str,
+    model_name: str,
+    lease_owner: str,
+    completed_ttl_seconds: Optional[int],
+    request_mode: str = COACH_REQUEST_MODE_MANUAL,
+    expected_data_quality: Optional[str] = None,
+    expected_used_evidence: Optional[Sequence[str]] = None,
+    expected_game_status_bucket: Optional[str] = None,
+    current_root_causes: Optional[Sequence[str]] = None,
+) -> tuple[str, Any, Optional[str], Optional[str], int]:
+    return await _cache_claim_cache_generation(
+        pool=pool,
+        cache_key=cache_key,
+        team_id=team_id,
+        year=year,
+        prompt_version=prompt_version,
+        model_name=model_name,
+        lease_owner=lease_owner,
+        completed_ttl_seconds=completed_ttl_seconds,
+        request_mode=request_mode,
+        expected_data_quality=expected_data_quality,
+        expected_used_evidence=expected_used_evidence,
+        expected_game_status_bucket=expected_game_status_bucket,
+        current_root_causes=current_root_causes,
+        claim_once_fn=_claim_cache_generation_once,
+    )
 
 
 def _schedule_auto_brief_background_task(
@@ -4047,652 +2638,6 @@ async def cancel_auto_brief_background_tasks() -> None:
     _AUTO_BRIEF_BACKGROUND_TASKS.difference_update(tasks)
 
 
-async def _claim_cache_generation_once(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    team_id: str,
-    year: int,
-    prompt_version: str,
-    model_name: str,
-    lease_owner: str,
-    completed_ttl_seconds: Optional[int],
-    request_mode: str = COACH_REQUEST_MODE_MANUAL,
-    expected_data_quality: Optional[str] = None,
-    expected_used_evidence: Optional[Sequence[str]] = None,
-    expected_game_status_bucket: Optional[str] = None,
-    current_root_causes: Optional[Sequence[str]] = None,
-) -> tuple[str, Any, Optional[str], Optional[str], int]:
-    async with pool.connection() as conn:
-        async with conn.transaction():
-            inserted = await _insert_pending_cache_row(
-                conn,
-                cache_key=cache_key,
-                team_id=team_id,
-                year=year,
-                prompt_version=prompt_version,
-                model_name=model_name,
-                lease_owner=lease_owner,
-                attempt_count=1,
-            )
-            row = await (
-                await conn.execute(
-                    """
-                SELECT status, response_json, error_message, error_code, attempt_count,
-                       updated_at, lease_expires_at, last_heartbeat_at
-                FROM coach_analysis_cache
-                WHERE cache_key = %s
-                FOR UPDATE
-                """,
-                    (cache_key,),
-                )
-            ).fetchone()
-
-            if inserted:
-                return "MISS_GENERATE", None, None, None, 1
-
-            if not row:
-                recreated = await _insert_pending_cache_row(
-                    conn,
-                    cache_key=cache_key,
-                    team_id=team_id,
-                    year=year,
-                    prompt_version=prompt_version,
-                    model_name=model_name,
-                    lease_owner=lease_owner,
-                    attempt_count=1,
-                )
-                if recreated:
-                    return "ROW_RECREATED", None, None, None, 1
-
-                row = await (
-                    await conn.execute(
-                        """
-                    SELECT status, response_json, error_message, error_code, attempt_count,
-                           updated_at, lease_expires_at, last_heartbeat_at
-                    FROM coach_analysis_cache
-                    WHERE cache_key = %s
-                    FOR UPDATE
-                    """,
-                        (cache_key,),
-                    )
-                ).fetchone()
-                if not row:
-                    return "MISS_GENERATE", None, None, None, 1
-
-            (
-                status,
-                cached_json,
-                error_message,
-                error_code,
-                attempt_count,
-                updated_at,
-                lease_expires_at,
-                last_heartbeat_at,
-            ) = row
-
-            cache_state = _determine_cache_gate(
-                status=status,
-                has_cached_json=bool(cached_json),
-                updated_at=updated_at,
-                error_code=error_code,
-                attempt_count=attempt_count,
-                last_heartbeat_at=last_heartbeat_at,
-                lease_expires_at=lease_expires_at,
-                completed_ttl_seconds=completed_ttl_seconds,
-            )
-            if cache_state == "HIT" and _should_regenerate_completed_cache(
-                cached_data=cached_json,
-                request_mode=request_mode,
-                expected_data_quality=expected_data_quality,
-                expected_used_evidence=expected_used_evidence,
-                expected_game_status_bucket=expected_game_status_bucket,
-                current_root_causes=current_root_causes,
-            ):
-                cache_state = "MISS_GENERATE"
-
-            if cache_state == "HIT":
-                return (
-                    cache_state,
-                    cached_json,
-                    error_message,
-                    error_code,
-                    _normalize_attempt_count(attempt_count),
-                )
-
-            if cache_state in {"MISS_GENERATE", "PENDING_STALE_TAKEOVER"}:
-                next_attempt = max(1, _normalize_attempt_count(attempt_count) + 1)
-                await conn.execute(
-                    """
-                    UPDATE coach_analysis_cache
-                    SET status = 'PENDING',
-                        team_id = %s,
-                        year = %s,
-                        prompt_version = %s,
-                        model_name = %s,
-                        error_message = NULL,
-                        error_code = NULL,
-                        attempt_count = %s,
-                        lease_owner = %s,
-                        lease_expires_at = now() + make_interval(secs => %s),
-                        last_heartbeat_at = now(),
-                        updated_at = now()
-                    WHERE cache_key = %s
-                    """,
-                    (
-                        team_id,
-                        year,
-                        prompt_version,
-                        model_name,
-                        next_attempt,
-                        lease_owner,
-                        COACH_CACHE_LEASE_STALE_SECONDS,
-                        cache_key,
-                    ),
-                )
-                return cache_state, None, None, None, next_attempt
-
-            return (
-                cache_state,
-                None,
-                error_message,
-                str(error_code or ""),
-                _normalize_attempt_count(attempt_count),
-            )
-
-
-async def _read_completed_cache_if_fresh(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    completed_ttl_seconds: Optional[int],
-    request_mode: str = COACH_REQUEST_MODE_MANUAL,
-    expected_data_quality: Optional[str] = None,
-    expected_used_evidence: Optional[Sequence[str]] = None,
-    expected_game_status_bucket: Optional[str] = None,
-    current_root_causes: Optional[Sequence[str]] = None,
-) -> tuple[str, Any, Optional[str], Optional[str], int]:
-    async with pool.connection() as conn:
-        row = await (
-            await conn.execute(
-                """
-            SELECT status, response_json, error_message, error_code, attempt_count,
-                   updated_at, lease_expires_at, last_heartbeat_at
-            FROM coach_analysis_cache
-            WHERE cache_key = %s
-            """,
-                (cache_key,),
-            )
-        ).fetchone()
-
-    if not row:
-        return "MISS_GENERATE", None, None, None, 0
-
-    (
-        status,
-        cached_json,
-        error_message,
-        error_code,
-        attempt_count,
-        updated_at,
-        lease_expires_at,
-        last_heartbeat_at,
-    ) = row
-
-    cache_state = _determine_cache_gate(
-        status=status,
-        has_cached_json=bool(cached_json),
-        updated_at=updated_at,
-        error_code=error_code,
-        attempt_count=attempt_count,
-        last_heartbeat_at=last_heartbeat_at,
-        lease_expires_at=lease_expires_at,
-        completed_ttl_seconds=completed_ttl_seconds,
-    )
-    if cache_state == "HIT" and _should_regenerate_completed_cache(
-        cached_data=cached_json,
-        request_mode=request_mode,
-        expected_data_quality=expected_data_quality,
-        expected_used_evidence=expected_used_evidence,
-        expected_game_status_bucket=expected_game_status_bucket,
-        current_root_causes=current_root_causes,
-    ):
-        cache_state = "MISS_GENERATE"
-
-    if cache_state == "HIT":
-        return (
-            cache_state,
-            cached_json,
-            error_message,
-            error_code,
-            _normalize_attempt_count(attempt_count),
-        )
-
-    return (
-        cache_state,
-        None,
-        error_message,
-        str(error_code or "") or None,
-        _normalize_attempt_count(attempt_count),
-    )
-
-
-def _refresh_cache_pool_after_operational_error(
-    pool: AsyncConnectionPool,
-    *,
-    cache_key: str,
-    exc: Exception,
-) -> None:
-    check_pool = getattr(pool, "check", None)
-    if not callable(check_pool):
-        return
-    try:
-        check_pool()
-    except Exception as check_exc:  # noqa: BLE001
-        logger.warning(
-            "[Coach] Cache pool check failed after operational error cache_key=%s error_type=%s check_error_type=%s",
-            cache_key,
-            type(exc).__name__,
-            type(check_exc).__name__,
-        )
-
-
-async def _claim_cache_generation(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    team_id: str,
-    year: int,
-    prompt_version: str,
-    model_name: str,
-    lease_owner: str,
-    completed_ttl_seconds: Optional[int],
-    request_mode: str = COACH_REQUEST_MODE_MANUAL,
-    expected_data_quality: Optional[str] = None,
-    expected_used_evidence: Optional[Sequence[str]] = None,
-    expected_game_status_bucket: Optional[str] = None,
-    current_root_causes: Optional[Sequence[str]] = None,
-) -> tuple[str, Any, Optional[str], Optional[str], int]:
-    kwargs = {
-        "pool": pool,
-        "cache_key": cache_key,
-        "team_id": team_id,
-        "year": year,
-        "prompt_version": prompt_version,
-        "model_name": model_name,
-        "lease_owner": lease_owner,
-        "completed_ttl_seconds": completed_ttl_seconds,
-        "request_mode": request_mode,
-        "expected_data_quality": expected_data_quality,
-        "expected_used_evidence": expected_used_evidence,
-        "expected_game_status_bucket": expected_game_status_bucket,
-        "current_root_causes": current_root_causes,
-    }
-    for attempt in range(1, COACH_CACHE_CLAIM_DB_ATTEMPTS + 1):
-        try:
-            return await _claim_cache_generation_once(**kwargs)
-        except psycopg.OperationalError as exc:
-            if attempt >= COACH_CACHE_CLAIM_DB_ATTEMPTS:
-                raise
-            logger.warning(
-                "[Coach] Cache claim DB connection failed; retrying cache_key=%s attempt=%s/%s error_type=%s",
-                cache_key,
-                attempt,
-                COACH_CACHE_CLAIM_DB_ATTEMPTS,
-                type(exc).__name__,
-            )
-            _refresh_cache_pool_after_operational_error(
-                pool, cache_key=cache_key, exc=exc
-            )
-    raise RuntimeError("unreachable cache claim retry state")
-
-
-async def _store_completed_cache(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    lease_owner: str,
-    team_id: str,
-    year: int,
-    prompt_version: str,
-    model_name: str,
-    response_payload: Dict[str, Any],
-    meta_defaults: Dict[str, Any],
-) -> Dict[str, Any]:
-    wrapped_payload = json.dumps(
-        _wrap_cached_payload(response_payload, meta_defaults),
-        ensure_ascii=False,
-    )
-    async with pool.connection() as conn:
-        result = await conn.execute(
-            """
-            UPDATE coach_analysis_cache
-            SET status = 'COMPLETED',
-                response_json = %s,
-                error_message = NULL,
-                error_code = NULL,
-                lease_owner = NULL,
-                lease_expires_at = NULL,
-                last_heartbeat_at = NULL,
-                updated_at = now()
-            WHERE cache_key = %s
-              AND status = 'PENDING'
-              AND lease_owner = %s
-            """,
-            (
-                wrapped_payload,
-                cache_key,
-                lease_owner,
-            ),
-        )
-        if result.rowcount:
-            await conn.commit()
-            return {"outcome": "updated"}
-
-        row = await (
-            await conn.execute(
-                """
-            SELECT status, response_json, lease_owner
-            FROM coach_analysis_cache
-            WHERE cache_key = %s
-            """,
-                (cache_key,),
-            )
-        ).fetchone()
-        if not row:
-            inserted = await (
-                await conn.execute(
-                    """
-                INSERT INTO coach_analysis_cache (
-                    cache_key, team_id, year, prompt_version, model_name, status,
-                    response_json, error_message, error_code, attempt_count,
-                    lease_owner, lease_expires_at, last_heartbeat_at, updated_at
-                ) VALUES (
-                    %s, %s, %s, %s, %s, 'COMPLETED',
-                    %s, NULL, NULL, %s,
-                    NULL, NULL, NULL, now()
-                )
-                ON CONFLICT (cache_key) DO NOTHING
-                RETURNING cache_key
-                """,
-                    (
-                        cache_key,
-                        team_id,
-                        year,
-                        prompt_version,
-                        model_name,
-                        wrapped_payload,
-                        max(
-                            1,
-                            _normalize_attempt_count(
-                                meta_defaults.get("attempt_count")
-                            ),
-                        ),
-                    ),
-                )
-            ).fetchone()
-            if inserted:
-                await conn.commit()
-                return {"outcome": "inserted_missing_row"}
-            row = await (
-                await conn.execute(
-                    """
-                SELECT status, response_json, lease_owner
-                FROM coach_analysis_cache
-                WHERE cache_key = %s
-                """,
-                    (cache_key,),
-                )
-            ).fetchone()
-        await conn.commit()
-    return {
-        "outcome": "finalize_conflict",
-        "status": row[0] if row else None,
-        "response_json": row[1] if row else None,
-        "lease_owner": row[2] if row else None,
-    }
-
-
-async def _store_failed_cache(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    lease_owner: str,
-    team_id: str,
-    year: int,
-    prompt_version: str,
-    model_name: str,
-    attempt_count: int,
-    error_code: str,
-    error_message: Optional[str] = None,
-) -> Dict[str, Any]:
-    normalized_error_code = _sanitize_cache_error_code(error_code)
-    stored_error_message = str(error_message or "").strip() or normalized_error_code
-    async with pool.connection() as conn:
-        result = await conn.execute(
-            """
-            UPDATE coach_analysis_cache
-            SET status = 'FAILED',
-                response_json = NULL,
-                error_message = %s,
-                error_code = %s,
-                lease_owner = NULL,
-                lease_expires_at = NULL,
-                last_heartbeat_at = NULL,
-                updated_at = now()
-            WHERE cache_key = %s
-              AND status = 'PENDING'
-              AND lease_owner = %s
-            """,
-            (
-                stored_error_message,
-                normalized_error_code,
-                cache_key,
-                lease_owner,
-            ),
-        )
-        if result.rowcount:
-            await conn.commit()
-            return {"outcome": "updated"}
-
-        row = await (
-            await conn.execute(
-                """
-            SELECT status, response_json, lease_owner
-            FROM coach_analysis_cache
-            WHERE cache_key = %s
-            """,
-                (cache_key,),
-            )
-        ).fetchone()
-        if not row:
-            inserted = await (
-                await conn.execute(
-                    """
-                INSERT INTO coach_analysis_cache (
-                    cache_key, team_id, year, prompt_version, model_name, status,
-                    response_json, error_message, error_code, attempt_count,
-                    lease_owner, lease_expires_at, last_heartbeat_at, updated_at
-                ) VALUES (
-                    %s, %s, %s, %s, %s, 'FAILED',
-                    NULL, %s, %s, %s,
-                    NULL, NULL, NULL, now()
-                )
-                ON CONFLICT (cache_key) DO NOTHING
-                RETURNING cache_key
-                """,
-                    (
-                        cache_key,
-                        team_id,
-                        year,
-                        prompt_version,
-                        model_name,
-                        stored_error_message,
-                        normalized_error_code,
-                        max(1, _normalize_attempt_count(attempt_count)),
-                    ),
-                )
-            ).fetchone()
-            if inserted:
-                await conn.commit()
-                return {"outcome": "inserted_missing_row"}
-            row = await (
-                await conn.execute(
-                    """
-                SELECT status, response_json, lease_owner
-                FROM coach_analysis_cache
-                WHERE cache_key = %s
-                """,
-                    (cache_key,),
-                )
-            ).fetchone()
-        await conn.commit()
-    return {
-        "outcome": "finalize_conflict",
-        "status": row[0] if row else None,
-        "response_json": row[1] if row else None,
-        "lease_owner": row[2] if row else None,
-    }
-
-
-async def _reset_failed_coach_cache_rows(
-    pool: AsyncConnectionPool,
-    *,
-    cache_key: Optional[str] = None,
-    team_id: Optional[str] = None,
-    year: Optional[int] = None,
-    include_stale_pending: bool = True,
-    retryable_only: bool = False,
-    max_rows: int = 500,
-) -> Dict[str, int]:
-    """
-    FAILED(잠긴 캐시 포함) row를 삭제해 다음 요청에서 자연 재생성되도록 한다.
-
-    배치 스크립트의 ``force_rebuild_delete`` 안전 규칙(활성 PENDING 보호)을 런타임
-    async 경로에 맞춰 재구현한 헬퍼다. ``cache_key`` 가 주어지면 단건을, 아니면
-    ``team_id``+``year`` 로 묶인 FAILED row를 일괄 처리한다. ``COMPLETED`` row와
-    아직 살아있는 PENDING lease는 절대 건드리지 않는다.
-    """
-    stats: Dict[str, int] = {
-        "matched_rows": 0,
-        "deleted_failed_rows": 0,
-        "deleted_stale_pending_rows": 0,
-        "active_pending_blocked_count": 0,
-        "completed_skipped_count": 0,
-        "non_retryable_skipped_count": 0,
-        "missing_cache_row_count": 0,
-    }
-    async with pool.connection() as conn:
-        if cache_key:
-            rows = await (
-                await conn.execute(
-                    """
-                SELECT cache_key, status, error_code, updated_at,
-                       lease_expires_at, last_heartbeat_at
-                FROM coach_analysis_cache
-                WHERE cache_key = %s
-                FOR UPDATE
-                """,
-                    (cache_key,),
-                )
-            ).fetchall()
-            if not rows:
-                stats["missing_cache_row_count"] = 1
-        else:
-            rows = await (
-                await conn.execute(
-                    """
-                SELECT cache_key, status, error_code, updated_at,
-                       lease_expires_at, last_heartbeat_at
-                FROM coach_analysis_cache
-                WHERE team_id = %s AND year = %s
-                  AND status IN ('FAILED', 'PENDING')
-                ORDER BY updated_at ASC
-                LIMIT %s
-                FOR UPDATE
-                """,
-                    (team_id, year, max_rows),
-                )
-            ).fetchall()
-
-        deletable: List[Tuple[str, str]] = []
-        for row in rows:
-            (
-                row_cache_key,
-                status,
-                error_code,
-                updated_at,
-                lease_expires_at,
-                last_heartbeat_at,
-            ) = row
-            stats["matched_rows"] += 1
-            normalized_status = str(status or "").strip().upper()
-            if normalized_status == "FAILED":
-                if retryable_only and not _is_retryable_cache_error_code(error_code):
-                    stats["non_retryable_skipped_count"] += 1
-                    continue
-                deletable.append(("failed", str(row_cache_key)))
-            elif normalized_status == "PENDING":
-                if include_stale_pending and _is_pending_cache_stale(
-                    updated_at=updated_at,
-                    last_heartbeat_at=last_heartbeat_at,
-                    lease_expires_at=lease_expires_at,
-                    pending_stale_seconds=PENDING_STALE_SECONDS,
-                ):
-                    deletable.append(("stale_pending", str(row_cache_key)))
-                else:
-                    stats["active_pending_blocked_count"] += 1
-            else:
-                stats["completed_skipped_count"] += 1
-
-        delete_keys = [key for _, key in deletable]
-        if delete_keys:
-            await conn.execute(
-                "DELETE FROM coach_analysis_cache WHERE cache_key = ANY(%s)",
-                (delete_keys,),
-            )
-            stats["deleted_failed_rows"] = sum(
-                1 for kind, _ in deletable if kind == "failed"
-            )
-            stats["deleted_stale_pending_rows"] = sum(
-                1 for kind, _ in deletable if kind == "stale_pending"
-            )
-        await conn.commit()
-    return stats
-
-
-def _normalize_cached_response(cached_data: dict) -> dict:
-    """
-    레거시 캐시 데이터를 현재 스키마에 맞게 정규화합니다.
-
-    CoachResponse 검증기를 통과시켜 자동으로 변환:
-    - status: "주의" → "warning", "양호" → "good", "위험" → "danger"
-    - area: "불펜" → "bullpen", "선발" → "starter", "타격" → "batting"
-    - coach_note: 150자 초과 시 자동 truncate
-
-    Args:
-        cached_data: 캐시에서 읽은 원본 JSON 데이터
-
-    Returns:
-        정규화된 데이터 (실패 시 원본 반환)
-    """
-    if not cached_data:
-        return cached_data
-
-    try:
-        # CoachResponse 검증기를 통과시켜 자동 정규화
-        response = CoachResponse(**cached_data)
-        normalized = response.model_dump()
-        logger.debug("[Coach Cache] Normalized legacy data")
-        return normalized
-    except Exception as e:
-        logger.warning(
-            "[Coach Cache] Failed to normalize legacy data (error_type=%s)",
-            type(e).__name__,
-        )
-        return cached_data
-
-
 def _parse_explicit_year(value: Any) -> Optional[int]:
     """명시적 year 필드(예: season_year)를 정수로 파싱합니다."""
     if value is None or isinstance(value, bool):
@@ -4704,15 +2649,6 @@ def _parse_explicit_year(value: Any) -> Optional[int]:
     if 1000 <= year <= 9999:
         return year
     return None
-
-
-def _parse_optional_int(value: Any) -> Optional[int]:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(str(value).strip())
-    except (TypeError, ValueError):
-        return None
 
 
 def _parse_year_from_date_like(value: Any) -> Optional[int]:
@@ -4832,203 +2768,6 @@ async def _resolve_target_year(
     )
 
 
-def _build_fallback_evidence(
-    payload: "AnalyzeRequest",
-    year: int,
-    home_team_code: str,
-    away_team_code: Optional[str],
-    home_team_name: str,
-    away_team_name: Optional[str],
-) -> GameEvidence:
-    league_context = payload.league_context or {}
-    stage_label = _normalize_stage_label(
-        league_context.get("league_type_code"),
-        league_context.get("stage_label") or league_context.get("round"),
-    )
-    round_display = _round_display_for_stage(stage_label)
-    game_status = _normalize_name_token(league_context.get("game_status")) or "UNKNOWN"
-    game_status_bucket = _normalize_game_status_bucket(game_status)
-    home_pitcher = _normalize_pitcher_name_token(league_context.get("home_pitcher"))
-    away_pitcher = _normalize_pitcher_name_token(league_context.get("away_pitcher"))
-    lineup_announced = bool(league_context.get("lineup_announced"))
-    evidence = GameEvidence(
-        game_id=payload.game_id,
-        season_year=year,
-        season_id=_parse_optional_int(league_context.get("season")),
-        game_date=str(league_context.get("game_date") or "").strip() or None,
-        game_status=game_status,
-        game_status_bucket=game_status_bucket,
-        home_team_code=home_team_code,
-        away_team_code=away_team_code,
-        home_team_name=home_team_name,
-        away_team_name=away_team_name or "상대 팀",
-        league_type_code=_parse_optional_int(league_context.get("league_type_code")),
-        stage_label=stage_label,
-        round_display=round_display,
-        stage_game_no_hint=_parse_optional_int(
-            league_context.get("series_game_no") or league_context.get("game_no")
-        ),
-        home_pitcher=home_pitcher,
-        away_pitcher=away_pitcher,
-        lineup_announced=lineup_announced,
-    )
-    evidence.used_evidence = _default_used_evidence(evidence)
-    if evidence.stage_label != "REGULAR":
-        evidence.series_state = EvidenceSeriesState(
-            stage_label=evidence.stage_label,
-            round_display=evidence.round_display,
-            game_no=evidence.stage_game_no_hint,
-        )
-    return evidence
-
-
-async def _fetch_series_state(
-    conn: Any,
-    evidence: GameEvidence,
-) -> Optional[EvidenceSeriesState]:
-    if not evidence.game_id or evidence.stage_label in {"REGULAR", "PRE", "UNKNOWN"}:
-        return None
-
-    previous_game_date = _parse_iso_date(evidence.game_date) or evidence.game_date
-    previous_games = await fetch_baseball_all(
-        conn,
-        """
-            SELECT
-                g.game_id,
-                g.game_date,
-                UPPER(TRIM(COALESCE(g.home_team, ''))) AS home_team_code,
-                UPPER(TRIM(COALESCE(g.away_team, ''))) AS away_team_code,
-                g.home_score,
-                g.away_score
-            FROM game g
-            LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
-            WHERE COALESCE(ks.season_year, CAST(EXTRACT(YEAR FROM g.game_date) AS INTEGER)) = %s
-              AND COALESCE(ks.league_type_code, 0) = %s
-              AND (
-                (
-                  UPPER(TRIM(COALESCE(g.home_team, ''))) = UPPER(TRIM(%s))
-                  AND UPPER(TRIM(COALESCE(g.away_team, ''))) = UPPER(TRIM(%s))
-                )
-                OR (
-                  UPPER(TRIM(COALESCE(g.home_team, ''))) = UPPER(TRIM(%s))
-                  AND UPPER(TRIM(COALESCE(g.away_team, ''))) = UPPER(TRIM(%s))
-                )
-              )
-              AND (
-                UPPER(TRIM(COALESCE(g.game_status, ''))) IN ('COMPLETED', 'DRAW', 'FINAL', 'FINISHED', 'DONE', 'END', 'E', 'F', 'TIE', 'D')
-                OR (g.home_score IS NOT NULL AND g.away_score IS NOT NULL)
-              )
-              AND (
-                g.game_date < %s
-                OR (g.game_date = %s AND g.game_id < %s)
-              )
-            ORDER BY g.game_date ASC NULLS LAST, g.game_id ASC
-            """,
-        (
-            evidence.season_year,
-            evidence.league_type_code,
-            evidence.home_team_code,
-            evidence.away_team_code,
-            evidence.away_team_code,
-            evidence.home_team_code,
-            previous_game_date,
-            previous_game_date,
-            evidence.game_id,
-        ),
-    )
-    actual_previous_games = len(previous_games)
-    expected_previous_games = actual_previous_games
-    game_no = actual_previous_games + 1
-    hint_mismatch = False
-    if evidence.stage_game_no_hint is not None:
-        expected_previous_games = max(int(evidence.stage_game_no_hint) - 1, 0)
-        game_no = evidence.stage_game_no_hint
-        hint_mismatch = actual_previous_games != expected_previous_games
-
-    confirmed_previous_games = min(actual_previous_games, expected_previous_games)
-    home_team_wins = 0
-    away_team_wins = 0
-    home_team_code = str(evidence.home_team_code or "").strip().upper()
-    away_team_code = str(evidence.away_team_code or "").strip().upper()
-    for previous_game in previous_games[:confirmed_previous_games]:
-        db_home_team_code = previous_game.get("home_team_code")
-        db_away_team_code = previous_game.get("away_team_code")
-        home_score = previous_game.get("home_score")
-        away_score = previous_game.get("away_score")
-        if home_score is None or away_score is None or home_score == away_score:
-            continue
-        winner_code = (
-            str(db_home_team_code or "").strip().upper()
-            if home_score > away_score
-            else str(db_away_team_code or "").strip().upper()
-        )
-        if winner_code == home_team_code:
-            home_team_wins += 1
-        elif winner_code == away_team_code:
-            away_team_wins += 1
-
-    return EvidenceSeriesState(
-        stage_label=evidence.stage_label,
-        round_display=evidence.round_display,
-        game_no=game_no,
-        previous_games=expected_previous_games,
-        confirmed_previous_games=confirmed_previous_games,
-        home_team_wins=home_team_wins,
-        away_team_wins=away_team_wins,
-        series_state_partial=hint_mismatch,
-        series_state_hint_mismatch=hint_mismatch,
-    )
-
-
-def _reconcile_series_state_with_hint(
-    series_state: Optional[EvidenceSeriesState],
-    evidence: GameEvidence,
-) -> Optional[EvidenceSeriesState]:
-    if evidence.stage_game_no_hint is None:
-        return series_state
-
-    expected_previous_games = max(int(evidence.stage_game_no_hint) - 1, 0)
-    if series_state is None:
-        return EvidenceSeriesState(
-            stage_label=evidence.stage_label,
-            round_display=evidence.round_display,
-            game_no=evidence.stage_game_no_hint,
-            previous_games=expected_previous_games,
-            confirmed_previous_games=0,
-            series_state_partial=expected_previous_games > 0,
-            series_state_hint_mismatch=expected_previous_games > 0,
-        )
-
-    confirmed_previous_games = min(
-        int(series_state.confirmed_previous_games or series_state.previous_games or 0),
-        expected_previous_games,
-    )
-    hint_mismatch = (
-        series_state.game_no != evidence.stage_game_no_hint
-        or int(series_state.previous_games or 0) != expected_previous_games
-    )
-    if hint_mismatch:
-        logger.info(
-            "[Coach] Reconciled postseason series hint game_id=%s db_game_no=%s hint=%s db_previous=%s expected_previous=%s",
-            evidence.game_id,
-            series_state.game_no,
-            evidence.stage_game_no_hint,
-            series_state.previous_games,
-            expected_previous_games,
-        )
-    series_state.game_no = evidence.stage_game_no_hint
-    series_state.previous_games = expected_previous_games
-    series_state.confirmed_previous_games = confirmed_previous_games
-    series_state.series_state_hint_mismatch = (
-        series_state.series_state_hint_mismatch
-        or confirmed_previous_games != expected_previous_games
-    )
-    series_state.series_state_partial = (
-        series_state.series_state_partial or series_state.series_state_hint_mismatch
-    )
-    return series_state
-
-
 def _series_score_text(evidence: GameEvidence) -> Optional[str]:
     series_state = evidence.series_state
     if not series_state or not series_state.has_confirmed_score():
@@ -5140,234 +2879,6 @@ def _sanitize_matchup_result_for_evidence(
         expected_previous_games,
     )
     return sanitized
-
-
-async def _collect_game_evidence(
-    pool: AsyncConnectionPool,
-    payload: "AnalyzeRequest",
-    *,
-    year: int,
-    home_team_code: str,
-    away_team_code: Optional[str],
-    home_team_name: str,
-    away_team_name: Optional[str],
-    team_resolver: TeamCodeResolver,
-) -> GameEvidence:
-    fallback = _build_fallback_evidence(
-        payload,
-        year,
-        home_team_code,
-        away_team_code,
-        home_team_name,
-        away_team_name,
-    )
-    if not payload.game_id:
-        return fallback
-
-    try:
-        league_context = payload.league_context or {}
-        async with pool.connection() as conn:
-            game_row = await fetch_baseball_one(
-                conn,
-                """
-                SELECT
-                    g.game_id,
-                    g.game_date,
-                    g.game_status,
-                    g.home_team,
-                    g.away_team,
-                    g.home_pitcher,
-                    g.away_pitcher,
-                    g.season_id,
-                    g.home_score,
-                    g.away_score,
-                    COALESCE(ks.season_year, CAST(EXTRACT(YEAR FROM g.game_date) AS INTEGER)) AS season_year,
-                    COALESCE(ks.league_type_code, 0) AS league_type_code,
-                    gm.stadium_name,
-                    gm.start_time,
-                    gm.weather
-                FROM game g
-                LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
-                LEFT JOIN game_metadata gm ON g.game_id = gm.game_id
-                WHERE g.game_id = %s
-                LIMIT 1
-                """,
-                (payload.game_id,),
-            )
-
-            if not game_row:
-                return fallback
-
-            home_code = team_resolver.resolve_canonical(
-                game_row["home_team"] or home_team_code, year
-            )
-            away_code_raw = game_row["away_team"] or away_team_code
-            away_code = (
-                team_resolver.resolve_canonical(away_code_raw, year)
-                if away_code_raw
-                else away_team_code
-            )
-            if not _has_canonical_game_team_pair(home_code, away_code):
-                logger.warning(
-                    "[Coach] Ignoring non-canonical game row game_id=%s raw_home=%s raw_away=%s resolved_home=%s resolved_away=%s",
-                    payload.game_id,
-                    game_row.get("home_team"),
-                    game_row.get("away_team"),
-                    home_code,
-                    away_code,
-                )
-                return fallback
-            hint_league_type_code = _resolve_league_type_code_hint(league_context)
-            db_league_type_code = int(game_row.get("league_type_code") or 0)
-            effective_league_type_code = db_league_type_code
-            if (
-                hint_league_type_code is not None
-                and hint_league_type_code != db_league_type_code
-            ):
-                logger.info(
-                    "[Coach] Overriding league_type_code from request hint game_id=%s db=%s hint=%s",
-                    payload.game_id,
-                    db_league_type_code,
-                    hint_league_type_code,
-                )
-                effective_league_type_code = hint_league_type_code
-            stage_label = _normalize_stage_label(
-                effective_league_type_code,
-                league_context.get("stage_label")
-                or league_context.get("round")
-                or league_context.get("league_type"),
-            )
-            home_score = _parse_optional_int(game_row.get("home_score"))
-            away_score = _parse_optional_int(game_row.get("away_score"))
-            resolved_game_status = str(game_row.get("game_status") or "UNKNOWN")
-            resolved_game_status_bucket = _normalize_game_status_bucket(
-                resolved_game_status
-            )
-            if (
-                resolved_game_status_bucket == "UNKNOWN"
-                and home_score is not None
-                and away_score is not None
-            ):
-                resolved_game_status = "COMPLETED"
-                resolved_game_status_bucket = "COMPLETED"
-            winning_team_code: Optional[str] = None
-            if (
-                home_score is not None
-                and away_score is not None
-                and home_score != away_score
-            ):
-                winning_team_code = home_code if home_score > away_score else away_code
-            evidence = GameEvidence(
-                game_id=game_row["game_id"],
-                game_row_found=True,
-                season_year=int(game_row["season_year"] or year),
-                season_id=game_row.get("season_id"),
-                game_date=(
-                    game_row["game_date"].strftime("%Y-%m-%d")
-                    if hasattr(game_row.get("game_date"), "strftime")
-                    else _normalize_name_token(game_row.get("game_date"))
-                ),
-                game_status=resolved_game_status,
-                game_status_bucket=resolved_game_status_bucket,
-                home_team_code=home_code,
-                away_team_code=away_code,
-                home_team_name=team_resolver.display_name(home_code),
-                away_team_name=(
-                    team_resolver.display_name(away_code)
-                    if away_code
-                    else (away_team_name or "상대 팀")
-                ),
-                league_type_code=effective_league_type_code,
-                stage_label=stage_label,
-                round_display=_round_display_for_stage(stage_label),
-                stage_game_no_hint=_parse_optional_int(
-                    league_context.get("series_game_no")
-                    or league_context.get("game_no")
-                ),
-                home_score=home_score,
-                away_score=away_score,
-                winning_team_code=winning_team_code,
-                winning_team_name=(
-                    team_resolver.display_name(winning_team_code)
-                    if winning_team_code
-                    else None
-                ),
-                home_pitcher=_normalize_name_token(game_row.get("home_pitcher"))
-                or fallback.home_pitcher,
-                away_pitcher=_normalize_name_token(game_row.get("away_pitcher"))
-                or fallback.away_pitcher,
-                stadium_name=_normalize_name_token(game_row.get("stadium_name")),
-                start_time=(
-                    game_row["start_time"].strftime("%H:%M")
-                    if hasattr(game_row.get("start_time"), "strftime")
-                    else _normalize_name_token(game_row.get("start_time"))
-                ),
-                weather=_normalize_name_token(game_row.get("weather")),
-            )
-
-            lineup_rows = await fetch_baseball_all(
-                conn,
-                """
-                SELECT team_code, player_name, batting_order, is_starter
-                FROM game_lineups
-                WHERE game_id = %s
-                ORDER BY team_code, batting_order ASC NULLS LAST, player_name ASC
-                """,
-                (payload.game_id,),
-            )
-            for lineup_row in lineup_rows or []:
-                if not _is_starter_flag(lineup_row.get("is_starter")):
-                    continue
-                team_code = team_resolver.resolve_canonical(
-                    lineup_row["team_code"], evidence.season_year
-                )
-                player_name = _normalize_name_token(lineup_row.get("player_name"))
-                if not player_name:
-                    continue
-                if team_code == evidence.home_team_code:
-                    evidence.home_lineup.append(player_name)
-                elif team_code == evidence.away_team_code:
-                    evidence.away_lineup.append(player_name)
-            evidence.lineup_announced = bool(
-                evidence.home_lineup or evidence.away_lineup
-            ) or bool(league_context.get("lineup_announced"))
-
-            summary_rows = await fetch_baseball_all(
-                conn,
-                """
-                SELECT summary_type, player_name, detail_text
-                FROM game_summary
-                WHERE game_id = %s
-                ORDER BY id ASC
-                LIMIT 30
-                """,
-                (payload.game_id,),
-            )
-            evidence.summary_items = _format_game_summary_items(summary_rows or [])
-
-            evidence.series_state = _reconcile_series_state_with_hint(
-                await _fetch_series_state(conn, evidence),
-                evidence,
-            )
-
-            evidence.used_evidence = _default_used_evidence(evidence)
-            return evidence
-    except Exception as exc:
-        logger.warning(
-            "[Coach] Failed to collect game evidence for %s (error_type=%s)",
-            payload.game_id,
-            type(exc).__name__,
-        )
-        raise_baseball_connection_unavailable_if_needed(exc)
-        raise
-
-
-def _is_starter_flag(value: Any) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return value.strip().upper() in {"1", "T", "TRUE", "Y", "YES"}
-    return value is True or value == 1
 
 
 def _build_effective_league_context(
@@ -5672,12 +3183,6 @@ def _short_recent_form_text(team_name: str, team_data: Dict[str, Any]) -> str:
 def _recent_sample_size(team_data: Dict[str, Any]) -> int:
     summary = _recent_summary(team_data)
     return sum(int(summary.get(key, 0) or 0) for key in ("wins", "losses", "draws"))
-
-
-def _should_use_team_level_scheduled_fallback(evidence: GameEvidence) -> bool:
-    return _normalize_game_status_bucket(
-        evidence.game_status_bucket
-    ) == "SCHEDULED" and not _has_confirmed_lineup_details(evidence)
 
 
 def _recent_record_metric_fragment(team_name: str, team_data: Dict[str, Any]) -> str:
@@ -6301,21 +3806,6 @@ def _stable_completed_copy_index(
     seed = "|".join(str(part or "") for part in seed_parts)
     value = sum((index + 1) * ord(char) for index, char in enumerate(seed))
     return value % count
-
-
-def _completed_focus_fallback_summary(
-    evidence: Optional[GameEvidence],
-    focus: str,
-    *,
-    salt: Optional[str] = None,
-) -> str:
-    variants = COMPLETED_FOCUS_FALLBACK_VARIANTS.get(focus)
-    if not variants:
-        return FOCUS_SECTION_GENERIC_SUMMARIES.get(
-            focus, "확인 가능한 실데이터 기준으로 추가 근거가 제한적입니다."
-        )
-    index = _stable_completed_copy_index(evidence, salt or focus, len(variants))
-    return variants[index]
 
 
 def _completed_limited_recent_text(
@@ -7761,163 +5251,6 @@ def _build_deterministic_analysis(
     }
 
 
-def _build_deterministic_headline(
-    evidence: GameEvidence,
-    tool_results: Dict[str, Any],
-) -> str:
-    review_mode = _is_completed_review(evidence)
-    clutch_moments = _clutch_moments(tool_results)
-    review_summary_item = (
-        _primary_review_summary_item(evidence) if review_mode else None
-    )
-    result_scoreline = _completed_scoreline_text(evidence)
-    result_winner = _completed_winner_name(evidence)
-    if evidence.stage_label != "REGULAR" and evidence.series_state:
-        series_score_text = _series_score_text(evidence)
-        series_context_label = _series_context_label(evidence) or evidence.round_display
-        if review_mode and result_scoreline:
-            if result_winner:
-                return (
-                    f"{series_context_label} {result_scoreline} 경기, "
-                    f"{result_winner} 승리 리뷰"
-                )
-            if _completed_game_is_draw(evidence):
-                return f"{series_context_label} {result_scoreline} 무승부 리뷰"
-        if series_score_text:
-            return f"{series_score_text}, {series_context_label}"
-        return f"{series_context_label}, {evidence.away_team_name}-{evidence.home_team_name}"
-    if review_mode and result_winner and review_summary_item:
-        return f"{result_winner} 승리, {review_summary_item}"
-    if review_mode and result_winner and result_scoreline:
-        return f"{result_scoreline} 경기, {result_winner} 승리 리뷰"
-    if review_mode and _completed_game_is_draw(evidence) and result_scoreline:
-        return f"{result_scoreline} 무승부, 데이터 기반 경기 리뷰"
-    if review_mode and clutch_moments:
-        top_moment = clutch_moments[0]
-        batter_name = _normalize_name_token(top_moment.get("batter_name")) or "승부처"
-        return (
-            f"{batter_name}의 {top_moment.get('inning_label', '핵심 장면')}, "
-            f"{evidence.away_team_name}-{evidence.home_team_name} 경기 리뷰"
-        )
-    if review_mode and review_summary_item:
-        return (
-            f"{review_summary_item}, "
-            f"{evidence.away_team_name}-{evidence.home_team_name} 경기 리뷰"
-        )
-    if evidence.home_pitcher or evidence.away_pitcher:
-        return (
-            f"{evidence.away_pitcher or evidence.away_team_name} vs "
-            f"{evidence.home_pitcher or evidence.home_team_name}, "
-            f"{'경기 리뷰' if review_mode else '승부처 해석'}"
-        )
-    if review_mode:
-        return f"{evidence.away_team_name} vs {evidence.home_team_name}, 데이터 기반 경기 리뷰"
-    return f"{evidence.away_team_name} vs {evidence.home_team_name}, 데이터 기반 코치 브리핑"
-
-
-def _build_deterministic_markdown(
-    evidence: GameEvidence,
-    tool_results: Dict[str, Any],
-    resolved_focus: Optional[List[str]] = None,
-    grounding_warnings: Optional[List[str]] = None,
-) -> str:
-    if _should_use_team_level_scheduled_fallback(evidence):
-        analysis = _build_scheduled_team_level_deterministic_analysis(
-            evidence, tool_results
-        )
-        sections: List[str] = []
-
-        snapshot_lines = _build_scheduled_team_level_snapshot_lines(
-            evidence, tool_results
-        )
-        if snapshot_lines:
-            sections.append("## 경기 전 스냅샷")
-            sections.extend(snapshot_lines)
-
-        if resolved_focus:
-            for focus in resolved_focus:
-                header = _focus_section_header(focus, evidence.game_status_bucket)
-                if not header:
-                    continue
-                sections.append(header)
-                sections.append(
-                    f"- {_scheduled_team_level_focus_summary(focus, evidence, tool_results)}"
-                )
-
-        sections.append("## 코치 판단")
-        sections.append(f"- {analysis.get('verdict') or analysis.get('summary')}")
-
-        if analysis.get("why_it_matters"):
-            sections.append("## 왜 중요한가")
-            sections.extend(f"- {item}" for item in analysis["why_it_matters"])
-
-        if analysis.get("swing_factors"):
-            sections.append("## 승부 스윙 포인트")
-            sections.extend(f"- {item}" for item in analysis["swing_factors"])
-
-        if analysis.get("watch_points"):
-            sections.append("## 체크 포인트")
-            sections.extend(f"- {item}" for item in analysis["watch_points"])
-
-        if analysis.get("uncertainty"):
-            sections.append("## 불확실성")
-            sections.extend(f"- {item}" for item in analysis["uncertainty"])
-
-        return _truncate_text_naturally(
-            "\n".join(sections),
-            max_length=1500,
-            preserve_newlines=True,
-        )
-
-    review_mode = _is_completed_review(evidence)
-    analysis = _build_deterministic_analysis(evidence, tool_results)
-    sections: List[str] = []
-
-    if _normalize_game_status_bucket(evidence.game_status_bucket) == "SCHEDULED":
-        snapshot_lines = _build_scheduled_team_level_snapshot_lines(
-            evidence, tool_results
-        )
-        if snapshot_lines:
-            sections.append("## 경기 전 스냅샷")
-            sections.extend(snapshot_lines)
-
-    if resolved_focus:
-        for focus in resolved_focus:
-            header = _focus_section_header(focus, evidence.game_status_bucket)
-            if not header:
-                continue
-            sections.append(header)
-            if review_mode:
-                sections.append(
-                    f"- {_completed_review_focus_summary(focus, evidence, tool_results, grounding_warnings=grounding_warnings)}"
-                )
-
-    sections.append("## 결과 진단" if review_mode else "## 코치 판단")
-    sections.append(f"- {analysis.get('verdict') or analysis.get('summary')}")
-
-    if analysis.get("why_it_matters"):
-        sections.append("## 결과를 가른 이유" if review_mode else "## 왜 중요한가")
-        sections.extend(f"- {item}" for item in analysis["why_it_matters"])
-
-    if analysis.get("swing_factors"):
-        sections.append("## 실제 전환점" if review_mode else "## 승부 스윙 포인트")
-        sections.extend(f"- {item}" for item in analysis["swing_factors"])
-
-    if analysis.get("watch_points"):
-        sections.append("## 다시 볼 장면" if review_mode else "## 체크 포인트")
-        sections.extend(f"- {item}" for item in analysis["watch_points"])
-
-    if analysis.get("uncertainty"):
-        sections.append("## 해석 한계" if review_mode else "## 불확실성")
-        sections.extend(f"- {item}" for item in analysis["uncertainty"])
-
-    return _truncate_text_naturally(
-        "\n".join(sections),
-        max_length=1500,
-        preserve_newlines=True,
-    )
-
-
 def _markdown_section_has_body(markdown: str, header: str) -> bool:
     if not markdown or not header:
         return False
@@ -8620,55 +5953,6 @@ def _ensure_detailed_markdown(
         response_payload["detailed_markdown"] = _normalize_detailed_markdown_layout(
             combined
         )
-
-
-def _build_deterministic_coach_response(
-    evidence: GameEvidence,
-    tool_results: Dict[str, Any],
-    resolved_focus: Optional[List[str]] = None,
-    grounding_warnings: Optional[List[str]] = None,
-) -> Dict[str, Any]:
-    analysis = _build_deterministic_analysis(evidence, tool_results)
-    coach_note_parts: List[str] = []
-    if analysis.get("verdict"):
-        _append_distinct_note_part(coach_note_parts, str(analysis["verdict"]))
-    if analysis.get("swing_factors"):
-        _append_distinct_note_part(coach_note_parts, str(analysis["swing_factors"][0]))
-    if analysis.get("risks"):
-        _append_distinct_note_part(
-            coach_note_parts, str(analysis["risks"][0]["description"])
-        )
-    if evidence.stage_label != "REGULAR" and evidence.series_state:
-        _append_distinct_note_part(
-            coach_note_parts,
-            evidence.series_state.summary_text(
-                evidence.home_team_name, evidence.away_team_name
-            ),
-        )
-    if not coach_note_parts:
-        _append_distinct_note_part(
-            coach_note_parts,
-            (
-                "확인된 실데이터 기준으로는 결과를 가른 운영 장면과 득점 연결 구간을 함께 복기해야 합니다."
-                if _is_completed_review(evidence)
-                else "확인된 실데이터 기준으로는 최근 흐름과 정규시즌 베이스라인을 함께 봐야 합니다."
-            ),
-        )
-
-    response = CoachResponse(
-        headline=_build_deterministic_headline(evidence, tool_results),
-        sentiment="neutral",
-        key_metrics=_build_deterministic_metrics(evidence, tool_results),
-        analysis=analysis,
-        detailed_markdown=_build_deterministic_markdown(
-            evidence,
-            tool_results,
-            resolved_focus,
-            grounding_warnings=grounding_warnings,
-        ),
-        coach_note=_build_compact_coach_note(coach_note_parts),
-    )
-    return response.model_dump()
 
 
 def _postprocess_coach_response_payload(

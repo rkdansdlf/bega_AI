@@ -1,0 +1,5 @@
+# Lightweight dependencies for Canonical Guard nightly DB verification.
+# Keep version constraints aligned with requirements.txt.
+pydantic>=2.13.4
+pydantic-settings==2.4.0
+psycopg[binary,pool]>=3.3.4

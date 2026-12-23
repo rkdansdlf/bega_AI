@@ -16,6 +16,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
+from .placeholder_players import mentions_placeholder_player
+
 RETRIEVABLE_INDEX_STATUSES: Tuple[str, ...] = ("ACTIVE", "INDEXED")
 
 ALLOWED_FILTER_COLUMNS = frozenset(
@@ -176,6 +178,9 @@ def is_chunk_row_retrievable(
             else datetime.now(timezone.utc)
         )
     )
+
+    if mentions_placeholder_player(row):
+        return False
 
     if "is_active" in row and row["is_active"] is False:
         return False

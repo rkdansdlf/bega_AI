@@ -224,6 +224,11 @@ def test_ai_logs_do_not_format_exception_objects() -> None:
     app_root = Path(__file__).parents[1] / "app"
     source_paths = [
         app_root / "tools/database_query.py",
+        app_root / "tools/database_query_common.py",
+        app_root / "tools/database_query_player.py",
+        app_root / "tools/database_query_wpa.py",
+        app_root / "tools/form_scores.py",
+        app_root / "tools/ttl_cache.py",
         app_root / "tools/game_query.py",
         app_root / "tools/operator_data_query.py",
         app_root / "tools/team_mapping_loader.py",
