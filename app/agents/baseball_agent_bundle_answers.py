@@ -13,7 +13,6 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
-from ..core.time import kst_today
 from ..tools.team_display import replace_team_codes
 from .tool_caller import ToolResult
 
@@ -25,6 +24,13 @@ class DateTimeEncoder(json.JSONEncoder):
         if isinstance(obj, Decimal):
             return float(obj)
         return super().default(obj)
+
+
+def _agent_module():
+    # 테스트가 baseball_agent.kst_today 를 바꾸면 믹스인에도 적용되도록 호출 시점에 조회한다.
+    from . import baseball_agent
+
+    return baseball_agent
 
 
 class BaseballAgentBundleAnswerMixin:
@@ -469,7 +475,7 @@ class BaseballAgentBundleAnswerMixin:
                 if not player_match:
                     return None
                 player_name = player_match.group(1).strip()
-                as_of_label = as_of_date or kst_today().isoformat()
+                as_of_label = as_of_date or _agent_module().kst_today().isoformat()
                 return (
                     f"{as_of_label} 기준으로 {player_name}의 최근 경기 활약은 현재 연결된 최신 자료에서 직접 확인되지 않았습니다.\n\n"
                     f"지금 확보된 자료가 {player_name}의 실제 최근 경기 기록이나 활약 요약이 아니라서, 최근 폼을 추정해서 말하진 않겠습니다.\n\n"
@@ -478,7 +484,7 @@ class BaseballAgentBundleAnswerMixin:
             if "5위" in query_lower and any(
                 token in query_lower for token in ["싸움", "순위", "경쟁"]
             ):
-                as_of_label = as_of_date or kst_today().isoformat()
+                as_of_label = as_of_date or _agent_module().kst_today().isoformat()
                 return (
                     f"{as_of_label} 기준으로 현재 5위 순위 경쟁 상황은 연결된 최신 자료에서 직접 확인되지 않았습니다.\n\n"
                     "지금 확보된 자료만으로는 어느 팀이 5위 싸움에서 앞선다고 단정할 수 없어서, 순위 경쟁 상황을 추정해서 말하진 않겠습니다.\n\n"
@@ -496,7 +502,7 @@ class BaseballAgentBundleAnswerMixin:
 
         team1 = matchup.group(1).strip()
         team2 = matchup.group(2).strip()
-        as_of_label = as_of_date or kst_today().isoformat()
+        as_of_label = as_of_date or _agent_module().kst_today().isoformat()
         return (
             f"{as_of_label} 기준으로 {team1}와 {team2}의 최근 맞대결 기록은 현재 연결된 최신 자료에서 직접 확인되지 않았습니다.\n\n"
             f"지금 확보된 자료가 두 팀의 실제 맞대결 결과가 아니라서, {team1}와 {team2} 중 어느 쪽이 우세하다고 추정해서 말하진 않겠습니다.\n\n"
