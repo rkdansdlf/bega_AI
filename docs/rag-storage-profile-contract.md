@@ -147,7 +147,10 @@ acceptance ownership remains in the AI artifacts listed here.
 - PostgreSQL readiness expects the configured HNSW form
   (`idx_rag_chunks_embedding_halfvec_hnsw` or
   `idx_rag_chunks_embedding_hnsw`) on the resolved `rag_chunks.embedding`
-  key with its configured cosine operator class. Oracle expects
+  key with its configured cosine operator class. Only an explicit
+  `AI_VECTOR_INDEX=ivfflat` accepts a valid IVFFlat index instead, under any
+  name, when its key and operator class match `AI_VECTOR_QUANTIZATION`.
+  `auto` still requires HNSW. Oracle expects
   `IDX_RAG_CHUNKS_EMBEDDING_HNSW` to be a visible, valid HNSW vector index on
   `RAG_CHUNKS.EMBEDDING_VECTOR`.
 
