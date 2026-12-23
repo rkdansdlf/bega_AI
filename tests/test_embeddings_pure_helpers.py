@@ -148,8 +148,11 @@ class TestEmbedSignature:
         s = _settings(embed_provider="hf", embed_model="BAAI/bge-m3")
         assert _embed_signature(s) == "hf:BAAI/bge-m3:1536"
 
-    def test_local_returns_local_local(self):
-        assert _embed_signature(_settings(embed_provider="local")) == "local:local:1536"
+    def test_local_returns_versioned_signature(self):
+        assert (
+            _embed_signature(_settings(embed_provider="local"))
+            == "local:sha256-v1:1536"
+        )
 
     def test_unknown_provider_uses_generic_format(self):
         s = _settings(embed_provider="custom", embed_model="mymodel")

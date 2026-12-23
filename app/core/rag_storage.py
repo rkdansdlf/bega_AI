@@ -11,7 +11,11 @@ import json
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from ..config import DEFAULT_EMBED_DIM, DEFAULT_OPENROUTER_EMBED_MODEL
+from ..config import (
+    DEFAULT_EMBED_DIM,
+    DEFAULT_OPENROUTER_EMBED_MODEL,
+    LOCAL_EMBEDDING_MODEL,
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _SOURCE_LINE_RE = re.compile(r"(?m)^\s*(?:출처|source)\s*:.*$")
@@ -334,7 +338,7 @@ def resolve_embedding_model(settings: Any) -> str:
             or "intfloat/multilingual-e5-large"
         )
     elif provider == "local":
-        model = "local"
+        model = LOCAL_EMBEDDING_MODEL
     else:
         model = getattr(settings, "embed_model", None) or "unknown"
     return f"{provider}:{model}"
