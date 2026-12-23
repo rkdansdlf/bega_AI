@@ -1390,9 +1390,13 @@ def test_soft_filter_llm_tool_calls_prioritizes_player_stats_for_player_planner(
     ]
 
 
-def test_soft_filter_llm_tool_calls_expands_multi_player_batch_for_player_planner() -> (
-    None
-):
+def test_soft_filter_llm_tool_calls_expands_multi_player_batch_for_player_planner(
+    monkeypatch,
+) -> None:
+    from app.agents import baseball_agent as baseball_agent_module
+
+    # 입력의 2026 이 "올해"일 때만 기준 연도로 치환되므로 시계를 고정한다.
+    monkeypatch.setattr(baseball_agent_module, "kst_today", lambda: date(2026, 2, 15))
     agent = _build_agent()
     agent._resolve_reference_year = lambda query, entity_filter: 2025
     query = "김도영, 문보경, 노시환을 묶어서 보면 타석 접근법을 각각 어떤 유형의 타자로 설명할 수 있어?"
@@ -1432,7 +1436,13 @@ def test_soft_filter_llm_tool_calls_expands_multi_player_batch_for_player_planne
     assert all(call.parameters["year"] == 2025 for call in filtered)
 
 
-def test_soft_filter_llm_tool_calls_supplements_missing_multi_player_names() -> None:
+def test_soft_filter_llm_tool_calls_supplements_missing_multi_player_names(
+    monkeypatch,
+) -> None:
+    from app.agents import baseball_agent as baseball_agent_module
+
+    # 입력의 2026 이 "올해"일 때만 기준 연도로 치환되므로 시계를 고정한다.
+    monkeypatch.setattr(baseball_agent_module, "kst_today", lambda: date(2026, 2, 15))
     agent = _build_agent()
     agent._resolve_reference_year = lambda query, entity_filter: 2025
     query = "김도영, 문보경, 노시환을 묶어서 보면 타석 접근법을 각각 어떤 유형의 타자로 설명할 수 있어?"
