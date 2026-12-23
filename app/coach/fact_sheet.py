@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 from ..core.coach_grounding import CoachFactSheet, extend_numeric_tokens
@@ -18,6 +19,7 @@ from .evidence_assessment import (
     COACH_ANALYSIS_TYPE_PREVIEW,
     COACH_ANALYSIS_TYPE_REVIEW,
     COACH_STARTER_ANNOUNCEMENT_PENDING_CODE,
+    _coach_now_kst,
     _has_confirmed_lineup_details,
     _is_completed_review,
     _normalize_analysis_type,
@@ -784,6 +786,56 @@ def _append_team_fact_lines(
             extend_numeric_tokens([fact], numeric_tokens)
 
 
+_HISTORICAL_SEASON_METRICS_CAVEAT = (
+    "팀 시즌 요약·고급 지표(OPS·불펜 비중·주요 선수)와 선수 폼의 시즌 지표는 "
+    "해당 경기 시점이 아닌 시즌 누적 기준입니다."
+)
+
+
+def _is_historical_completed_review(
+    evidence: GameEvidence,
+    now: Optional[datetime] = None,
+) -> bool:
+    if not _is_completed_review(evidence):
+        return False
+    game_date_raw = str(getattr(evidence, "game_date", "") or "").strip()
+    if len(game_date_raw) < 10:
+        return False
+    try:
+        parsed_date = datetime.strptime(game_date_raw[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    current_kst = now if now is not None else _coach_now_kst()
+    return parsed_date < current_kst.date()
+
+
+def _has_season_cumulative_team_metrics(tool_results: Dict[str, Any]) -> bool:
+    for team_key in ("home", "away"):
+        team_data = tool_results.get(team_key) or {}
+        summary = team_data.get("summary") or {}
+        if summary.get("top_batters") or summary.get("top_pitchers"):
+            return True
+        # 압축 페이로드는 데이터가 없어도 {"ops": None} 형태를 채우므로 값을 확인한다.
+        advanced = team_data.get("advanced") or {}
+        metric_groups = list((advanced.get("metrics") or {}).values())
+        metric_groups.append(advanced.get("fatigue_index") or {})
+        if any(
+            value is not None
+            for group in metric_groups
+            if isinstance(group, dict)
+            for value in group.values()
+        ):
+            return True
+        form = team_data.get("player_form_signals") or {}
+        if any(
+            signal.get("season_metrics")
+            for role in ("batters", "pitchers")
+            for signal in form.get(role) or []
+        ):
+            return True
+    return False
+
+
 def _build_coach_fact_sheet(
     evidence: GameEvidence,
     tool_results: Dict[str, Any],
@@ -944,6 +996,12 @@ def _build_coach_fact_sheet(
     )
     caveat_lines = list(dict.fromkeys(line for line in caveat_lines if line))
     extend_numeric_tokens(fact_lines, numeric_tokens)
+
+    if _is_historical_completed_review(
+        evidence
+    ) and _has_season_cumulative_team_metrics(tool_results):
+        if _HISTORICAL_SEASON_METRICS_CAVEAT not in caveat_lines:
+            caveat_lines.append(_HISTORICAL_SEASON_METRICS_CAVEAT)
 
     return CoachFactSheet(
         fact_lines=fact_lines,

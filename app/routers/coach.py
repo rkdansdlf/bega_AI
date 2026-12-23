@@ -256,6 +256,9 @@ from ..coach.fact_sheet import (  # noqa: F401 - re-exported
     _append_team_comparison_fact_lines,
     _append_team_fact_lines,
     _build_coach_fact_sheet,
+    _HISTORICAL_SEASON_METRICS_CAVEAT,
+    _has_season_cumulative_team_metrics,
+    _is_historical_completed_review,
     _has_batchim,
     _topic_particle,
     _join_with_korean_and,
@@ -7703,6 +7706,7 @@ def _format_coach_context(
     focus: List[str],
     game_context: Optional[str] = None,
     league_context: Optional[Dict[str, Any]] = None,
+    is_historical_completed_review: bool = False,
 ) -> str:
     """
     Coach 전용 컨텍스트를 포맷합니다.
@@ -7738,6 +7742,13 @@ def _format_coach_context(
         parts.append("")
 
     # 3. 팀별 데이터
+    if is_historical_completed_review and _has_season_cumulative_team_metrics(
+        tool_results
+    ):
+        parts.append("### ⏱️ 지표 기준 시점 안내")
+        parts.append(f"- {_HISTORICAL_SEASON_METRICS_CAVEAT}")
+        parts.append("")
+
     if tool_results.get("home"):
         parts.append(_format_team_stats(tool_results["home"], "Home"))
 
