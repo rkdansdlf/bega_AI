@@ -73,7 +73,6 @@ _REQUEST_RESOURCE_ATTRS = frozenset(
 )
 
 from ..core.prompts import (
-    SYSTEM_PROMPT,
     FOLLOWUP_PROMPT,
     COACH_PROMPT,
     DEFAULT_ANSWER_PROMPT,
@@ -84,7 +83,6 @@ from ..core.entity_extractor import (
     build_invalid_season_year_message,
     extract_entities_from_query,
     extract_team,
-    is_supported_season_year,
 )  # 엔티티 추출 임포트
 from ..config import Settings
 from .planner_prompts import PlannerPromptMixin, PLAYER_LLM_MULTI_NAME_CAP

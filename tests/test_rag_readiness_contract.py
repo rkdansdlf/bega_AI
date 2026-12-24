@@ -199,6 +199,53 @@ async def test_postgres_vector_index_must_target_the_embedding_column() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("vector_index", "quantization", "access_method", "expected_params"),
+    [
+        ("ivfflat", "none", "ivfflat", ("vector_cosine_ops",)),
+        (" IVFFlat ", "none", "ivfflat", ("vector_cosine_ops",)),
+        (
+            "hnsw",
+            "none",
+            "hnsw",
+            ("idx_rag_chunks_embedding_hnsw", "vector_cosine_ops"),
+        ),
+        (
+            "auto",
+            "none",
+            "hnsw",
+            ("idx_rag_chunks_embedding_hnsw", "vector_cosine_ops"),
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_postgres_readiness_accepts_ivfflat_only_when_explicitly_selected(
+    vector_index: str,
+    quantization: str,
+    access_method: str,
+    expected_params: tuple[str, ...],
+) -> None:
+    settings = _settings(
+        app_env="local",
+        rag_profile="local-postgres",
+        rag_backend="postgres",
+        ai_rag_db_url="postgresql://local:local@postgres:5432/rag",
+        rag_embedding_store="inline",
+        ai_vector_index=vector_index,
+        ai_vector_quantization=quantization,
+    )
+    pool = _ReadinessPool("postgres", None, (True, True, "vector(1536)", True), (True,))
+
+    await rag_readiness._probe_postgres(pool, settings)
+
+    catalog_sql, catalog_params = pool.connection_value.statements[1]
+    assert f"am.amname = '{access_method}'" in catalog_sql
+    assert "i.indisvalid" in catalog_sql
+    assert "i.indisready" in catalog_sql
+    assert catalog_sql.count("%s") == len(expected_params)
+    assert catalog_params == expected_params
+
+
 @pytest.mark.asyncio
 async def test_postgres_readiness_rejects_a_misowned_named_index() -> None:
     settings = _settings(

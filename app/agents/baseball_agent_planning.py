@@ -787,8 +787,6 @@ class BaseballAgentPlanningMixin:
                 "error": None,
             }
 
-        import re
-
         extracted_date = None
         if "오늘" in query_lower and any(
             keyword in query_lower
