@@ -27,6 +27,53 @@ class ConnectionPool:
         yield self.conn
 
 
+async def test_inline_readiness_requires_a_current_active_vector():
+    settings = get_settings().model_copy(
+        update={
+            "rag_embedding_store": "inline",
+            "ai_vector_quantization": "halfvec",
+            "embed_dim": 1536,
+            "rag_generation_gate_enabled": False,
+            "rag_retrieval_active_filter_enabled": True,
+        }
+    )
+    schema = psycopg.sql.Identifier("test_readiness_" + uuid4().hex)
+    async with await psycopg.AsyncConnection.connect(URL) as conn:
+        try:
+            await conn.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
+            await conn.execute(
+                psycopg.sql.SQL("SET LOCAL search_path TO {}, public").format(schema)
+            )
+            await conn.execute(
+                "CREATE TABLE rag_chunks (embedding vector(1536), is_active boolean, "
+                "expires_at timestamptz, valid_from timestamptz, valid_to timestamptz)"
+            )
+            await conn.execute(
+                "CREATE INDEX idx_rag_chunks_embedding_halfvec_hnsw ON rag_chunks "
+                "USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops) "
+                "WHERE embedding IS NOT NULL"
+            )
+            await conn.execute(
+                "INSERT INTO rag_chunks VALUES "
+                "(NULL, true, NULL, NULL, NULL), "
+                "(array_fill(0.01::real, ARRAY[1536])::vector, false, NULL, NULL, NULL), "
+                "(array_fill(0.01::real, ARRAY[1536])::vector, true, now() - interval '1 day', NULL, NULL), "
+                "(array_fill(0.01::real, ARRAY[1536])::vector, true, NULL, now() + interval '1 day', NULL)"
+            )
+            before = await _probe_postgres(ConnectionPool(conn), settings)
+            assert before["rag_index"]["code"] == "RAG_VECTOR_INDEX_READY"
+            assert before["rag_vector"]["code"] == "RAG_CORPUS_EMPTY"
+
+            await conn.execute(
+                "INSERT INTO rag_chunks VALUES "
+                "(array_fill(0.01::real, ARRAY[1536])::vector, true, NULL, NULL, NULL)"
+            )
+            after = await _probe_postgres(ConnectionPool(conn), settings)
+            assert after["rag_vector"]["code"] == "RAG_VECTOR_READY"
+        finally:
+            await conn.rollback()
+
+
 async def test_inline_readiness_requires_matching_halfvec_hnsw_index():
     settings = get_settings().model_copy(
         update={
