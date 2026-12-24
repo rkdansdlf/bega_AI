@@ -10,22 +10,17 @@ Fast Path 최적화:
 import logging
 import json
 import asyncio
-import os
 import socket
 import uuid
 from dataclasses import dataclass, field
 from time import perf_counter
-from datetime import date as date_cls, datetime, time as dt_time, timedelta
+from datetime import date as date_cls, time as dt_time, timedelta
 from typing import (
     List,
     Optional,
     Dict,
     Any,
     Literal,
-    Set,
-    AsyncIterator,
-    Sequence,
-    Coroutine,
 )
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -33,7 +28,6 @@ from pydantic import BaseModel, model_validator
 
 import psycopg
 
-from psycopg_pool import AsyncConnectionPool
 
 from ..deps import (
     get_agent,
@@ -41,13 +35,12 @@ from ..deps import (
     get_connection_pool,
     get_coach_llm_generator,
     require_ai_internal_token,
-    raise_baseball_connection_unavailable_if_needed,
     resolve_coach_openrouter_models,
 )
 from ..config import get_settings
 from ..agents.baseball_agent import BaseballStatisticsAgent
 from ..contracts.stream_requests import CoachAnalyzeRequest
-from ..core.baseball_query import fetch_baseball_all, fetch_baseball_one
+from ..core.baseball_query import fetch_baseball_all
 from ..core.coach_grounding import (
     CoachFactSheet,
     collect_numeric_tokens,
@@ -59,7 +52,6 @@ from ..core.coach_grounding import (
 )
 from ..core.prompts import (
     COACH_PROMPT_V2,
-    COACH_PROMPT_V2_DYNAMIC_TEMPLATE,
     COACH_PROMPT_V2_STATIC,
 )
 from ..core.coach_validator import (
@@ -80,7 +72,6 @@ from ..observability.metrics import (
     AI_COACH_PAYLOAD_COMPRESSION_TOTAL,
     AI_COACH_REQUEST_TOTAL,
 )
-from ..schemas.coach_tool_payload import CoachTeamPayload
 from ..streaming.versioned_sse import (
     negotiate_event_version,
     versioned_event_source,
@@ -92,7 +83,6 @@ from ..coach.cache import (
     COACH_CACHE_CLAIM_DB_ATTEMPTS,
     COACH_CACHE_ERROR_MESSAGES,
     COACH_CACHE_HEARTBEAT_INTERVAL_SECONDS,
-    COACH_CACHE_LEASE_STALE_SECONDS,
     COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
     COACH_DATA_INSUFFICIENT_CODE,
     COACH_EMPTY_RESPONSE_ERROR_CODE,
@@ -104,7 +94,6 @@ from ..coach.cache import (
     COACH_OCI_MAPPING_DEGRADED_ERROR_CODE,
     COACH_REQUEST_MODE_MANUAL,
     COACH_STREAM_CANCELLED_ERROR_CODE,
-    COACH_TOOL_FETCH_FAILED_CODE,
     COACH_UNSUPPORTED_CLAIM_ERROR_CODE,
     COACH_UNSUPPORTED_ENTITY_ERROR_CODE,
     COACH_VALIDATION_FAILED_CODE,
@@ -124,16 +113,12 @@ from ..coach.cache import (
     _calc_pending_reference_age_seconds,
     _calc_row_age_seconds,
     _cancel_heartbeat_task,
-    _claim_cache_generation as _cache_claim_cache_generation,
     _claim_cache_generation_once,
     _determine_cache_gate,
     _extract_cached_payload,
-    _heartbeat_cache_lease as _cache_heartbeat_cache_lease,
     _insert_pending_cache_row,
-    _is_pending_cache_stale,
     _is_retryable_cache_error_code,
     _merge_cache_contract_meta,
-    _normalize_attempt_count,
     _normalize_cached_response,
     _read_completed_cache_if_fresh,
     _refresh_cache_pool_after_operational_error,
@@ -242,7 +227,6 @@ from ..coach.evidence_collector import (
     _has_canonical_game_team_pair,
     _is_starter_flag,
     _looks_like_structured_json_text,
-    _normalize_name_token,
     _normalize_pitcher_name_token,
     _normalize_stage_label,
     _parse_iso_date,
@@ -451,45 +435,66 @@ from ..coach.response_postprocessor import (  # noqa: F401 - re-exported
     _ensure_detailed_markdown,
     _postprocess_coach_response_payload,
 )
+from ..coach.context_builder import (  # noqa: F401 - re-exported
+    TRUTHY_ENV_VALUES,
+    _read_flag_env,
+    _read_int_env,
+    _coach_prompt_cache_enabled,
+    _coach_prompt_cache_min_static_chars,
+    _coach_payload_compression_enabled,
+    _coach_payload_top_n,
+    COACH_YEAR_MIN,
+    COACH_DB_FANOUT_MAX,
+    _parse_explicit_year,
+    _parse_year_from_date_like,
+    _is_valid_analysis_year,
+    _resolve_year_from_season_id,
+    _resolve_year_from_game_context,
+    _resolve_target_year,
+    _series_score_text,
+    _series_context_label,
+    _build_coach_query,
+    _coach_fanout_semaphore,
+    _get_coach_fanout_semaphore,
+    _reset_coach_fanout_semaphore_for_tests,
+    _execute_coach_tools_parallel,
+    _safe_float,
+    _remove_duplicate_json_start,
+    _build_coach_dynamic_prompt,
+    _build_coach_retry_dynamic_prompt,
+    _build_coach_retry_prompt,
+    _build_coach_llm_messages,
+    _format_team_stats,
+    _format_coach_context,
+)
+from ..coach.cache_orchestrator import (  # noqa: F401 - re-exported
+    PENDING_WAIT_TIMEOUT_SECONDS,
+    PENDING_WAIT_POLL_MS,
+    COACH_AUTO_BRIEF_BACKGROUND_MAX_TASKS,
+    COACH_AUTO_BRIEF_BACKGROUND_TIMEOUT_SECONDS,
+    _AUTO_BRIEF_BACKGROUND_TASKS,
+    COACH_REQUEST_MODE_AUTO,
+    COACH_META_GENERATION_MODES,
+    _build_meta_payload_defaults,
+    _iterate_coach_llm_with_keepalive,
+    _should_generate_from_gate,
+    _wait_for_cache_terminal_state,
+    _dependency_degraded_from_tool_payload,
+    _collect_dependency_degraded,
+    _collect_dependency_degraded_reasons,
+    _heartbeat_cache_lease,
+    _claim_cache_generation,
+    _schedule_auto_brief_background_task,
+    _generate_auto_brief_cache_background_unbounded,
+    _generate_auto_brief_cache_background,
+    cancel_auto_brief_background_tasks,
+)
 
 logger = logging.getLogger(__name__)
-TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
-
-
-def _read_flag_env(name: str, default: str = "0") -> bool:
-    return os.getenv(name, default).strip().lower() in TRUTHY_ENV_VALUES
-
-
-def _read_int_env(name: str, default: str) -> int:
-    raw = os.getenv(name, default).strip()
-    try:
-        return int(raw)
-    except ValueError:
-        return int(default)
 
 
 def _coach_stream_preview_enabled() -> bool:
     return _read_flag_env("COACH_STREAM_PREVIEW_ENABLED", "0")
-
-
-def _coach_prompt_cache_enabled() -> bool:
-    return _read_flag_env("COACH_PROMPT_CACHE_ENABLED", "1")
-
-
-def _coach_prompt_cache_min_static_chars() -> int:
-    return _read_int_env("COACH_PROMPT_CACHE_MIN_STATIC_CHARS", "3000")
-
-
-def _coach_payload_compression_enabled() -> bool:
-    """``_execute_coach_tools_parallel`` 결과를 ``CoachTeamPayload``로 압축할지.
-
-    기본 활성화. 회귀 발견 시 ``COACH_PAYLOAD_COMPRESSION_ENABLED=0``로 옵트아웃.
-    """
-    return _read_flag_env("COACH_PAYLOAD_COMPRESSION_ENABLED", "1")
-
-
-def _coach_payload_top_n() -> int:
-    return _read_int_env("COACH_PAYLOAD_TOP_N", "3")
 
 
 def _coach_fast_path_manual_recent_form_enabled() -> bool:
@@ -505,25 +510,9 @@ def _coach_llm_completed_manual_review_enabled() -> bool:
     return _read_flag_env("COACH_LLM_COMPLETED_MANUAL_REVIEW_ENABLED", "0")
 
 
-COACH_YEAR_MIN = 1982
 MAX_COACH_FOCUS_ITEMS = 6
 MAX_COACH_QUESTION_OVERRIDE_LENGTH = 2000
-PENDING_WAIT_TIMEOUT_SECONDS = 45
-PENDING_WAIT_POLL_MS = 1000
-# Coach 도구 병렬 실행 시 동시 DB 커넥션 체크아웃 상한.
-# get_team_data 병렬화로 1요청당 최대 ~10개 커넥션을 동시 사용할 수 있어
-# DB_POOL_MAX_SIZE(30) 고갈을 막기 위해 전역 fan-out을 제한한다.
-COACH_DB_FANOUT_MAX = int(os.getenv("COACH_DB_FANOUT_MAX", "12"))
 COACH_PENDING_RECHECK_AFTER_SECONDS = 120
-COACH_AUTO_BRIEF_BACKGROUND_MAX_TASKS = max(
-    1,
-    int(os.getenv("COACH_AUTO_BRIEF_BACKGROUND_MAX_TASKS", "5")),
-)
-COACH_AUTO_BRIEF_BACKGROUND_TIMEOUT_SECONDS = max(
-    1.0,
-    float(os.getenv("COACH_AUTO_BRIEF_BACKGROUND_TIMEOUT_SECONDS", "120")),
-)
-_AUTO_BRIEF_BACKGROUND_TASKS: Set[asyncio.Task[None]] = set()
 COACH_LLM_STATUS_HEARTBEAT_SECONDS = 3.0
 COACH_STREAM_PREVIEW_ENABLED = _coach_stream_preview_enabled()
 COACH_PROMPT_CACHE_ENABLED = _coach_prompt_cache_enabled()
@@ -545,18 +534,10 @@ COACH_COMPLETED_MANUAL_IDLE_TIMEOUT_SECONDS = 18.0
 COACH_COMPLETED_MANUAL_TOTAL_TIMEOUT_SECONDS = 24.0
 COACH_COMPLETED_MANUAL_REQUEST_TIMEOUT_SECONDS = 24.0
 COACH_COMPLETED_MANUAL_EMPTY_CHUNK_RETRIES = 0
-COACH_REQUEST_MODE_AUTO = "auto_brief"
 COACH_INTERNAL_ERROR_MESSAGE = (
     "분석 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
 )
 MANUAL_BASEBALL_DATA_REQUIRED_MESSAGE = "야구 데이터 준비가 필요합니다. trusted baseball data sync 반영 후 다시 확인할 수 있습니다."
-COACH_META_GENERATION_MODES = {
-    "deterministic_auto",
-    "deterministic_review",
-    "deterministic_preview",
-    "llm_manual",
-    "evidence_fallback",
-}
 # 근거 가중치: recent-form summary 는 고신호(2), advanced 지표/구조 신호는 1.
 # grounded 승격은 단순 tool-fetch 개수(>=2)가 아니라 가중 합산 점수로 판정해
 # "실데이터 기반" 배지의 과신을 줄인다.
@@ -566,78 +547,6 @@ COACH_MIN_LLM_FACT_COUNT = 2
 # sanitize 로도 못 고친 환각성 grounding 실패 → deterministic fallback 시
 # "grounded(실데이터 기반)" 배지는 과신이므로 data_quality 를 한 단계 강등한다.
 # (*_sanitized 변형은 근거 내로 정리된 것이므로 강등 대상에서 제외)
-
-
-def _build_meta_payload_defaults(
-    *,
-    generation_mode: str,
-    data_quality: str,
-    used_evidence: List[str],
-    cache_key: Optional[str] = None,
-    resolved_cache_key: Optional[str] = None,
-    expected_cache_key: Optional[str] = None,
-    prompt_version: Optional[str] = None,
-    starter_signature: Optional[str] = None,
-    lineup_signature: Optional[str] = None,
-    cache_key_mismatch: bool = False,
-    analysis_type: Optional[str] = None,
-    game_status_bucket: Optional[str] = None,
-    grounding_warnings: Optional[List[str]] = None,
-    grounding_reasons: Optional[List[str]] = None,
-    supported_fact_count: int = 0,
-    cache_error_code: Optional[str] = None,
-    retryable_failure: bool = False,
-    dependency_degraded: bool = False,
-    attempt_count: int = 0,
-    cache_row_missing: bool = False,
-    recovered_from_missing_row: bool = False,
-    cache_finalize_conflict: bool = False,
-    lease_lost: bool = False,
-) -> Dict[str, Any]:
-    safe_generation_mode = (
-        generation_mode
-        if generation_mode in COACH_META_GENERATION_MODES
-        else "evidence_fallback"
-    )
-    safe_data_quality = (
-        data_quality if data_quality in COACH_META_DATA_QUALITIES else "partial"
-    )
-    return {
-        "generation_mode": safe_generation_mode,
-        "data_quality": safe_data_quality,
-        "cache_key": str(cache_key or resolved_cache_key or "").strip() or None,
-        "resolved_cache_key": (
-            str(resolved_cache_key or cache_key or "").strip() or None
-        ),
-        "expected_cache_key": str(expected_cache_key or "").strip() or None,
-        "prompt_version": str(prompt_version or "").strip() or None,
-        "starter_signature": str(starter_signature or "").strip() or None,
-        "lineup_signature": str(lineup_signature or "").strip() or None,
-        "cache_key_mismatch": bool(cache_key_mismatch),
-        "analysis_type": (
-            _normalize_analysis_type(analysis_type)
-            or (
-                COACH_ANALYSIS_TYPE_REVIEW
-                if _normalize_game_status_bucket(game_status_bucket) == "COMPLETED"
-                else COACH_ANALYSIS_TYPE_PREVIEW
-            )
-        ),
-        "game_status_bucket": _normalize_game_status_bucket(game_status_bucket),
-        "used_evidence": list(used_evidence),
-        "grounding_warnings": list(grounding_warnings or []),
-        "grounding_reasons": _normalize_grounding_reasons(
-            list(grounding_reasons or [])
-        ),
-        "supported_fact_count": max(0, int(supported_fact_count)),
-        "cache_error_code": str(cache_error_code or "").strip() or None,
-        "retryable_failure": bool(retryable_failure),
-        "dependency_degraded": bool(dependency_degraded),
-        "attempt_count": _normalize_attempt_count(attempt_count),
-        "cache_row_missing": bool(cache_row_missing),
-        "recovered_from_missing_row": bool(recovered_from_missing_row),
-        "cache_finalize_conflict": bool(cache_finalize_conflict),
-        "lease_lost": bool(lease_lost),
-    }
 
 
 def _resolve_llm_skip_reason(
@@ -1164,1548 +1073,12 @@ def _coach_public_error_payload(
     }
 
 
-async def _iterate_coach_llm_with_keepalive(
-    *,
-    coach_llm: Any,
-    messages: List[Dict[str, str]],
-    max_tokens: int,
-    heartbeat_seconds: float,
-    idle_timeout_seconds: float,
-    first_chunk_timeout_seconds: Optional[float] = None,
-    coach_llm_kwargs: Optional[Dict[str, Any]] = None,
-) -> AsyncIterator[Dict[str, str]]:
-    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-
-    async def _produce_chunks() -> None:
-        try:
-            async for chunk in coach_llm(
-                messages=messages,
-                max_tokens=max_tokens,
-                **(coach_llm_kwargs or {}),
-            ):
-                await queue.put(("chunk", chunk))
-        except Exception as exc:  # noqa: BLE001
-            await queue.put(("error", exc))
-        finally:
-            await queue.put(("done", None))
-
-    producer_task = asyncio.create_task(_produce_chunks())
-    last_model_activity = perf_counter()
-    stream_started = perf_counter()
-    received_first_chunk = False
-    effective_heartbeat_seconds = max(0.1, float(heartbeat_seconds))
-    effective_idle_timeout_seconds = max(
-        effective_heartbeat_seconds,
-        float(idle_timeout_seconds),
-    )
-
-    try:
-        while True:
-            idle_elapsed = perf_counter() - last_model_activity
-            remaining_idle = effective_idle_timeout_seconds - idle_elapsed
-            if remaining_idle <= 0:
-                raise TimeoutError(
-                    f"coach_llm_stream_timeout_after_{int(effective_idle_timeout_seconds)}s"
-                )
-
-            remaining_first_chunk: Optional[float] = None
-            if not received_first_chunk and first_chunk_timeout_seconds is not None:
-                remaining_first_chunk = float(first_chunk_timeout_seconds) - (
-                    perf_counter() - stream_started
-                )
-                if remaining_first_chunk <= 0:
-                    raise TimeoutError(
-                        f"coach_llm_first_chunk_timeout_after_{int(float(first_chunk_timeout_seconds))}s"
-                    )
-
-            wait_timeout = min(
-                effective_heartbeat_seconds,
-                remaining_idle,
-                (
-                    remaining_first_chunk
-                    if remaining_first_chunk is not None
-                    else effective_heartbeat_seconds
-                ),
-            )
-            try:
-                event_type, payload = await asyncio.wait_for(
-                    queue.get(),
-                    timeout=wait_timeout,
-                )
-            except asyncio.TimeoutError:
-                yield {
-                    "type": "status",
-                    "message": "AI 코치가 근거를 정리하는 중입니다...",
-                }
-                continue
-
-            if event_type == "chunk":
-                last_model_activity = perf_counter()
-                if not received_first_chunk:
-                    received_first_chunk = True
-                    yield {"type": "status", "status": "first_chunk_received"}
-                yield {"type": "chunk", "chunk": str(payload)}
-                continue
-
-            if event_type == "error":
-                raise payload
-
-            if event_type == "done":
-                return
-    finally:
-        if not producer_task.done():
-            producer_task.cancel()
-        try:
-            await producer_task
-        except asyncio.CancelledError:
-            pass
-
-
-def _should_generate_from_gate(gate: str) -> bool:
-    return gate in {"MISS_GENERATE", "PENDING_STALE_TAKEOVER", "ROW_RECREATED"}
-
-
-async def _wait_for_cache_terminal_state(
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    timeout_seconds: float = PENDING_WAIT_TIMEOUT_SECONDS,
-    poll_ms: int = PENDING_WAIT_POLL_MS,
-) -> Optional[Dict[str, Any]]:
-    _BACKOFF_MULTIPLIER = 2.0
-    _MAX_SLEEP_SECONDS = 30.0
-    deadline = perf_counter() + timeout_seconds
-    sleep_seconds = max(float(poll_ms), 1.0) / 1000.0
-
-    while perf_counter() < deadline:
-        await asyncio.sleep(sleep_seconds)
-        try:
-            async with pool.connection() as conn:
-                row = await (
-                    await conn.execute(
-                        """
-                    SELECT status, response_json, error_message, error_code, attempt_count, updated_at,
-                           lease_expires_at, last_heartbeat_at
-                    FROM coach_analysis_cache
-                    WHERE cache_key = %s
-                    """,
-                        (cache_key,),
-                    )
-                ).fetchone()
-            if not row:
-                return {"status": "MISSING_ROW"}
-            (
-                status,
-                cached_json,
-                error_message,
-                error_code,
-                attempt_count,
-                updated_at,
-                lease_expires_at,
-                last_heartbeat_at,
-            ) = row
-            if status == "COMPLETED" and cached_json:
-                return {
-                    "status": "COMPLETED",
-                    "response_json": cached_json,
-                }
-            if status == "FAILED":
-                return {
-                    "status": "FAILED",
-                    "error_message": error_message,
-                    "error_code": error_code,
-                    "attempt_count": _normalize_attempt_count(attempt_count),
-                    "updated_at": updated_at,
-                }
-            if status == "PENDING" and _is_pending_cache_stale(
-                updated_at=updated_at,
-                last_heartbeat_at=last_heartbeat_at,
-                lease_expires_at=lease_expires_at,
-                pending_stale_seconds=COACH_CACHE_LEASE_STALE_SECONDS,
-            ):
-                return {
-                    "status": "PENDING_STALE_TAKEOVER",
-                }
-        except Exception as exc:
-            logger.warning(
-                "[Coach] Cache wait poll failed for %s (error_type=%s)",
-                cache_key,
-                type(exc).__name__,
-            )
-            return None
-        sleep_seconds = min(sleep_seconds * _BACKOFF_MULTIPLIER, _MAX_SLEEP_SECONDS)
-    return None
-
-
-def _dependency_degraded_from_tool_payload(payload: Any) -> bool:
-    return isinstance(payload, dict) and bool(payload.get("_dependency_degraded"))
-
-
-def _collect_dependency_degraded(tool_results: Dict[str, Any]) -> bool:
-    return any(
-        _dependency_degraded_from_tool_payload(tool_results.get(key))
-        for key in ("home", "away", "matchup")
-    )
-
-
-def _collect_dependency_degraded_reasons(tool_results: Dict[str, Any]) -> List[str]:
-    reasons: List[str] = []
-    for key in ("home", "away", "matchup"):
-        payload = tool_results.get(key)
-        if isinstance(payload, dict):
-            reason = str(payload.get("_dependency_degraded_reason") or "").strip()
-            if reason:
-                reasons.append(reason)
-    return list(dict.fromkeys(reasons))
-
-
-async def _heartbeat_cache_lease(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    lease_owner: str,
-    lease_lost_event: Optional[asyncio.Event] = None,
-) -> None:
-    await _cache_heartbeat_cache_lease(
-        pool=pool,
-        cache_key=cache_key,
-        lease_owner=lease_owner,
-        lease_lost_event=lease_lost_event,
-        interval_seconds=COACH_CACHE_HEARTBEAT_INTERVAL_SECONDS,
-    )
-
-
-async def _claim_cache_generation(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    team_id: str,
-    year: int,
-    prompt_version: str,
-    model_name: str,
-    lease_owner: str,
-    completed_ttl_seconds: Optional[int],
-    request_mode: str = COACH_REQUEST_MODE_MANUAL,
-    expected_data_quality: Optional[str] = None,
-    expected_used_evidence: Optional[Sequence[str]] = None,
-    expected_game_status_bucket: Optional[str] = None,
-    current_root_causes: Optional[Sequence[str]] = None,
-) -> tuple[str, Any, Optional[str], Optional[str], int]:
-    return await _cache_claim_cache_generation(
-        pool=pool,
-        cache_key=cache_key,
-        team_id=team_id,
-        year=year,
-        prompt_version=prompt_version,
-        model_name=model_name,
-        lease_owner=lease_owner,
-        completed_ttl_seconds=completed_ttl_seconds,
-        request_mode=request_mode,
-        expected_data_quality=expected_data_quality,
-        expected_used_evidence=expected_used_evidence,
-        expected_game_status_bucket=expected_game_status_bucket,
-        current_root_causes=current_root_causes,
-        claim_once_fn=_claim_cache_generation_once,
-    )
-
-
-def _schedule_auto_brief_background_task(
-    coroutine: Coroutine[Any, Any, None],
-) -> asyncio.Task[None]:
-    if len(_AUTO_BRIEF_BACKGROUND_TASKS) >= COACH_AUTO_BRIEF_BACKGROUND_MAX_TASKS:
-        coroutine.close()
-        raise TimeoutError("auto_brief_background_capacity_exceeded")
-
-    task = asyncio.create_task(coroutine)
-    _AUTO_BRIEF_BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_AUTO_BRIEF_BACKGROUND_TASKS.discard)
-    return task
-
-
-async def _generate_auto_brief_cache_background_unbounded(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    lease_owner: str,
-    home_team_canonical: str,
-    away_team_canonical: str,
-    home_name: str,
-    away_name: str,
-    year: int,
-    resolved_focus: List[str],
-    game_evidence: Any,
-    evidence_assessment: Any,
-    analysis_type: str,
-    coach_model_name: str,
-    cache_attempt_count: int,
-) -> None:
-    """auto_brief 캐시를 백그라운드에서 결정론적으로 생성합니다.
-
-    MISS_GENERATE 상태에서 SSE 스트림을 블로킹하지 않고 캐시를 생성합니다.
-    완료 시 DB에 COMPLETED로 저장되며, 다음 요청은 HIT를 받게 됩니다.
-    """
-    lease_lost_event = asyncio.Event()
-    heartbeat_task: Optional[asyncio.Task] = asyncio.create_task(
-        _heartbeat_cache_lease(
-            pool=pool,
-            cache_key=cache_key,
-            lease_owner=lease_owner,
-            lease_lost_event=lease_lost_event,
-        )
-    )
-    try:
-        tool_results = await _execute_coach_tools_parallel(
-            pool,
-            home_team_canonical,
-            year,
-            resolved_focus,
-            away_team_canonical,
-            as_of_game_date=game_evidence.game_date,
-            exclude_game_id=game_evidence.game_id,
-            matchup_season_id=(
-                game_evidence.season_id
-                if game_evidence.stage_label not in {"REGULAR", "UNKNOWN"}
-                else None
-            ),
-            game_id=game_evidence.game_id,
-            include_clutch=_should_include_auto_brief_clutch(game_evidence),
-        )
-
-        if lease_lost_event.is_set():
-            logger.warning(
-                "[AutoBriefBG] Lease lost before completion cache_key=%s", cache_key
-            )
-            return
-
-        if tool_results.get("matchup"):
-            tool_results["matchup"] = _sanitize_matchup_result_for_evidence(
-                game_evidence, tool_results["matchup"]
-            )
-
-        allowed_names = _collect_allowed_entity_names(game_evidence, tool_results)
-        used_evidence = list(game_evidence.used_evidence)
-        for src_key, label in (
-            ("home.summary", "team_summary"),
-            ("home.advanced", "team_advanced_metrics"),
-            ("home.player_form_signals", "team_player_form_signals"),
-            ("home.recent", "team_recent_form"),
-            ("matchup", "head_to_head"),
-            ("away.summary", "opponent_team_summary"),
-            ("away.advanced", "opponent_team_advanced_metrics"),
-            ("away.player_form_signals", "opponent_player_form_signals"),
-            ("away.recent", "opponent_recent_form"),
-        ):
-            parts = src_key.split(".")
-            obj = tool_results
-            for p in parts:
-                obj = obj.get(p, {}) if isinstance(obj, dict) else {}
-            if isinstance(obj, dict) and obj.get("found"):
-                used_evidence.append(label)
-        used_evidence = list(dict.fromkeys(used_evidence))
-
-        dependency_degraded = _collect_dependency_degraded(tool_results)
-        dependency_degraded_reasons = _collect_dependency_degraded_reasons(tool_results)
-        data_quality = _determine_data_quality(
-            game_evidence,
-            tool_results,
-            analysis_type=analysis_type,
-        )
-        fact_sheet = _build_coach_fact_sheet(
-            game_evidence, tool_results, allowed_names, evidence_assessment
-        )
-        grounding_reasons = list(fact_sheet.reasons)
-        grounding_warnings = list(fact_sheet.warnings)
-        if dependency_degraded and dependency_degraded_reasons:
-            grounding_reasons.append(COACH_OCI_MAPPING_DEGRADED_ERROR_CODE)
-            grounding_warnings.append(
-                "매핑 조회는 복구 경로로 이어졌습니다: "
-                + ", ".join(dependency_degraded_reasons)
-            )
-        grounding_reasons = _normalize_grounding_reasons(grounding_reasons)
-        grounding_warnings = _merge_grounding_warnings(
-            grounding_warnings, grounding_reasons
-        )
-
-        response_payload = _build_deterministic_coach_response(
-            game_evidence,
-            tool_results,
-            resolved_focus=resolved_focus,
-            grounding_warnings=grounding_warnings,
-        )
-        response_payload = _postprocess_coach_response_payload(
-            response_payload,
-            evidence=game_evidence,
-            used_evidence=used_evidence,
-            grounding_reasons=grounding_reasons,
-            grounding_warnings=grounding_warnings,
-            tool_results=tool_results,
-            resolved_focus=resolved_focus,
-        )
-        _ensure_detailed_markdown(
-            response_payload,
-            resolved_focus,
-            grounding_warnings=grounding_warnings,
-            evidence=game_evidence,
-            tool_results=tool_results,
-        )
-        _ensure_completed_review_markdown_sections(
-            response_payload,
-            evidence=game_evidence,
-        )
-        response_payload = _attach_response_analysis_type(
-            response_payload,
-            analysis_type,
-        )
-
-        meta_defaults = _build_meta_payload_defaults(
-            generation_mode=_generation_mode_for_analysis_type(
-                analysis_type=analysis_type,
-                request_mode=COACH_REQUEST_MODE_AUTO,
-            ),
-            data_quality=data_quality,
-            used_evidence=used_evidence,
-            cache_key=cache_key,
-            resolved_cache_key=cache_key,
-            expected_cache_key=None,
-            prompt_version=COACH_CACHE_PROMPT_VERSION,
-            starter_signature=None,
-            lineup_signature=None,
-            cache_key_mismatch=False,
-            analysis_type=analysis_type,
-            game_status_bucket=game_evidence.game_status_bucket,
-            grounding_warnings=grounding_warnings,
-            grounding_reasons=grounding_reasons,
-            supported_fact_count=fact_sheet.supported_fact_count,
-            dependency_degraded=dependency_degraded,
-            attempt_count=cache_attempt_count,
-            cache_row_missing=False,
-            recovered_from_missing_row=False,
-            lease_lost=lease_lost_event.is_set(),
-        )
-        if game_evidence.game_status_bucket == "SCHEDULED":
-            pre_game_prob = _calculate_pre_game_win_probability(tool_results)
-            if pre_game_prob is not None:
-                meta_defaults["win_probability_home"] = pre_game_prob
-
-        await _store_completed_cache(
-            pool=pool,
-            cache_key=cache_key,
-            lease_owner=lease_owner,
-            team_id=home_team_canonical,
-            year=year,
-            prompt_version=COACH_CACHE_PROMPT_VERSION,
-            model_name=coach_model_name,
-            response_payload=response_payload,
-            meta_defaults=meta_defaults,
-        )
-        logger.info(
-            "[AutoBriefBG] Cache stored cache_key=%s home=%s away=%s",
-            cache_key,
-            home_team_canonical,
-            away_team_canonical,
-        )
-    except Exception as exc:
-        failed_data_quality = _determine_data_quality(
-            game_evidence,
-            analysis_type=analysis_type,
-        )
-        logger.error(
-            "[AutoBriefBG] Generation failed game_id=%s cache_key=%s "
-            "cache_state=%s error_code=%s data_quality=%s error_type=%s",
-            getattr(game_evidence, "game_id", None),
-            cache_key,
-            "BACKGROUND_GENERATE",
-            "auto_brief_bg_error",
-            failed_data_quality,
-            type(exc).__name__,
-        )
-        try:
-            await _store_failed_cache(
-                pool=pool,
-                cache_key=cache_key,
-                lease_owner=lease_owner,
-                team_id=home_team_canonical,
-                year=year,
-                prompt_version=COACH_CACHE_PROMPT_VERSION,
-                model_name=coach_model_name,
-                attempt_count=cache_attempt_count,
-                error_code="auto_brief_bg_error",
-                error_message=str(exc),
-            )
-        except Exception as store_exc:
-            logger.warning(
-                "[AutoBriefBG] Failed to store error state cache_key=%s error_type=%s",
-                cache_key,
-                type(store_exc).__name__,
-            )
-    finally:
-        await _cancel_heartbeat_task(heartbeat_task)
-
-
-async def _generate_auto_brief_cache_background(
-    *,
-    pool: AsyncConnectionPool,
-    cache_key: str,
-    lease_owner: str,
-    home_team_canonical: str,
-    away_team_canonical: str,
-    home_name: str,
-    away_name: str,
-    year: int,
-    resolved_focus: List[str],
-    game_evidence: Any,
-    evidence_assessment: Any,
-    analysis_type: str,
-    coach_model_name: str,
-    cache_attempt_count: int,
-) -> None:
-    try:
-        await asyncio.wait_for(
-            _generate_auto_brief_cache_background_unbounded(
-                pool=pool,
-                cache_key=cache_key,
-                lease_owner=lease_owner,
-                home_team_canonical=home_team_canonical,
-                away_team_canonical=away_team_canonical,
-                home_name=home_name,
-                away_name=away_name,
-                year=year,
-                resolved_focus=resolved_focus,
-                game_evidence=game_evidence,
-                evidence_assessment=evidence_assessment,
-                analysis_type=analysis_type,
-                coach_model_name=coach_model_name,
-                cache_attempt_count=cache_attempt_count,
-            ),
-            timeout=COACH_AUTO_BRIEF_BACKGROUND_TIMEOUT_SECONDS,
-        )
-    except TimeoutError:
-        logger.error(
-            "[AutoBriefBG] Generation timed out game_id=%s cache_key=%s timeout_seconds=%.1f",
-            getattr(game_evidence, "game_id", None),
-            cache_key,
-            COACH_AUTO_BRIEF_BACKGROUND_TIMEOUT_SECONDS,
-        )
-        try:
-            await asyncio.wait_for(
-                _store_failed_cache(
-                    pool=pool,
-                    cache_key=cache_key,
-                    lease_owner=lease_owner,
-                    team_id=home_team_canonical,
-                    year=year,
-                    prompt_version=COACH_CACHE_PROMPT_VERSION,
-                    model_name=coach_model_name,
-                    attempt_count=cache_attempt_count,
-                    error_code=COACH_LLM_TIMEOUT_ERROR_CODE,
-                    error_message="auto_brief_background_timeout",
-                ),
-                timeout=10.0,
-            )
-        except Exception as store_exc:  # noqa: BLE001
-            logger.warning(
-                "[AutoBriefBG] Failed to store timeout state cache_key=%s error_type=%s",
-                cache_key,
-                type(store_exc).__name__,
-            )
-
-
-async def cancel_auto_brief_background_tasks() -> None:
-    tasks = list(_AUTO_BRIEF_BACKGROUND_TASKS)
-    for task in tasks:
-        task.cancel()
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    _AUTO_BRIEF_BACKGROUND_TASKS.difference_update(tasks)
-
-
-def _parse_explicit_year(value: Any) -> Optional[int]:
-    """명시적 year 필드(예: season_year)를 정수로 파싱합니다."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        year = int(str(value).strip())
-    except (TypeError, ValueError):
-        return None
-    if 1000 <= year <= 9999:
-        return year
-    return None
-
-
-def _parse_year_from_date_like(value: Any) -> Optional[int]:
-    """YYYY-MM-DD 또는 YYYY... 형태 문자열에서 연도를 추출합니다."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    if len(text) < 4 or not text[:4].isdigit():
-        return None
-    return int(text[:4])
-
-
-def _is_valid_analysis_year(year: int) -> bool:
-    return COACH_YEAR_MIN <= year <= datetime.now().year + 1
-
-
-async def _resolve_year_from_season_id(
-    pool: AsyncConnectionPool, season_id: Any
-) -> Optional[int]:
-    if season_id is None:
-        return None
-    try:
-        normalized_season_id = int(str(season_id).strip())
-    except (TypeError, ValueError):
-        return None
-
-    try:
-        async with pool.connection() as conn:
-            row = await fetch_baseball_one(
-                conn,
-                "SELECT season_year FROM kbo_seasons WHERE season_id = %s LIMIT 1",
-                (normalized_season_id,),
-            )
-        if not row:
-            return None
-        season_year = int(row["season_year"])
-        return season_year
-    except Exception as exc:
-        logger.warning(
-            "[Coach Router] Failed to resolve season_id=%s (error_type=%s)",
-            season_id,
-            type(exc).__name__,
-        )
-        raise_baseball_connection_unavailable_if_needed(exc)
-        raise
-
-
-async def _resolve_year_from_game_context(
-    pool: AsyncConnectionPool, game_id: Optional[str], game_date: Any
-) -> Optional[int]:
-    explicit_game_year = _parse_year_from_date_like(game_date)
-    if explicit_game_year is not None:
-        return explicit_game_year
-
-    if game_id:
-        try:
-            async with pool.connection() as conn:
-                row = await fetch_baseball_one(
-                    conn,
-                    """
-                    SELECT COALESCE(ks.season_year, CAST(EXTRACT(YEAR FROM g.game_date) AS INTEGER)) AS season_year
-                    FROM game g
-                    LEFT JOIN kbo_seasons ks ON g.season_id = ks.season_id
-                    WHERE g.game_id = %s
-                    LIMIT 1
-                    """,
-                    (game_id,),
-                )
-            if row and row.get("season_year"):
-                return int(row["season_year"])
-        except Exception as exc:
-            logger.warning(
-                "[Coach Router] Failed to resolve game_id=%s (error_type=%s)",
-                game_id,
-                type(exc).__name__,
-            )
-            raise_baseball_connection_unavailable_if_needed(exc)
-            raise
-
-        fallback_year = _parse_year_from_date_like(game_id)
-        if fallback_year is not None:
-            return fallback_year
-
-    return None
-
-
-async def _resolve_target_year(
-    payload: "AnalyzeRequest", pool: AsyncConnectionPool
-) -> tuple[int, str]:
-    league_context = payload.league_context or {}
-
-    if "season_year" in league_context:
-        parsed_year = _parse_explicit_year(league_context.get("season_year"))
-        if parsed_year is None or not _is_valid_analysis_year(parsed_year):
-            raise HTTPException(
-                status_code=400,
-                detail="invalid_season_year_for_analysis",
-            )
-        return parsed_year, "league_context.season_year"
-
-    season_id = league_context.get("season")
-    season_year = await _resolve_year_from_season_id(pool, season_id)
-    if season_year is not None and _is_valid_analysis_year(season_year):
-        return season_year, "league_context.season->kbo_seasons"
-
-    game_year = await _resolve_year_from_game_context(
-        pool,
-        payload.game_id,
-        league_context.get("game_date"),
-    )
-    if game_year is not None and _is_valid_analysis_year(game_year):
-        return game_year, "game_date"
-
-    raise HTTPException(
-        status_code=400,
-        detail="unable_to_resolve_analysis_year",
-    )
-
-
-def _series_score_text(evidence: GameEvidence) -> Optional[str]:
-    series_state = evidence.series_state
-    if not series_state or not series_state.has_confirmed_score():
-        return None
-    return (
-        f"{evidence.away_team_name} {series_state.away_team_wins}승 vs "
-        f"{evidence.home_team_name} {series_state.home_team_wins}승"
-    )
-
-
-def _series_context_label(evidence: GameEvidence) -> Optional[str]:
-    if not evidence.series_state:
-        return None
-    return evidence.series_state.matchup_label()
-
-
 router = APIRouter(prefix="/coach", tags=["coach"])
 
 
 # ============================================================
 # Fast Path Helper Functions
 # ============================================================
-
-
-def _build_coach_query(
-    team_name: str,
-    focus: List[str],
-    opponent_name: Optional[str] = None,
-    league_context: Optional[Dict[str, Any]] = None,
-    game_status_bucket: Optional[str] = None,
-) -> str:
-    """focus 영역에 따라 Coach 질문을 구성합니다."""
-    focus_text = ", ".join(focus) if focus else "종합적인 전력"
-    normalized_status_bucket = _normalize_game_status_bucket(game_status_bucket)
-    review_mode = normalized_status_bucket == "COMPLETED"
-    scheduled_mode = normalized_status_bucket == "SCHEDULED"
-    live_mode = normalized_status_bucket == "LIVE"
-
-    if opponent_name:
-        if review_mode:
-            query = (
-                f"{team_name}와 {opponent_name}의 {focus_text}를 바탕으로 "
-                "경기 종료 기준 리뷰를 해줘."
-            )
-        elif live_mode:
-            query = (
-                f"{team_name}와 {opponent_name}의 진행 중 경기를 경기 전 전력·{focus_text} 기준으로 "
-                "비교 분석해줘. 실시간 이닝이나 스코어는 추정하지 마."
-            )
-        else:
-            query = f"{team_name}와 {opponent_name}의 {focus_text}에 대해 냉철하고 다각적인 비교 분석을 수행해줘."
-    else:
-        if review_mode:
-            query = f"{team_name}의 {focus_text}를 바탕으로 경기 종료 기준 리뷰를 해줘."
-        elif live_mode:
-            query = (
-                f"{team_name}의 진행 중 경기를 경기 전 전력·{focus_text} 기준으로 분석해줘. "
-                "실시간 이닝이나 스코어는 추정하지 마."
-            )
-        else:
-            query = (
-                f"{team_name}의 {focus_text}에 대해 냉철하고 다각적인 분석을 수행해줘."
-            )
-
-    # 리그 컨텍스트 반영
-    if league_context:
-        season = league_context.get("season_year") or league_context.get("season")
-        league_type = league_context.get("league_type")
-        if league_type == "POST":
-            round_name = league_context.get("round", "포스트시즌")
-            game_no = league_context.get("game_no")
-            if game_no is not None:
-                query += f" 특히 {season}년 {round_name} {game_no}차전임을 감안하여 분석해줘."
-            else:
-                query += f" 특히 {season}년 {round_name} 경기 맥락을 반영해줘."
-        elif league_type == "REGULAR":
-            home_ctx = league_context.get("home", {})
-            away_ctx = league_context.get("away", {})
-            if home_ctx and away_ctx:
-                home_rank = home_ctx.get("rank")
-                away_rank = away_ctx.get("rank")
-                if home_rank is not None and away_rank is not None:
-                    rank_diff = abs(int(home_rank) - int(away_rank))
-                    if rank_diff <= 2:
-                        if review_mode:
-                            query += " 두 팀의 순위 경쟁 구도가 실제 결과에 어떤 영향을 줬는지도 짚어줘."
-                        else:
-                            query += " 두 팀의 순위 경쟁이 치열한 상황이야."
-
-    if "batting" in focus or not focus:
-        if opponent_name:
-            if review_mode:
-                query += " 양 팀의 타격 생산성(OPS, wRC+)이 실제 득점 차이로 어떻게 이어졌는지 복기해줘."
-            else:
-                query += " 양 팀의 타격 생산성(OPS, wRC+)과 주요 타자들의 최근 클러치 능력을 진단해줘."
-        else:
-            if review_mode:
-                query += " 타격 생산성(OPS, wRC+)이 실제 득점 장면과 어떻게 연결됐는지 복기해줘."
-            else:
-                query += " 타격 생산성(OPS, wRC+)과 주요 타자들의 최근 클러치 능력을 진단해줘."
-
-    if "bullpen" in focus:
-        if review_mode:
-            query += " 불펜진의 접전 후반 대응과 소모가 실제 결과에 어떤 영향을 줬는지 분석해줘."
-        elif scheduled_mode:
-            query += " 불펜진의 경기 후반 접전 대응력과 최근 소모 흐름을 분석해줘."
-        else:
-            query += " 불펜진의 경기 후반 접전 대응력과 최근 소모 흐름을 분석해줘."
-
-    if "recent_form" in focus or not focus:
-        if review_mode:
-            query += " 최근 10경기 승패 트렌드와 득실점 마진이 실제 경기 결과와 얼마나 맞물렸는지 진단해줘."
-        else:
-            query += " 최근 10경기 승패 트렌드와 득실점 마진을 보고 팀의 상승세/하락세를 진단해줘."
-
-    if "starter" in focus:
-        if review_mode:
-            query += " 선발 로테이션의 이닝 소화력과 QS 비율, 구속 변화가 실제 경기 흐름에 어떤 영향을 줬는지 분석해줘."
-        else:
-            query += " 선발 로테이션의 이닝 소화력과 QS 비율, 구속 변화를 분석해줘."
-
-    if "matchup" in focus:
-        if review_mode:
-            query += " 상대 전적과 시즌 매치업 경향이 실제 결과와 얼마나 맞물렸는지 비교 분석해줘."
-        else:
-            query += " 주요 라이벌 팀들과의 상대 전적(승률, 득실 등)을 비교 분석해줘."
-
-    return query
-
-
-_coach_fanout_semaphore: Optional[asyncio.Semaphore] = None
-
-
-def _get_coach_fanout_semaphore() -> asyncio.Semaphore:
-    """Coach 도구 fan-out DB 체크아웃을 제한하는 lazy 세마포어.
-
-    모듈 import 시점에는 실행 중인 이벤트 루프가 없으므로 첫 사용 시 생성한다.
-    """
-    global _coach_fanout_semaphore
-    if _coach_fanout_semaphore is None:
-        _coach_fanout_semaphore = asyncio.Semaphore(COACH_DB_FANOUT_MAX)
-    return _coach_fanout_semaphore
-
-
-def _reset_coach_fanout_semaphore_for_tests() -> None:
-    """테스트 격리용. 세마포어 싱글톤을 초기화한다."""
-    global _coach_fanout_semaphore
-    _coach_fanout_semaphore = None
-
-
-async def _execute_coach_tools_parallel(
-    pool: AsyncConnectionPool,
-    home_team_id: str,
-    year: int,
-    focus: List[str],
-    away_team_id: Optional[str] = None,
-    as_of_game_date: Optional[str] = None,
-    exclude_game_id: Optional[str] = None,
-    matchup_season_id: Optional[int] = None,
-    game_id: Optional[str] = None,
-    include_clutch: bool = False,
-    home_pitcher_name: Optional[str] = None,
-    away_pitcher_name: Optional[str] = None,
-) -> Dict[str, Any]:
-    """
-    Coach에 필요한 도구들을 병렬로 실행합니다.
-    홈팀과 원정팀 데이터를 모두 조회합니다.
-    """
-    tool_timings: Dict[str, float] = {}
-
-    def _timed(name: str, func):
-        async def _wrapper(*args, **kwargs):
-            started = perf_counter()
-            try:
-                return await func(*args, **kwargs)
-            finally:
-                tool_timings[name] = perf_counter() - started
-
-        return _wrapper
-
-    async def get_team_data(team_code: str):
-        """특정 팀의 모든 데이터 조회 — 4쿼리 병렬 실행"""
-        degraded_state: List[Optional[str]] = [None]  # [reason] or [None]
-
-        async def _get_summary():
-            async with _get_coach_fanout_semaphore(), pool.connection() as conn:
-                db_query = DatabaseQueryTool(conn)
-                result = await db_query.get_team_summary(team_code, year)
-                if getattr(db_query, "mapping_dependency_degraded", False):
-                    degraded_state[0] = (
-                        getattr(db_query, "mapping_dependency_reason", None)
-                        or "defaults"
-                    )
-                return result
-
-        async def _get_advanced():
-            async with _get_coach_fanout_semaphore(), pool.connection() as conn:
-                return await DatabaseQueryTool(conn).get_team_advanced_metrics(
-                    team_code, year
-                )
-
-        async def _get_form_signals():
-            async with _get_coach_fanout_semaphore(), pool.connection() as conn:
-                return await DatabaseQueryTool(conn).get_team_player_form_signals(
-                    team_code,
-                    year,
-                    as_of_game_date=as_of_game_date,
-                    exclude_game_id=exclude_game_id,
-                )
-
-        async def _get_recent():
-            if "recent_form" not in focus and focus:
-                return None
-            async with _get_coach_fanout_semaphore(), pool.connection() as conn:
-                return await DatabaseQueryTool(conn).get_team_recent_form(
-                    team_code,
-                    year,
-                    as_of_game_date=as_of_game_date,
-                    exclude_game_id=exclude_game_id,
-                )
-
-        summary, advanced, form_signals, recent = await asyncio.gather(
-            _get_summary(),
-            _get_advanced(),
-            _get_form_signals(),
-            _get_recent(),
-            return_exceptions=True,
-        )
-
-        results: Dict[str, Any] = {}
-        for key, val in [
-            ("summary", summary),
-            ("advanced", advanced),
-            ("player_form_signals", form_signals),
-        ]:
-            if not isinstance(val, BaseException):
-                results[key] = val
-            else:
-                logger.warning("[CoachData] %s failed for %s: %s", key, team_code, val)
-
-        if recent is not None and not isinstance(recent, BaseException):
-            results["recent"] = recent
-        elif isinstance(recent, BaseException):
-            logger.warning(
-                "[CoachData] recent_form failed for %s: %s", team_code, recent
-            )
-
-        if degraded_state[0] is not None:
-            results["_dependency_degraded"] = True
-            results["_dependency_degraded_reason"] = degraded_state[0]
-
-        return results
-
-    async def get_clutch_moments_sync(target_game_id: str):
-        async with _get_coach_fanout_semaphore(), pool.connection() as conn:
-            db_query = DatabaseQueryTool(conn)
-            return await db_query.get_clutch_moments(target_game_id, limit=3)
-
-    async def get_starter_pitcher_stats_sync(
-        pitcher_name: str,
-        expected_team_code: Optional[str],
-    ) -> Dict[str, Any]:
-        async with _get_coach_fanout_semaphore(), pool.connection() as conn:
-            db_query = DatabaseQueryTool(conn)
-            result = await db_query.get_player_season_stats(
-                pitcher_name,
-                year,
-                position="pitching",
-            )
-            if not isinstance(result, dict) or not result.get("found"):
-                return {}
-            pitching_stats = result.get("pitching_stats")
-            if not isinstance(pitching_stats, dict) or not pitching_stats:
-                return {}
-            expected_canonical = (
-                db_query.get_team_code(expected_team_code)
-                if expected_team_code
-                else None
-            )
-            actual_team_raw = pitching_stats.get("team_code")
-            actual_canonical = (
-                db_query.get_team_code(actual_team_raw) if actual_team_raw else None
-            )
-            if (
-                expected_canonical
-                and actual_canonical
-                and expected_canonical != actual_canonical
-            ):
-                logger.info(
-                    "[CoachStarterStats] Skipping team-mismatched pitcher %s (expected=%s actual=%s)",
-                    pitcher_name,
-                    expected_canonical,
-                    actual_canonical,
-                )
-                return {}
-            return {
-                "player_name": result.get("player_name") or pitcher_name,
-                "team_code": actual_canonical or expected_canonical,
-                "pitching_stats": pitching_stats,
-            }
-
-    async def get_matchup_stats_sync(team1: str, team2: str):
-        async with _get_coach_fanout_semaphore(), pool.connection() as conn:
-            from app.tools.game_query import GameQueryTool
-
-            game_query = GameQueryTool(conn)
-            result = await game_query.get_head_to_head(
-                team1,
-                team2,
-                year,
-                as_of_game_date=as_of_game_date,
-                exclude_game_id=exclude_game_id,
-                season_id=matchup_season_id,
-            )
-            if isinstance(result, dict) and getattr(
-                game_query, "mapping_dependency_degraded", False
-            ):
-                result["_dependency_degraded"] = True
-                result["_dependency_degraded_reason"] = (
-                    getattr(game_query, "mapping_dependency_reason", None) or "defaults"
-                )
-            return result
-
-    # 병렬 실행 태스크 준비
-    tasks = []
-    gather_started = perf_counter()
-
-    # 1. 홈팀 데이터
-    tasks.append(_timed("home_team", get_team_data)(home_team_id))
-
-    # 2. 원정팀 데이터 (있을 경우)
-    if away_team_id:
-        tasks.append(_timed("away_team", get_team_data)(away_team_id))
-
-    # 3. 상대 전적 (Matchup focus일 경우)
-    if "matchup" in focus and away_team_id:
-        tasks.append(
-            _timed("matchup", get_matchup_stats_sync)(home_team_id, away_team_id)
-        )
-    if include_clutch and game_id:
-        tasks.append(_timed("clutch_moments", get_clutch_moments_sync)(game_id))
-
-    starter_task_indices: Dict[str, int] = {}
-    normalized_home_pitcher = _normalize_name_token(home_pitcher_name)
-    normalized_away_pitcher = _normalize_name_token(away_pitcher_name)
-    if normalized_home_pitcher:
-        starter_task_indices["home"] = len(tasks)
-        tasks.append(
-            _timed("home_starter", get_starter_pitcher_stats_sync)(
-                normalized_home_pitcher,
-                home_team_id,
-            )
-        )
-    if normalized_away_pitcher and away_team_id:
-        starter_task_indices["away"] = len(tasks)
-        tasks.append(
-            _timed("away_starter", get_starter_pitcher_stats_sync)(
-                normalized_away_pitcher,
-                away_team_id,
-            )
-        )
-
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    gather_elapsed = perf_counter() - gather_started
-
-    try:
-        timing_fields = " ".join(
-            f"{name}={duration:.3f}s" for name, duration in sorted(tool_timings.items())
-        )
-        logger.info(
-            "[CoachToolTiming] game_id=%s focus=%s wall=%.3fs %s",
-            game_id or "-",
-            ",".join(focus) if focus else "-",
-            gather_elapsed,
-            timing_fields,
-        )
-    except Exception:  # noqa: BLE001 — 로그 실패가 본 흐름을 막지 않게
-        logger.debug("CoachToolTiming log emission failed", exc_info=True)
-
-    tool_results = {
-        "home": {},
-        "away": {},
-        "matchup": {},
-        "clutch_moments": {},
-        "error": None,
-    }
-
-    # 홈팀 결과 처리
-    if isinstance(results[0], Exception):
-        tool_results["error"] = COACH_TOOL_FETCH_FAILED_CODE
-        tool_results["home"] = {"error": COACH_TOOL_FETCH_FAILED_CODE}
-    else:
-        tool_results["home"] = results[0]
-
-    # 원정팀 결과 처리
-    if away_team_id:
-        if isinstance(results[1], Exception):
-            tool_results["away"] = {"error": COACH_TOOL_FETCH_FAILED_CODE}
-        else:
-            tool_results["away"] = results[1]
-
-        # 상대 전적 처리
-        if "matchup" in focus:
-            if len(tasks) > 2 and isinstance(results[2], Exception):
-                tool_results["matchup"] = {"error": COACH_TOOL_FETCH_FAILED_CODE}
-            elif len(tasks) > 2:
-                tool_results["matchup"] = results[2]
-        clutch_index = 3 if "matchup" in focus else 2
-        if include_clutch and game_id:
-            if len(tasks) > clutch_index and isinstance(
-                results[clutch_index], Exception
-            ):
-                tool_results["clutch_moments"] = {"error": COACH_TOOL_FETCH_FAILED_CODE}
-            elif len(tasks) > clutch_index:
-                tool_results["clutch_moments"] = results[clutch_index]
-    elif include_clutch and game_id:
-        clutch_index = 1
-        if len(tasks) > clutch_index and isinstance(results[clutch_index], Exception):
-            tool_results["clutch_moments"] = {"error": COACH_TOOL_FETCH_FAILED_CODE}
-        elif len(tasks) > clutch_index:
-            tool_results["clutch_moments"] = results[clutch_index]
-
-    if starter_task_indices:
-        starter_matchup_payload: Dict[str, Any] = {}
-        for side_key, task_idx in starter_task_indices.items():
-            raw_starter = results[task_idx]
-            if isinstance(raw_starter, Exception):
-                logger.warning(
-                    "[CoachStarterStats] %s starter query failed (error_type=%s)",
-                    side_key,
-                    type(raw_starter).__name__,
-                )
-            elif isinstance(raw_starter, dict) and raw_starter.get("pitching_stats"):
-                starter_matchup_payload[side_key] = raw_starter
-        if starter_matchup_payload:
-            tool_results["starter_matchup"] = starter_matchup_payload
-
-    # Coach 페이로드 압축: 도구 결과 dict의 미사용 필드 제거 + top_n 절단
-    # 환경변수 COACH_PAYLOAD_COMPRESSION_ENABLED=0으로 옵트아웃 가능
-    if _coach_payload_compression_enabled():
-        try:
-            top_n = max(1, _coach_payload_top_n())
-            for team_key, team_id_value in (
-                ("home", home_team_id),
-                ("away", away_team_id),
-            ):
-                team_data = tool_results.get(team_key) or {}
-                # error-only dict는 그대로 유지 (압축할 데이터 없음)
-                if not team_data or list(team_data.keys()) == ["error"]:
-                    continue
-                if not isinstance(team_data, dict):
-                    continue
-                try:
-                    payload = CoachTeamPayload.from_team_data_dict(
-                        team_data,
-                        team_id=str(team_id_value or team_key),
-                        team_name_fallback=str(team_id_value or team_key),
-                        top_n=top_n,
-                        form_signals_top_n=1,
-                    )
-                    compressed = payload.to_factsheet_dict()
-                    # _dependency_degraded 플래그는 보존
-                    if team_data.get("_dependency_degraded"):
-                        compressed["_dependency_degraded"] = team_data[
-                            "_dependency_degraded"
-                        ]
-                        compressed["_dependency_degraded_reason"] = team_data.get(
-                            "_dependency_degraded_reason"
-                        )
-                    tool_results[team_key] = compressed
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "[CoachPayloadCompress] %s compression failed (error_type=%s) — keeping original",
-                        team_key,
-                        type(exc).__name__,
-                    )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[CoachPayloadCompress] compression skipped (error_type=%s)",
-                type(exc).__name__,
-            )
-
-    # 레거시 구조 호환성 유지 (단일 팀 분석 요청 시)
-    if not away_team_id:
-        tool_results["team_summary"] = tool_results["home"].get("summary", {})
-        tool_results["advanced_metrics"] = tool_results["home"].get("advanced", {})
-        tool_results["recent_form"] = tool_results["home"].get("recent", {})
-        tool_results["player_form_signals"] = tool_results["home"].get(
-            "player_form_signals", {}
-        )
-
-    return tool_results
-
-
-def _safe_float(value: Any, default: float = 0.0) -> float:
-    """None-safe float conversion for formatting."""
-    if value is None:
-        return default
-    try:
-        return float(value)
-    except (ValueError, TypeError):
-        return default
-
-
-def _remove_duplicate_json_start(text: str) -> str:
-    """
-    LLM 스트리밍 중 발생하는 JSON 시작 부분 중복을 제거합니다.
-
-    일부 LLM은 스트리밍 중 "content restart" 현상으로 동일한 필드를
-    두 번 출력하는 경우가 있습니다. 이 함수는 중복을 감지하고 제거합니다.
-
-    예시:
-        입력: '{"headline": "A",\\n"headline": "A", "sentiment": ...'
-        출력: '{"headline": "A", "sentiment": ...'
-
-    Args:
-        text: LLM의 원시 출력 텍스트
-
-    Returns:
-        중복이 제거된 텍스트
-    """
-    import re
-
-    if not text or "{" not in text:
-        return text
-
-    # headline 필드 패턴 찾기
-    headline_pattern = r'"headline"\s*:\s*"[^"]*"'
-    matches = list(re.finditer(headline_pattern, text))
-
-    if len(matches) < 2:
-        return text
-
-    # 두 개 이상의 headline 필드가 있으면 중복
-    first_match = matches[0]
-    second_match = matches[1]
-
-    # 두 headline 값이 동일한지 확인
-    first_value = text[first_match.start() : first_match.end()]
-    second_value = text[second_match.start() : second_match.end()]
-
-    if first_value == second_value:
-        # 중복 발견 - 두 번째 headline 이후 내용만 유지
-        logger.warning(
-            "[Coach] Duplicate JSON start detected, removing first occurrence"
-        )
-
-        # { + 두 번째 headline부터의 내용
-        brace_pos = text.index("{")
-        clean_text = text[brace_pos : brace_pos + 1]  # '{'
-
-        # 두 번째 headline 이후 내용
-        after_second = text[second_match.start() :]
-        clean_text += after_second
-
-        return clean_text
-
-    return text
-
-
-def _build_coach_dynamic_prompt(
-    *,
-    question: str,
-    context: str,
-    focus_section_requirements: str,
-) -> str:
-    return COACH_PROMPT_V2_DYNAMIC_TEMPLATE.format(
-        question=question,
-        context=context,
-        focus_section_requirements=focus_section_requirements,
-    )
-
-
-def _build_coach_retry_dynamic_prompt(
-    *,
-    question: str,
-    context: str,
-    focus_section_requirements: str,
-    previous_response: str,
-    failure_reasons: List[str],
-) -> str:
-    dynamic = _build_coach_dynamic_prompt(
-        question=question,
-        context=context,
-        focus_section_requirements=focus_section_requirements,
-    )
-    reason_text = (
-        ", ".join(failure_reasons[:4]) if failure_reasons else "근거 검증 실패"
-    )
-    previous_excerpt = previous_response.strip()[:900]
-    return (
-        f"{dynamic}\n\n"
-        "## 재작성 지시\n"
-        f"- 직전 응답은 다음 사유로 폐기되었습니다: {reason_text}\n"
-        "- FACT SHEET에 없는 선수명, 숫자, 시리즈 맥락은 절대 넣지 마세요.\n"
-        "- `analysis.verdict`와 `analysis.why_it_matters`를 반드시 채우고, 숫자와 경기 운영 의미를 직접 연결하세요.\n"
-        "- `analysis.verdict`, `analysis.swing_factors`, `coach_note`에 같은 문장이나 상투 표현을 반복하지 마세요.\n"
-        "- 단순 지표 나열 대신 어떤 지표가 왜 승부처인지 판단 문장으로 정리하세요.\n"
-        "- 아래 이전 응답의 잘못된 표현은 반복하지 말고, 필요한 사실만 남겨 새 JSON을 작성하세요.\n"
-        f"### 직전 응답\n{previous_excerpt}"
-    )
-
-
-def _build_coach_retry_prompt(
-    *,
-    question: str,
-    context: str,
-    focus_section_requirements: str,
-    previous_response: str,
-    failure_reasons: List[str],
-) -> str:
-    dynamic_with_retry = _build_coach_retry_dynamic_prompt(
-        question=question,
-        context=context,
-        focus_section_requirements=focus_section_requirements,
-        previous_response=previous_response,
-        failure_reasons=failure_reasons,
-    )
-    return COACH_PROMPT_V2_STATIC + dynamic_with_retry
-
-
-def _build_coach_llm_messages(
-    static_text: str,
-    dynamic_text: str,
-) -> List[Dict[str, Any]]:
-    """Construct OpenRouter messages, applying cache_control on the static
-    prefix when enabled and the static chunk is long enough to be worth caching.
-
-    The concatenation of the returned blocks is byte-identical to
-    ``static_text + dynamic_text``; upstream providers that don't support
-    ``cache_control`` simply ignore the marker.
-    """
-    if (
-        _coach_prompt_cache_enabled()
-        and len(static_text) >= _coach_prompt_cache_min_static_chars()
-    ):
-        return [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": static_text,
-                        "cache_control": {"type": "ephemeral"},
-                    },
-                    {"type": "text", "text": dynamic_text},
-                ],
-            }
-        ]
-    return [{"role": "user", "content": static_text + dynamic_text}]
-
-
-def _format_team_stats(team_data: Dict[str, Any], team_role: str = "Home") -> str:
-    """단일 팀 통계 포맷팅 헬퍼"""
-    parts = []
-
-    summary = team_data.get("summary", {})
-    advanced = team_data.get("advanced", {})
-    team_name = summary.get("team_name", "Unknown")
-
-    parts.append(f"### [{team_role}] {team_name}")
-
-    # 핵심 지표
-    if advanced.get("metrics"):
-        batting = advanced["metrics"].get("batting", {})
-        pitching = advanced["metrics"].get("pitching", {})
-        rankings = advanced.get("rankings", {})
-
-        parts.append("| 지표 | 수치 | 순위 |")
-        parts.append("|------|------|------|")
-        if batting.get("ops"):
-            parts.append(
-                f"| OPS | {_safe_float(batting['ops']):.3f} | {rankings.get('batting_ops', '-')}|"
-            )
-        if pitching.get("avg_era"):
-            parts.append(
-                f"| ERA | {_safe_float(pitching['avg_era']):.2f} | {pitching.get('era_rank', '-')}|"
-            )
-        parts.append("")
-
-    # 불펜
-    fatigue = advanced.get("fatigue_index", {})
-    if fatigue:
-        bullpen_share = fatigue.get("bullpen_share")
-        bullpen_load_rank = fatigue.get("bullpen_load_rank")
-        parts.append(
-            f"- **불펜 비중**: {bullpen_share if bullpen_share not in (None, '') else '-'}"
-        )
-        parts.append(
-            f"- **피로도 순위**: {bullpen_load_rank if bullpen_load_rank not in (None, '') else '-'}"
-        )
-        parts.append("")
-
-    # 주요 선수 (간략화)
-    top_batters = summary.get("top_batters", [])[:3]
-    if top_batters:
-        parts.append("**주요 타자**:")
-        for b in top_batters:
-            parts.append(
-                f"- {b['player_name']}: OPS {_safe_float(b.get('ops')):.3f}, {b.get('home_runs')}HR"
-            )
-
-    top_pitchers = summary.get("top_pitchers", [])[:3]
-    if top_pitchers:
-        parts.append("**주요 투수**:")
-        for p in top_pitchers:
-            parts.append(
-                f"- {p['player_name']}: ERA {_safe_float(p.get('era')):.2f}, {p.get('wins')}승"
-            )
-
-    form_signals = team_data.get("player_form_signals", {})
-    if form_signals and form_signals.get("found"):
-        parts.append("**핵심 폼 진단**:")
-        for signal in (
-            form_signals.get("batters", [])[:1] + form_signals.get("pitchers", [])[:1]
-        ):
-            player_name = signal.get("player_name", "선수 미상")
-            form_score = signal.get("form_score")
-            score_text = (
-                f"{float(form_score):.1f}"
-                if isinstance(form_score, (int, float))
-                else "데이터 부족"
-            )
-            parts.append(
-                f"- {player_name}: {_form_status_label(signal.get('form_status'))} ({score_text})"
-            )
-
-    # 최근 폼 — DB schema: summary={wins,losses,draws,run_diff}, games=[{result:"Win"/"Loss"/"Draw", score:"5:3", run_diff, date, opponent}]
-    recent = team_data.get("recent", {})
-    if recent and recent.get("found"):
-        parts.append("**최근 경기 흐름**:")
-        r_summary = recent.get("summary", {})
-        r_games = recent.get("games", [])
-        wins = r_summary.get("wins", 0)
-        losses = r_summary.get("losses", 0)
-        draws = r_summary.get("draws", 0)
-        parts.append(
-            f"- 최근 {len(r_games)}경기: {wins}승 {losses}패{f' {draws}무' if draws else ''}"
-        )
-        run_diff = r_summary.get("run_diff")
-        if run_diff is not None:
-            parts.append(f"- 득실 마진: {'+' if run_diff >= 0 else ''}{run_diff}")
-        win_rate = r_summary.get("win_rate")
-        if win_rate is not None:
-            parts.append(f"- 승률: {win_rate:.3f}")
-        parts.append("")
-
-    parts.append("")
-    return "\n".join(parts)
-
-
-def _format_coach_context(
-    tool_results: Dict[str, Any],
-    focus: List[str],
-    game_context: Optional[str] = None,
-    league_context: Optional[Dict[str, Any]] = None,
-    is_historical_completed_review: bool = False,
-) -> str:
-    """
-    Coach 전용 컨텍스트를 포맷합니다.
-    듀얼 팀 데이터 지원.
-    """
-    parts = []
-
-    # 1. 리그/경기 컨텍스트
-    if league_context:
-        season = league_context.get("season_year") or league_context.get("season")
-        league_type = league_context.get("league_type")
-        parts.append(f"## 🏟️ {season} 시즌 컨텍스트")
-
-        if league_type == "POST":
-            parts.append(
-                f"**{league_context.get('round')} {league_context.get('game_no')}차전**"
-            )
-        else:
-            home = league_context.get("home", {})
-            away = league_context.get("away", {})
-            parts.append(
-                f"- **Home**: {home.get('rank')}위 ({home.get('gamesBehind')} GB)"
-            )
-            parts.append(
-                f"- **Away**: {away.get('rank')}위 ({away.get('gamesBehind')} GB)"
-            )
-        parts.append("")
-
-    # 2. 경기 별 모드 안내
-    if game_context:
-        parts.append("## ⚠️ 특정 경기 분석 모드")
-        parts.append(f"**분석 대상**: {game_context}")
-        parts.append("")
-
-    # 3. 팀별 데이터
-    if is_historical_completed_review and _has_season_cumulative_team_metrics(
-        tool_results
-    ):
-        parts.append("### ⏱️ 지표 기준 시점 안내")
-        parts.append(f"- {_HISTORICAL_SEASON_METRICS_CAVEAT}")
-        parts.append("")
-
-    if tool_results.get("home"):
-        parts.append(_format_team_stats(tool_results["home"], "Home"))
-
-    if tool_results.get("away"):
-        parts.append(_format_team_stats(tool_results["away"], "Away"))
-
-    # 4. 상대 전적
-    matchup = tool_results.get("matchup", {})
-    if matchup and matchup.get("games"):
-        parts.append("### ⚔️ 맞대결 전적")
-        summary = matchup.get("summary", {})
-        t1 = matchup.get("team1", "팀1")
-        t2 = matchup.get("team2", "팀2")
-        if _matchup_is_partial(matchup):
-            parts.append("- DB 이력 부족으로 시리즈 스코어 축약 표시")
-        else:
-            parts.append(
-                f"- {t1} {summary.get('team1_wins', 0)}승 / "
-                f"{t2} {summary.get('team2_wins', 0)}승 / "
-                f"{summary.get('draws', 0)}무"
-            )
-        parts.append("| 날짜 | 스코어 | 결과 |")
-        parts.append("|------|--------|------|")
-        for g in matchup.get("games", [])[:3]:
-            game_date = g.get("game_date", "")
-            if hasattr(game_date, "strftime"):
-                game_date = game_date.strftime("%Y-%m-%d")
-            score = f"{g.get('home_score', 0)}:{g.get('away_score', 0)}"
-            result_val = g.get("game_result", "")
-            parts.append(f"| {game_date} | {score} | {result_val} |")
-        parts.append("")
-
-    starter_matchup = tool_results.get("starter_matchup")
-    if isinstance(starter_matchup, dict):
-        starter_lines: List[str] = []
-        for side_key, side_label in (("away", "원정"), ("home", "홈")):
-            side_entry = starter_matchup.get(side_key)
-            if not isinstance(side_entry, dict):
-                continue
-            formatted = _format_starter_pitcher_stats_summary(
-                side_label,
-                str(side_entry.get("player_name") or ""),
-                side_entry.get("pitching_stats"),
-            )
-            if formatted:
-                starter_lines.append(f"- {formatted}")
-        if starter_lines:
-            parts.append("### ⚾ 예고 선발 투수 시즌 기록")
-            parts.extend(starter_lines)
-            parts.append("")
-
-    clutch_moments = _clutch_moments(tool_results)
-    if clutch_moments:
-        parts.append("### 🎯 클러치/WPA")
-        for moment in clutch_moments[:3]:
-            parts.append(f"- {_format_clutch_fact(moment)}")
-        parts.append("")
-
-    return "\n".join(parts)
 
 
 AnalyzeRequest = CoachAnalyzeRequest
