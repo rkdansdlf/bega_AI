@@ -12,7 +12,7 @@ import json
 import asyncio
 import socket
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import field
 from time import perf_counter
 from datetime import date as date_cls, time as dt_time, timedelta
 from typing import (
@@ -70,7 +70,6 @@ from ..observability.metrics import (
     AI_COACH_DYNAMIC_PROMPT_CHARS,
     AI_COACH_LLM_SKIP_TOTAL,
     AI_COACH_PAYLOAD_COMPRESSION_TOTAL,
-    AI_COACH_REQUEST_TOTAL,
 )
 from ..streaming.versioned_sse import (
     negotiate_event_version,
@@ -189,7 +188,6 @@ from ..coach.evidence_assessment import (
     COACH_EVIDENCE_WEIGHTS,
     COACH_GROUNDED_MIN_SCORE,
     COACH_GROUNDING_HARD_FAILURE_REASONS,
-    COACH_META_DATA_QUALITIES,
     COACH_PARTIAL_MIN_SCORE,
     COACH_STARTER_ANNOUNCEMENT_PENDING_CODE,
     KBO_STARTER_ANNOUNCEMENT_HOUR,
@@ -203,15 +201,12 @@ from ..coach.evidence_assessment import (
     _has_balanced_tool_coverage,
     _has_game_row_context,
     _is_completed_review,
-    _is_completed_review_bucket,
-    _is_scheduled_partial_context,
     _is_starter_announcement_pending,
     _normalize_analysis_type,
     _normalize_game_status_bucket,
     _normalize_raw_game_status,
     _parse_game_date_for_announcement,
     _starter_announcement_due_at_kst,
-    _starter_missing_reason_present,
     assess_game_evidence,
 )
 from ..coach.evidence_collector import (
@@ -489,25 +484,49 @@ from ..coach.cache_orchestrator import (  # noqa: F401 - re-exported
     _generate_auto_brief_cache_background,
     cancel_auto_brief_background_tasks,
 )
+from ..coach.llm_policy import (  # noqa: F401 - re-exported
+    COACH_SCHEDULED_PARTIAL_MANUAL_MAX_TOKENS,
+    COACH_SCHEDULED_PARTIAL_MANUAL_IDLE_TIMEOUT_SECONDS,
+    COACH_SCHEDULED_PARTIAL_MANUAL_TOTAL_TIMEOUT_SECONDS,
+    COACH_SCHEDULED_PARTIAL_MANUAL_REQUEST_TIMEOUT_SECONDS,
+    COACH_SCHEDULED_PARTIAL_MANUAL_EMPTY_CHUNK_RETRIES,
+    COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_MAX_TOKENS,
+    COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_IDLE_TIMEOUT_SECONDS,
+    COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_TOTAL_TIMEOUT_SECONDS,
+    COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_REQUEST_TIMEOUT_SECONDS,
+    COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_FIRST_CHUNK_TIMEOUT_SECONDS,
+    COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_EMPTY_CHUNK_RETRIES,
+    COACH_COMPLETED_MANUAL_MAX_TOKENS,
+    COACH_COMPLETED_MANUAL_IDLE_TIMEOUT_SECONDS,
+    COACH_COMPLETED_MANUAL_TOTAL_TIMEOUT_SECONDS,
+    COACH_COMPLETED_MANUAL_REQUEST_TIMEOUT_SECONDS,
+    COACH_COMPLETED_MANUAL_EMPTY_CHUNK_RETRIES,
+    _coach_stream_preview_enabled,
+    _coach_fast_path_manual_recent_form_enabled,
+    _coach_llm_completed_manual_review_enabled,
+    _is_manual_recent_form_fast_path_eligible,
+    _is_scheduled_partial_manual_request,
+    _is_scheduled_half_confirmed_manual_request,
+    _is_completed_manual_review_request,
+    _resolve_coach_llm_attempt_limit,
+    _resolve_coach_llm_max_tokens,
+    _resolve_coach_llm_idle_timeout_seconds,
+    _resolve_coach_llm_request_timeout_seconds,
+    _resolve_coach_llm_total_timeout_seconds,
+    _resolve_coach_llm_first_chunk_timeout_seconds,
+    _resolve_coach_empty_chunk_retry_limit,
+)
+from ..coach.telemetry import (  # noqa: F401 - re-exported
+    _CoachLatencyTracker,
+    _ensure_stream_meta_contract,
+    _emit_coach_latency_summary,
+    _resolve_llm_skip_reason,
+    _default_generation_mode_for_request_mode,
+    _emit_coach_failure_outcome,
+    _coach_public_error_payload,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _coach_stream_preview_enabled() -> bool:
-    return _read_flag_env("COACH_STREAM_PREVIEW_ENABLED", "0")
-
-
-def _coach_fast_path_manual_recent_form_enabled() -> bool:
-    return _read_flag_env("COACH_FAST_PATH_MANUAL_RECENT_FORM", "0")
-
-
-def _coach_llm_completed_manual_review_enabled() -> bool:
-    """종료 경기(COMPLETED) manual_detail 요청에서 팩트시트 기반 LLM 리뷰를 허용할지.
-
-    기본 비활성화(0, 기존 결정론적 단락 유지). ``COACH_LLM_COMPLETED_MANUAL_REVIEW_ENABLED=1``로
-    활성화하면 균형 커버리지·최소 팩트 수·팩트시트 검증 가드를 통과하는 경우에 한해 LLM 리뷰를 생성합니다.
-    """
-    return _read_flag_env("COACH_LLM_COMPLETED_MANUAL_REVIEW_ENABLED", "0")
 
 
 MAX_COACH_FOCUS_ITEMS = 6
@@ -518,22 +537,6 @@ COACH_STREAM_PREVIEW_ENABLED = _coach_stream_preview_enabled()
 COACH_PROMPT_CACHE_ENABLED = _coach_prompt_cache_enabled()
 COACH_PROMPT_CACHE_MIN_STATIC_CHARS = _coach_prompt_cache_min_static_chars()
 COACH_FAST_PATH_MANUAL_RECENT_FORM = _coach_fast_path_manual_recent_form_enabled()
-COACH_SCHEDULED_PARTIAL_MANUAL_MAX_TOKENS = 1200
-COACH_SCHEDULED_PARTIAL_MANUAL_IDLE_TIMEOUT_SECONDS = 35.0
-COACH_SCHEDULED_PARTIAL_MANUAL_TOTAL_TIMEOUT_SECONDS = 45.0
-COACH_SCHEDULED_PARTIAL_MANUAL_REQUEST_TIMEOUT_SECONDS = 45.0
-COACH_SCHEDULED_PARTIAL_MANUAL_EMPTY_CHUNK_RETRIES = 0
-COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_MAX_TOKENS = 900
-COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_IDLE_TIMEOUT_SECONDS = 15.0
-COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_TOTAL_TIMEOUT_SECONDS = 18.0
-COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_REQUEST_TIMEOUT_SECONDS = 18.0
-COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_FIRST_CHUNK_TIMEOUT_SECONDS = 8.0
-COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_EMPTY_CHUNK_RETRIES = 0
-COACH_COMPLETED_MANUAL_MAX_TOKENS = 1400
-COACH_COMPLETED_MANUAL_IDLE_TIMEOUT_SECONDS = 18.0
-COACH_COMPLETED_MANUAL_TOTAL_TIMEOUT_SECONDS = 24.0
-COACH_COMPLETED_MANUAL_REQUEST_TIMEOUT_SECONDS = 24.0
-COACH_COMPLETED_MANUAL_EMPTY_CHUNK_RETRIES = 0
 COACH_INTERNAL_ERROR_MESSAGE = (
     "분석 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
 )
@@ -547,530 +550,6 @@ COACH_MIN_LLM_FACT_COUNT = 2
 # sanitize 로도 못 고친 환각성 grounding 실패 → deterministic fallback 시
 # "grounded(실데이터 기반)" 배지는 과신이므로 data_quality 를 한 단계 강등한다.
 # (*_sanitized 변형은 근거 내로 정리된 것이므로 강등 대상에서 제외)
-
-
-def _resolve_llm_skip_reason(
-    *,
-    request_mode: str,
-    generation_mode: Optional[str],
-    cache_state: Optional[str],
-    cached: bool,
-    in_progress: bool,
-    manual_data_required: bool,
-) -> Optional[str]:
-    if manual_data_required:
-        return "manual_data_required"
-    if cached:
-        return "cache_hit"
-
-    normalized_cache_state = str(cache_state or "").strip().upper()
-    if in_progress or normalized_cache_state == "PENDING_WAIT":
-        return "pending_wait"
-    if normalized_cache_state == "FAILED_RETRY_WAIT":
-        return "failed_retry_wait"
-    if normalized_cache_state == "FAILED_LOCKED":
-        return "failed_locked"
-    if generation_mode == "llm_manual":
-        return None
-    if request_mode == COACH_REQUEST_MODE_AUTO:
-        return "auto_brief_deterministic"
-    if generation_mode in {
-        "evidence_fallback",
-        "deterministic_preview",
-        "deterministic_review",
-        "deterministic_auto",
-    }:
-        return "deterministic_short_circuit"
-    return None
-
-
-def _default_generation_mode_for_request_mode(
-    *,
-    request_mode: str,
-    analysis_type: Optional[str] = None,
-    generation_mode: Optional[str] = None,
-    cache_state: Optional[str] = None,
-    validation_status: Optional[str] = None,
-) -> str:
-    normalized_generation_mode = str(generation_mode or "").strip()
-    if normalized_generation_mode in COACH_META_GENERATION_MODES:
-        return normalized_generation_mode
-
-    if request_mode == COACH_REQUEST_MODE_AUTO:
-        normalized_cache_state = str(cache_state or "").strip().upper()
-        normalized_validation_status = str(validation_status or "").strip().lower()
-        if (
-            normalized_validation_status == "success"
-            and normalized_cache_state
-            not in {
-                "FAILED_LOCKED",
-                "FAILED_RETRY_WAIT",
-                "PENDING_WAIT",
-            }
-        ):
-            return _generation_mode_for_analysis_type(
-                analysis_type=analysis_type or COACH_ANALYSIS_TYPE_PREVIEW,
-                request_mode=request_mode,
-            )
-        return "evidence_fallback"
-
-    return "evidence_fallback"
-
-
-def _ensure_stream_meta_contract(payload: Dict[str, Any]) -> Dict[str, Any]:
-    normalized = dict(payload)
-    request_mode = str(normalized.get("request_mode") or "").strip()
-    if request_mode != COACH_REQUEST_MODE_AUTO:
-        return normalized
-
-    normalized["analysis_type"] = (
-        _normalize_analysis_type(normalized.get("analysis_type"))
-        or COACH_ANALYSIS_TYPE_PREVIEW
-    )
-    normalized["generation_mode"] = _default_generation_mode_for_request_mode(
-        request_mode=request_mode,
-        analysis_type=normalized.get("analysis_type"),
-        generation_mode=normalized.get("generation_mode"),
-        cache_state=normalized.get("cache_state"),
-        validation_status=normalized.get("validation_status"),
-    )
-    data_quality = str(normalized.get("data_quality") or "").strip()
-    normalized["data_quality"] = (
-        data_quality if data_quality in COACH_META_DATA_QUALITIES else "partial"
-    )
-    normalized["cache_state"] = (
-        str(normalized.get("cache_state") or "MISS_GENERATE").strip().upper()
-    )
-    normalized["cached"] = bool(normalized.get("cached"))
-    normalized["in_progress"] = bool(normalized.get("in_progress"))
-    normalized["used_evidence"] = list(normalized.get("used_evidence") or [])
-    normalized["grounding_warnings"] = list(normalized.get("grounding_warnings") or [])
-    normalized["grounding_reasons"] = _normalize_grounding_reasons(
-        list(normalized.get("grounding_reasons") or [])
-    )
-    normalized["supported_fact_count"] = max(
-        0, int(normalized.get("supported_fact_count") or 0)
-    )
-    raw_prob = normalized.get("win_probability_home")
-    if isinstance(raw_prob, (int, float)) and 0.0 <= float(raw_prob) <= 1.0:
-        normalized["win_probability_home"] = round(float(raw_prob), 3)
-    else:
-        normalized.pop("win_probability_home", None)
-    return normalized
-
-
-@dataclass
-class _CoachLatencyTracker:
-    """Lightweight per-request timing aggregator for the coach analyze path.
-
-    Collects monotonic timestamps at key phases (request start, tool fetch,
-    first preview chunk, LLM, grounding) and emits one machine-parseable
-    ``coach_latency`` log line on completion. No Prometheus dependency; log
-    aggregators can derive histograms from the structured fields.
-    """
-
-    request_started: float
-    first_preview_at: Optional[float] = None
-    tool_fetch_started_at: Optional[float] = None
-    tool_fetch_completed_at: Optional[float] = None
-    llm_started_at: Optional[float] = None
-    llm_completed_at: Optional[float] = None
-    grounding_started_at: Optional[float] = None
-    grounding_completed_at: Optional[float] = None
-
-    def mark_first_preview(self) -> None:
-        if self.first_preview_at is None:
-            self.first_preview_at = perf_counter()
-
-    def mark_tool_fetch_start(self) -> None:
-        self.tool_fetch_started_at = perf_counter()
-
-    def mark_tool_fetch_complete(self) -> None:
-        self.tool_fetch_completed_at = perf_counter()
-
-    def mark_llm_start(self) -> None:
-        if self.llm_started_at is None:
-            self.llm_started_at = perf_counter()
-
-    def mark_llm_complete(self) -> None:
-        self.llm_completed_at = perf_counter()
-
-    def mark_grounding_start(self) -> None:
-        if self.grounding_started_at is None:
-            self.grounding_started_at = perf_counter()
-
-    def mark_grounding_complete(self) -> None:
-        self.grounding_completed_at = perf_counter()
-
-    @staticmethod
-    def _delta(start: Optional[float], end: Optional[float]) -> Optional[float]:
-        if start is None or end is None:
-            return None
-        return max(0.0, end - start)
-
-    def build_summary(
-        self,
-        *,
-        cache_state: Optional[str],
-        request_mode: Optional[str],
-        game_status_bucket: Optional[str],
-        generation_mode: Optional[str],
-        fast_path: bool,
-        preview_enabled: bool,
-        cache_enabled: bool,
-    ) -> Dict[str, Any]:
-        now = perf_counter()
-        return {
-            "coach_total_seconds": round(now - self.request_started, 4),
-            "coach_ttfb_seconds": (
-                round(self.first_preview_at - self.request_started, 4)
-                if self.first_preview_at is not None
-                else None
-            ),
-            "coach_tool_fetch_seconds": self._round(
-                self._delta(self.tool_fetch_started_at, self.tool_fetch_completed_at)
-            ),
-            "coach_llm_seconds": self._round(
-                self._delta(self.llm_started_at, self.llm_completed_at)
-            ),
-            "coach_grounding_seconds": self._round(
-                self._delta(self.grounding_started_at, self.grounding_completed_at)
-            ),
-            "cache_state": cache_state,
-            "request_mode": request_mode,
-            "game_status_bucket": game_status_bucket,
-            "generation_mode": generation_mode,
-            "fast_path": bool(fast_path),
-            "preview_enabled": bool(preview_enabled),
-            "cache_enabled": bool(cache_enabled),
-        }
-
-    @staticmethod
-    def _round(value: Optional[float]) -> Optional[float]:
-        return None if value is None else round(value, 4)
-
-
-def _emit_coach_latency_summary(
-    logger_ref: Any,
-    *,
-    tracker: _CoachLatencyTracker,
-    cache_key: Optional[str],
-    game_id: Any,
-    cache_state: Optional[str],
-    request_mode: Optional[str],
-    game_status_bucket: Optional[str],
-    generation_mode: Optional[str],
-    fast_path: bool,
-    preview_enabled: bool,
-    cache_enabled: bool,
-) -> None:
-    summary = tracker.build_summary(
-        cache_state=cache_state,
-        request_mode=request_mode,
-        game_status_bucket=game_status_bucket,
-        generation_mode=generation_mode,
-        fast_path=fast_path,
-        preview_enabled=preview_enabled,
-        cache_enabled=cache_enabled,
-    )
-    logger_ref.info(
-        "[CoachLatency] game_id=%s cache_key=%s %s",
-        game_id,
-        cache_key,
-        " ".join(f"{k}={v}" for k, v in summary.items()),
-    )
-    # Coach 요청 outcome 메트릭 (cache_state x request_mode 분포)
-    try:
-        AI_COACH_REQUEST_TOTAL.labels(
-            cache_state=str(cache_state or "unknown"),
-            mode=str(request_mode or "unknown"),
-        ).inc()
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _emit_coach_failure_outcome(
-    logger_ref: Any,
-    *,
-    tracker: _CoachLatencyTracker,
-    cache_key: Optional[str],
-    game_id: Any,
-    request_mode: Optional[str],
-    game_status_bucket: Optional[str],
-    retryable_failure: bool,
-    preview_enabled: bool,
-    cache_enabled: bool,
-    fast_path: bool = True,
-) -> str:
-    failure_cache_state = "FAILED_RETRY_WAIT" if retryable_failure else "FAILED_LOCKED"
-    _emit_coach_latency_summary(
-        logger_ref,
-        tracker=tracker,
-        cache_key=cache_key,
-        game_id=game_id,
-        cache_state=failure_cache_state,
-        request_mode=request_mode,
-        game_status_bucket=game_status_bucket,
-        generation_mode="evidence_fallback",
-        fast_path=fast_path,
-        preview_enabled=preview_enabled,
-        cache_enabled=cache_enabled,
-    )
-    return failure_cache_state
-
-
-def _is_manual_recent_form_fast_path_eligible(
-    request_mode: str,
-    resolved_focus: Optional[List[str]],
-) -> bool:
-    """True when `manual_detail` request resolves to exactly ``recent_form``.
-
-    Gated behind ``COACH_FAST_PATH_MANUAL_RECENT_FORM``. The deterministic
-    composer already covers ``recent_form`` output; skipping the LLM here
-    saves the entire generation round-trip.
-    """
-    if not _coach_fast_path_manual_recent_form_enabled():
-        return False
-    if request_mode != COACH_REQUEST_MODE_MANUAL:
-        return False
-    focus = list(resolved_focus or [])
-    return focus == ["recent_form"]
-
-
-def _is_scheduled_partial_manual_request(
-    request_mode: str,
-    *,
-    game_status_bucket: str,
-    grounding_reasons: Optional[List[str]] = None,
-) -> bool:
-    if request_mode != COACH_REQUEST_MODE_MANUAL:
-        return False
-    return _is_scheduled_partial_context(
-        game_status_bucket,
-        list(grounding_reasons or []),
-    )
-
-
-def _is_scheduled_half_confirmed_manual_request(
-    request_mode: str,
-    *,
-    game_status_bucket: str,
-    grounding_reasons: Optional[List[str]] = None,
-) -> bool:
-    if not _is_scheduled_partial_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return False
-    reasons = set(grounding_reasons or [])
-    has_missing_starters = _starter_missing_reason_present(list(reasons))
-    has_missing_lineups = "missing_lineups" in reasons
-    return has_missing_starters ^ has_missing_lineups
-
-
-def _is_completed_manual_review_request(
-    request_mode: str,
-    *,
-    game_status_bucket: str,
-) -> bool:
-    return request_mode == COACH_REQUEST_MODE_MANUAL and _is_completed_review_bucket(
-        game_status_bucket
-    )
-
-
-def _resolve_coach_llm_attempt_limit(
-    request_mode: str,
-    *,
-    game_status_bucket: str = "UNKNOWN",
-    grounding_reasons: Optional[List[str]] = None,
-) -> int:
-    if request_mode == COACH_REQUEST_MODE_AUTO:
-        return 1
-    if _is_scheduled_partial_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return 1
-    if _is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-    ):
-        return 1
-    return 2
-
-
-def _resolve_coach_llm_max_tokens(
-    default_max_tokens: int,
-    *,
-    request_mode: str,
-    game_status_bucket: str,
-    grounding_reasons: Optional[List[str]] = None,
-) -> int:
-    effective = max(256, int(default_max_tokens))
-    if _is_scheduled_half_confirmed_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return min(effective, COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_MAX_TOKENS)
-    if _is_scheduled_partial_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return min(effective, COACH_SCHEDULED_PARTIAL_MANUAL_MAX_TOKENS)
-    if _is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-    ):
-        return min(effective, COACH_COMPLETED_MANUAL_MAX_TOKENS)
-    return effective
-
-
-def _resolve_coach_llm_idle_timeout_seconds(
-    default_timeout_seconds: float,
-    *,
-    request_mode: str,
-    game_status_bucket: str,
-    grounding_reasons: Optional[List[str]] = None,
-) -> float:
-    base_timeout = max(
-        COACH_LLM_STATUS_HEARTBEAT_SECONDS + 1.0,
-        float(default_timeout_seconds),
-    )
-    if _is_scheduled_half_confirmed_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return min(
-            base_timeout, COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_IDLE_TIMEOUT_SECONDS
-        )
-    if _is_scheduled_partial_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return min(base_timeout, COACH_SCHEDULED_PARTIAL_MANUAL_IDLE_TIMEOUT_SECONDS)
-    if _is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-    ):
-        return min(base_timeout, COACH_COMPLETED_MANUAL_IDLE_TIMEOUT_SECONDS)
-    return base_timeout
-
-
-def _resolve_coach_llm_request_timeout_seconds(
-    *,
-    request_mode: str,
-    game_status_bucket: str,
-    grounding_reasons: Optional[List[str]] = None,
-) -> float:
-    if _is_scheduled_half_confirmed_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_REQUEST_TIMEOUT_SECONDS
-    if _is_scheduled_partial_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return COACH_SCHEDULED_PARTIAL_MANUAL_REQUEST_TIMEOUT_SECONDS
-    if _is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-    ):
-        return COACH_COMPLETED_MANUAL_REQUEST_TIMEOUT_SECONDS
-    return 120.0
-
-
-def _resolve_coach_llm_total_timeout_seconds(
-    *,
-    request_mode: str,
-    game_status_bucket: str,
-    grounding_reasons: Optional[List[str]] = None,
-) -> Optional[float]:
-    if _is_scheduled_half_confirmed_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_TOTAL_TIMEOUT_SECONDS
-    if _is_scheduled_partial_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return COACH_SCHEDULED_PARTIAL_MANUAL_TOTAL_TIMEOUT_SECONDS
-    if _is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-    ):
-        return COACH_COMPLETED_MANUAL_TOTAL_TIMEOUT_SECONDS
-    return None
-
-
-def _resolve_coach_llm_first_chunk_timeout_seconds(
-    *,
-    request_mode: str,
-    game_status_bucket: str,
-    grounding_reasons: Optional[List[str]] = None,
-) -> Optional[float]:
-    if _is_scheduled_half_confirmed_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_FIRST_CHUNK_TIMEOUT_SECONDS
-    return None
-
-
-def _resolve_coach_empty_chunk_retry_limit(
-    *,
-    request_mode: str,
-    game_status_bucket: str,
-    grounding_reasons: Optional[List[str]] = None,
-) -> int:
-    if _is_scheduled_half_confirmed_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return COACH_SCHEDULED_HALF_CONFIRMED_MANUAL_EMPTY_CHUNK_RETRIES
-    if _is_scheduled_partial_manual_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-        grounding_reasons=grounding_reasons,
-    ):
-        return COACH_SCHEDULED_PARTIAL_MANUAL_EMPTY_CHUNK_RETRIES
-    if _is_completed_manual_review_request(
-        request_mode,
-        game_status_bucket=game_status_bucket,
-    ):
-        return COACH_COMPLETED_MANUAL_EMPTY_CHUNK_RETRIES
-    return -1
-
-
-def _coach_public_error_payload(
-    code: str = COACH_INTERNAL_ERROR_CODE,
-    *,
-    retryable: bool = False,
-) -> Dict[str, Any]:
-    normalized = _sanitize_cache_error_code(code)
-    message = (
-        COACH_INTERNAL_ERROR_MESSAGE
-        if normalized == COACH_INTERNAL_ERROR_CODE
-        else _cache_error_message_for_user(normalized)
-    )
-    return {
-        "code": normalized,
-        "message": message,
-        "retryable": retryable,
-    }
 
 
 router = APIRouter(prefix="/coach", tags=["coach"])
