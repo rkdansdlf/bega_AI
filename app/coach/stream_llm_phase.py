@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass
 import json
 from time import perf_counter
@@ -356,45 +357,7 @@ async def _stream_coach_llm_phase(
                 },
             )
             if llm_total_timeout_seconds is None:
-                async for llm_event in llm_event_stream:
-                    if llm_event.get("type") == "status":
-                        status_label = llm_event.get("status")
-                        if status_label:
-                            yield {
-                                "event": "status",
-                                "data": json.dumps(
-                                    {"status": str(status_label)},
-                                    ensure_ascii=False,
-                                ),
-                            }
-                        else:
-                            yield {
-                                "event": "status",
-                                "data": json.dumps(
-                                    {
-                                        "message": llm_event.get("message")
-                                        or "AI 코치가 근거를 정리하는 중입니다..."
-                                    },
-                                    ensure_ascii=False,
-                                ),
-                            }
-                        continue
-                    chunk_text = str(llm_event.get("chunk") or "")
-                    response_chunks.append(chunk_text)
-                    if _coach_stream_preview_enabled() and chunk_text:
-                        latency_tracker.mark_first_preview()
-                        yield {
-                            "event": "preview_chunk",
-                            "data": json.dumps(
-                                {
-                                    "text": chunk_text,
-                                    "attempt": attempt,
-                                },
-                                ensure_ascii=False,
-                            ),
-                        }
-            else:
-                async with asyncio.timeout(llm_total_timeout_seconds):
+                async with contextlib.aclosing(llm_event_stream):
                     async for llm_event in llm_event_stream:
                         if llm_event.get("type") == "status":
                             status_label = llm_event.get("status")
@@ -432,6 +395,46 @@ async def _stream_coach_llm_phase(
                                     ensure_ascii=False,
                                 ),
                             }
+            else:
+                async with asyncio.timeout(llm_total_timeout_seconds):
+                    async with contextlib.aclosing(llm_event_stream):
+                        async for llm_event in llm_event_stream:
+                            if llm_event.get("type") == "status":
+                                status_label = llm_event.get("status")
+                                if status_label:
+                                    yield {
+                                        "event": "status",
+                                        "data": json.dumps(
+                                            {"status": str(status_label)},
+                                            ensure_ascii=False,
+                                        ),
+                                    }
+                                else:
+                                    yield {
+                                        "event": "status",
+                                        "data": json.dumps(
+                                            {
+                                                "message": llm_event.get("message")
+                                                or "AI 코치가 근거를 정리하는 중입니다..."
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                    }
+                                continue
+                            chunk_text = str(llm_event.get("chunk") or "")
+                            response_chunks.append(chunk_text)
+                            if _coach_stream_preview_enabled() and chunk_text:
+                                latency_tracker.mark_first_preview()
+                                yield {
+                                    "event": "preview_chunk",
+                                    "data": json.dumps(
+                                        {
+                                            "text": chunk_text,
+                                            "attempt": attempt,
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                }
             latency_tracker.mark_llm_complete()
         except Exception as llm_exc:  # noqa: BLE001
             latency_tracker.mark_llm_complete()

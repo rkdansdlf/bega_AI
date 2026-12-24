@@ -10,13 +10,13 @@ Fast Path 최적화:
 import logging
 import json
 import asyncio
+import contextlib
 import socket
 import uuid
 from dataclasses import field
 from time import perf_counter
 from datetime import date as date_cls, time as dt_time, timedelta
 from typing import (
-    List,
     Optional,
     Dict,
     Any,
@@ -970,42 +970,45 @@ async def analyze_team(
                     cache_error_code=cache_error_code,
                 )
                 try:
-                    async for event in _stream_coach_cache_phase(
-                        CoachCachePhaseContext(
-                            build_stream_meta=_build_stream_meta,
-                            analysis_type=analysis_type,
-                            away_name=away_name,
-                            away_team_canonical=away_team_canonical,
-                            cache_attempt_count=cache_attempt_count,
-                            cache_contract_meta=cache_contract_meta,
-                            cache_error_code=cache_error_code,
-                            cache_error_message=cache_error_message,
-                            cache_key=cache_key,
-                            cache_lease_owner=cache_lease_owner,
-                            cache_state=cache_state,
-                            cached_data=cached_data,
-                            coach_model_name=coach_model_name,
-                            evidence_assessment=evidence_assessment,
-                            expected_cache_key=expected_cache_key,
-                            focus_signature=focus_signature,
-                            game_evidence=game_evidence,
-                            home_name=home_name,
-                            home_team_canonical=home_team_canonical,
-                            is_auto_brief=is_auto_brief,
-                            latency_tracker=latency_tracker,
-                            lineup_signature=lineup_signature,
-                            manual_data_request=manual_data_request,
-                            pool=pool,
-                            question_signature=question_signature,
-                            request_mode=request_mode,
-                            resolved_focus=resolved_focus,
-                            starter_signature=starter_signature,
-                            unavailable_game_status_message=unavailable_game_status_message,
-                            year=year,
-                        ),
-                        cache_phase_result,
-                    ):
-                        yield event
+                    async with contextlib.aclosing(
+                        _stream_coach_cache_phase(
+                            CoachCachePhaseContext(
+                                build_stream_meta=_build_stream_meta,
+                                analysis_type=analysis_type,
+                                away_name=away_name,
+                                away_team_canonical=away_team_canonical,
+                                cache_attempt_count=cache_attempt_count,
+                                cache_contract_meta=cache_contract_meta,
+                                cache_error_code=cache_error_code,
+                                cache_error_message=cache_error_message,
+                                cache_key=cache_key,
+                                cache_lease_owner=cache_lease_owner,
+                                cache_state=cache_state,
+                                cached_data=cached_data,
+                                coach_model_name=coach_model_name,
+                                evidence_assessment=evidence_assessment,
+                                expected_cache_key=expected_cache_key,
+                                focus_signature=focus_signature,
+                                game_evidence=game_evidence,
+                                home_name=home_name,
+                                home_team_canonical=home_team_canonical,
+                                is_auto_brief=is_auto_brief,
+                                latency_tracker=latency_tracker,
+                                lineup_signature=lineup_signature,
+                                manual_data_request=manual_data_request,
+                                pool=pool,
+                                question_signature=question_signature,
+                                request_mode=request_mode,
+                                resolved_focus=resolved_focus,
+                                starter_signature=starter_signature,
+                                unavailable_game_status_message=unavailable_game_status_message,
+                                year=year,
+                            ),
+                            cache_phase_result,
+                        )
+                    ) as phase_stream:
+                        async for event in phase_stream:
+                            yield event
                 finally:
                     cache_state = cache_phase_result.cache_state
                     cache_attempt_count = cache_phase_result.cache_attempt_count
@@ -1023,33 +1026,36 @@ async def analyze_team(
                 )
 
                 det_phase_result = CoachDeterministicPhaseResult()
-                async for event in _stream_coach_deterministic_phase(
-                    CoachDeterministicPhaseContext(
-                        build_stream_meta=_build_stream_meta,
-                        analysis_type=analysis_type,
-                        away_team_canonical=away_team_canonical,
-                        cache_attempt_count=cache_attempt_count,
-                        cache_contract_meta=cache_contract_meta,
-                        cache_error_code=cache_error_code,
-                        cache_key=cache_key,
-                        cache_lease_owner=cache_lease_owner,
-                        cache_state=cache_state,
-                        coach_model_name=coach_model_name,
-                        evidence_assessment=evidence_assessment,
-                        game_evidence=game_evidence,
-                        home_name=home_name,
-                        home_team_canonical=home_team_canonical,
-                        is_auto_brief=is_auto_brief,
-                        latency_tracker=latency_tracker,
-                        lease_lost_event=lease_lost_event,
-                        pool=pool,
-                        request_mode=request_mode,
-                        resolved_focus=resolved_focus,
-                        year=year,
-                    ),
-                    det_phase_result,
-                ):
-                    yield event
+                async with contextlib.aclosing(
+                    _stream_coach_deterministic_phase(
+                        CoachDeterministicPhaseContext(
+                            build_stream_meta=_build_stream_meta,
+                            analysis_type=analysis_type,
+                            away_team_canonical=away_team_canonical,
+                            cache_attempt_count=cache_attempt_count,
+                            cache_contract_meta=cache_contract_meta,
+                            cache_error_code=cache_error_code,
+                            cache_key=cache_key,
+                            cache_lease_owner=cache_lease_owner,
+                            cache_state=cache_state,
+                            coach_model_name=coach_model_name,
+                            evidence_assessment=evidence_assessment,
+                            game_evidence=game_evidence,
+                            home_name=home_name,
+                            home_team_canonical=home_team_canonical,
+                            is_auto_brief=is_auto_brief,
+                            latency_tracker=latency_tracker,
+                            lease_lost_event=lease_lost_event,
+                            pool=pool,
+                            request_mode=request_mode,
+                            resolved_focus=resolved_focus,
+                            year=year,
+                        ),
+                        det_phase_result,
+                    )
+                ) as phase_stream:
+                    async for event in phase_stream:
+                        yield event
                 if det_phase_result.completed:
                     return
                 allowed_names = det_phase_result.allowed_names
@@ -1064,45 +1070,48 @@ async def analyze_team(
                 used_evidence = det_phase_result.used_evidence
                 data_quality = det_phase_result.data_quality
 
-                async for event in _stream_coach_llm_phase(
-                    CoachLlmPhaseContext(
-                        build_stream_meta=_build_stream_meta,
-                        allowed_names=allowed_names,
-                        analysis_type=analysis_type,
-                        away_name=away_name,
-                        cache_attempt_count=cache_attempt_count,
-                        cache_contract_meta=cache_contract_meta,
-                        cache_key=cache_key,
-                        cache_lease_owner=cache_lease_owner,
-                        cache_state=cache_state,
-                        coach_model_name=coach_model_name,
-                        data_quality=data_quality,
-                        dependency_degraded=dependency_degraded,
-                        effective_league_context=effective_league_context,
-                        effective_question_override=effective_question_override,
-                        fact_sheet=fact_sheet,
-                        fact_sheet_context=fact_sheet_context,
-                        game_evidence=game_evidence,
-                        grounding_reasons=grounding_reasons,
-                        grounding_warnings=grounding_warnings,
-                        home_name=home_name,
-                        home_team_canonical=home_team_canonical,
-                        is_auto_brief=is_auto_brief,
-                        latency_tracker=latency_tracker,
-                        lease_lost_event=lease_lost_event,
-                        llm_focus=llm_focus,
-                        pool=pool,
-                        query=query,
-                        request_mode=request_mode,
-                        resolved_focus=resolved_focus,
-                        response_focus_targets=response_focus_targets,
-                        tool_results=tool_results,
-                        total_start=total_start,
-                        used_evidence=used_evidence,
-                        year=year,
+                async with contextlib.aclosing(
+                    _stream_coach_llm_phase(
+                        CoachLlmPhaseContext(
+                            build_stream_meta=_build_stream_meta,
+                            allowed_names=allowed_names,
+                            analysis_type=analysis_type,
+                            away_name=away_name,
+                            cache_attempt_count=cache_attempt_count,
+                            cache_contract_meta=cache_contract_meta,
+                            cache_key=cache_key,
+                            cache_lease_owner=cache_lease_owner,
+                            cache_state=cache_state,
+                            coach_model_name=coach_model_name,
+                            data_quality=data_quality,
+                            dependency_degraded=dependency_degraded,
+                            effective_league_context=effective_league_context,
+                            effective_question_override=effective_question_override,
+                            fact_sheet=fact_sheet,
+                            fact_sheet_context=fact_sheet_context,
+                            game_evidence=game_evidence,
+                            grounding_reasons=grounding_reasons,
+                            grounding_warnings=grounding_warnings,
+                            home_name=home_name,
+                            home_team_canonical=home_team_canonical,
+                            is_auto_brief=is_auto_brief,
+                            latency_tracker=latency_tracker,
+                            lease_lost_event=lease_lost_event,
+                            llm_focus=llm_focus,
+                            pool=pool,
+                            query=query,
+                            request_mode=request_mode,
+                            resolved_focus=resolved_focus,
+                            response_focus_targets=response_focus_targets,
+                            tool_results=tool_results,
+                            total_start=total_start,
+                            used_evidence=used_evidence,
+                            year=year,
+                        )
                     )
-                ):
-                    yield event
+                ) as phase_stream:
+                    async for event in phase_stream:
+                        yield event
             except asyncio.CancelledError:
                 logger.warning(
                     "[Coach Streaming Cancelled] game_id=%s resolved_cache_key=%s expected_cache_key=%s prompt_version=%s "

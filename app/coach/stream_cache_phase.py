@@ -69,6 +69,7 @@ async def _stream_coach_cache_phase(
     away_name = ctx.away_name
     away_team_canonical = ctx.away_team_canonical
     cache_attempt_count = ctx.cache_attempt_count
+    result.cache_attempt_count = cache_attempt_count
     cache_contract_meta = ctx.cache_contract_meta
     cache_error_code = ctx.cache_error_code
     cache_error_message = ctx.cache_error_message
@@ -182,6 +183,7 @@ async def _stream_coach_cache_phase(
                 expected_game_status_bucket=game_evidence.game_status_bucket,
                 current_root_causes=evidence_assessment.root_causes,
             )
+            result.cache_attempt_count = cache_attempt_count
             if not cached_data:
                 yield {
                     "event": "meta",
@@ -230,6 +232,7 @@ async def _stream_coach_cache_phase(
                 expected_game_status_bucket=game_evidence.game_status_bucket,
                 current_root_causes=evidence_assessment.root_causes,
             )
+            result.cache_attempt_count = cache_attempt_count
 
         logger.info(
             "[Coach] Cache gate=%s game_id=%s resolved_cache_key=%s expected_cache_key=%s prompt_version=%s "
@@ -483,6 +486,7 @@ async def _stream_coach_cache_phase(
                         expected_game_status_bucket=game_evidence.game_status_bucket,
                         current_root_causes=evidence_assessment.root_causes,
                     )
+                    result.cache_attempt_count = cache_attempt_count
                     if cached_data:
                         cached_data, cached_meta = _extract_cached_payload(
                             cached_data,
