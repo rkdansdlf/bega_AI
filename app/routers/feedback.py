@@ -127,7 +127,8 @@ async def query_feedback_summary(
             SELECT
                 question,
                 COUNT(*) AS down_count,
-                MAX(reason) FILTER (WHERE reason IS NOT NULL AND reason <> '') AS latest_reason
+                (ARRAY_AGG(reason ORDER BY created_at DESC, feedback_id DESC)
+                    FILTER (WHERE reason IS NOT NULL AND reason <> ''))[1] AS latest_reason
             FROM rag_answer_feedback
             WHERE rating = 'DOWN'
               AND created_at >= NOW() - make_interval(days => %s)
@@ -178,7 +179,9 @@ async def query_feedback_summary(
             reason=str(row[3]) if row[3] is not None else None,
             corrected_fact=str(row[4]) if row[4] is not None else None,
             source=str(row[5]) if row[5] is not None else None,
-            created_at=row[6].isoformat() if hasattr(row[6], "isoformat") else str(row[6]),
+            created_at=(
+                row[6].isoformat() if hasattr(row[6], "isoformat") else str(row[6])
+            ),
         )
         for row in (recent_rows or [])
     ]

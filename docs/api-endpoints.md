@@ -5,8 +5,8 @@
 > Regenerate with: `python scripts/export_openapi_contract.py`
 
 Version: `0.1.0`
-Paths: **34**
-Operations: **35**
+Paths: **35**
+Operations: **36**
 
 ## chat
 
@@ -168,6 +168,36 @@ Successful Response
 
 #### Media type: `application/json`
 - Schema: [FeedbackResponse](api-schemas.md#feedbackresponse)
+
+### Response `422`
+Validation Error
+
+#### Media type: `application/json`
+- Schema: [HTTPValidationError](api-schemas.md#httpvalidationerror)
+
+### GET `/ai/chat/feedback/summary`
+Get Feedback Summary
+- Operation ID: `get_feedback_summary_ai_chat_feedback_summary_get`
+- Tags: `chat`
+- Security: `InternalApiKey`
+- Deprecated: no
+
+#### Parameters
+
+| Name | In | Required | Schema | Description | Example |
+| --- | --- | --- | --- | --- | --- |
+| `days` | query | no | `integer` |  |  |
+| `limit` | query | no | `integer` |  |  |
+| `Authorization` | header | no | `string` |  |  |
+| `X-Internal-Api-Key` | header | no | `string` |  |  |
+
+### Responses
+
+### Response `200`
+Successful Response
+
+#### Media type: `application/json`
+- Schema: [FeedbackSummaryResponse](api-schemas.md#feedbacksummaryresponse)
 
 ### Response `422`
 Validation Error

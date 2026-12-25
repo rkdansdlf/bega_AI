@@ -768,6 +768,71 @@
         "title": "EvidenceProfile",
         "type": "string"
       },
+      "FeedbackRecentItem": {
+        "properties": {
+          "corrected_fact": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Corrected Fact"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "feedback_id": {
+            "title": "Feedback Id",
+            "type": "integer"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "rating": {
+            "enum": [
+              "UP",
+              "DOWN"
+            ],
+            "title": "Rating",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          }
+        },
+        "required": [
+          "feedback_id",
+          "question",
+          "rating",
+          "created_at"
+        ],
+        "title": "FeedbackRecentItem",
+        "type": "object"
+      },
       "FeedbackRequest": {
         "properties": {
           "answer_key": {
@@ -863,6 +928,84 @@
           "feedback_id"
         ],
         "title": "FeedbackResponse",
+        "type": "object"
+      },
+      "FeedbackSummaryResponse": {
+        "properties": {
+          "down_count": {
+            "title": "Down Count",
+            "type": "integer"
+          },
+          "recent_negative_items": {
+            "items": {
+              "$ref": "#/components/schemas/FeedbackRecentItem"
+            },
+            "title": "Recent Negative Items",
+            "type": "array"
+          },
+          "satisfaction_rate": {
+            "title": "Satisfaction Rate",
+            "type": "number"
+          },
+          "top_negative_questions": {
+            "items": {
+              "$ref": "#/components/schemas/FeedbackTopQuestion"
+            },
+            "title": "Top Negative Questions",
+            "type": "array"
+          },
+          "total_count": {
+            "title": "Total Count",
+            "type": "integer"
+          },
+          "up_count": {
+            "title": "Up Count",
+            "type": "integer"
+          },
+          "window_days": {
+            "title": "Window Days",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window_days",
+          "total_count",
+          "up_count",
+          "down_count",
+          "satisfaction_rate",
+          "top_negative_questions",
+          "recent_negative_items"
+        ],
+        "title": "FeedbackSummaryResponse",
+        "type": "object"
+      },
+      "FeedbackTopQuestion": {
+        "properties": {
+          "down_count": {
+            "title": "Down Count",
+            "type": "integer"
+          },
+          "latest_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Reason"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question",
+          "down_count"
+        ],
+        "title": "FeedbackTopQuestion",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -2296,6 +2439,88 @@
           }
         ],
         "summary": "Submit Feedback",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/ai/chat/feedback/summary": {
+      "get": {
+        "operationId": "get_feedback_summary_ai_chat_feedback_summary_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 7,
+              "maximum": 90,
+              "minimum": 1,
+              "title": "Days",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Internal-Api-Key",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Internal-Api-Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Authorization",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackSummaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "InternalApiKey": []
+          }
+        ],
+        "summary": "Get Feedback Summary",
         "tags": [
           "chat"
         ]
