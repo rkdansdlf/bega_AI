@@ -3,6 +3,8 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ValidationError, field_validator
 from typing import Optional, Type, TypeVar
 import logging
+import math
+import re
 
 from ..config import get_settings
 from ..core.http_clients import get_shared_httpx_client
@@ -249,6 +251,18 @@ async def _read_ticket_image_with_limit(
     return contents, detected_type
 
 
+ALLOWED_CHEERING_SIDES = {"HOME", "AWAY", "NEUTRAL"}
+ALLOWED_SEAT_CATEGORIES = {
+    "CHEERING",
+    "TABLE",
+    "PREMIUM",
+    "EXCITING",
+    "COMFORT",
+    "SPECIAL",
+    "OUTFIELD",
+}
+
+
 class TicketInfo(BaseModel):
     date: Optional[str] = None
     time: Optional[str] = None
@@ -261,6 +275,9 @@ class TicketInfo(BaseModel):
     peopleCount: Optional[int] = None
     price: Optional[int] = None
     reservationNumber: Optional[str] = None
+    cheeringSide: Optional[str] = None
+    seatCategory: Optional[str] = None
+    confidence: Optional[float] = None
 
     @field_validator(
         "date",
@@ -295,6 +312,77 @@ class TicketInfo(BaseModel):
         if not digits:
             return None
         return int(digits)
+
+    @field_validator("cheeringSide", mode="before")
+    @classmethod
+    def _normalize_cheering_side(cls, value):
+        if value is None:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        upper = raw.upper()
+        if upper in ALLOWED_CHEERING_SIDES:
+            return upper
+        # 홈 팀이 쓰는 방향(1루/3루)은 구장마다 다르고, 외야·중앙은 중립을 뜻하지
+        # 않는다. 응원 방향이 명시된 표현만 인정한다.
+        matched = set()
+        if re.search(r"홈\s*(응원|팀)|^홈석?$", raw):
+            matched.add("HOME")
+        if "원정" in raw:
+            matched.add("AWAY")
+        if "중립" in raw:
+            matched.add("NEUTRAL")
+        return matched.pop() if len(matched) == 1 else None
+
+    @field_validator("seatCategory", mode="before")
+    @classmethod
+    def _normalize_seat_category(cls, value):
+        if value is None:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        upper = raw.upper()
+        if upper in ALLOWED_SEAT_CATEGORIES:
+            return upper
+        if "테이블" in raw:
+            return "TABLE"
+        if any(token in raw for token in ("응원", "레드", "오렌지")):
+            return "CHEERING"
+        if "익사이팅" in raw:
+            return "EXCITING"
+        if any(token in raw for token in ("프리미엄", "스카이박스", "VIP")):
+            return "PREMIUM"
+        if any(token in raw for token in ("외야", "그린")):
+            return "OUTFIELD"
+        if any(token in raw for token in ("특화", "패밀리", "휠체어", "장애인")):
+            return "SPECIAL"
+        if any(token in raw for token in ("일반", "네이비", "블루", "내야")):
+            return "COMFORT"
+        return None
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _coerce_confidence(cls, value):
+        if value is None or isinstance(value, bool):
+            return None
+        is_percent = False
+        if isinstance(value, str):
+            value = value.strip()
+            is_percent = value.endswith("%")
+            value = value.removesuffix("%")
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(numeric):
+            return None
+        if is_percent:
+            numeric = numeric / 100.0
+        elif numeric > 1.0 and numeric <= 100.0:
+            numeric = numeric / 100.0
+        return max(0.0, min(1.0, round(numeric, 3)))
 
 
 class SeatViewClassification(BaseModel):
@@ -332,6 +420,9 @@ async def analyze_ticket_image(
         - peopleCount (Number of people/tickets in this booking, e.g., '2매' -> 2)
         - price (Price per ticket/person, integer value)
         - reservationNumber (Booking/Reservation number, usually a long string of numbers)
+        - cheeringSide (One of "HOME", "AWAY", "NEUTRAL" only when the ticket text states it, such as 홈응원/원정응원/중립; do not infer it from 1루/3루 or 외야; otherwise null)
+        - seatCategory (One of "CHEERING", "TABLE", "PREMIUM", "EXCITING", "COMFORT", "SPECIAL", "OUTFIELD" based on the seat zone; otherwise null)
+        - confidence (Overall OCR extraction confidence between 0.0 and 1.0)
 
         If any field is missing or illegible, set it to null.
         Return ONLY the JSON object, no markdown formatting.

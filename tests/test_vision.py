@@ -462,3 +462,89 @@ def test_vision_unexpected_error_logs_type_without_exception_text(
     assert response.json()["detail"] == expected_detail
     assert "RuntimeError" in caplog.text
     assert sensitive_exception_text not in caplog.text
+
+
+def test_ticket_info_normalizes_autofill_fields_and_confidence():
+    parsed = vision.TicketInfo(
+        date="2026-07-11",
+        stadium="잠실야구장",
+        homeTeam="LG 트윈스",
+        awayTeam="두산 베어스",
+        section="1루 레드석 205블록",
+        cheeringSide="홈 응원석",
+        seatCategory="응원석",
+        confidence="92",
+    )
+
+    assert parsed.cheeringSide == "HOME"
+    assert parsed.seatCategory == "CHEERING"
+    assert parsed.confidence == 0.92
+
+
+def test_analyze_ticket_returns_cheering_side_seat_category_and_confidence(
+    client, mock_settings, mock_genai, mock_genai_types
+):
+    mock_settings.llm_provider = "gemini"
+    mock_settings.gemini_api_key = "test_key"
+    mock_settings.vision_model = "gemini-2.0-flash"
+
+    mock_sdk_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = (
+        '{"date": "2026-07-11", "time": "18:30", "stadium": "잠실야구장",'
+        ' "homeTeam": "LG 트윈스", "awayTeam": "두산 베어스",'
+        ' "section": "1루 테이블석", "cheeringSide": "HOME",'
+        ' "seatCategory": "TABLE", "peopleCount": 2, "price": 55000,'
+        ' "confidence": 0.94}'
+    )
+    mock_sdk_client.models.generate_content.return_value = mock_response
+    mock_sdk_client.__enter__.return_value = mock_sdk_client
+    mock_genai.Client.return_value = mock_sdk_client
+    mock_genai_types.Part.from_bytes.return_value = object()
+
+    response = client.post(
+        "/vision/ticket",
+        files={"file": ("ticket.jpg", JPEG_BYTES, "image/jpeg")},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["cheeringSide"] == "HOME"
+    assert data["seatCategory"] == "TABLE"
+    assert data["confidence"] == 0.94
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("away", "AWAY"),
+        ("홈 응원석", "HOME"),
+        ("홈팀", "HOME"),
+        ("원정 1루 응원석", "AWAY"),
+        ("중립", "NEUTRAL"),
+        ("1루", None),
+        ("3루 내야석", None),
+        ("홈런존", None),
+        ("홈 플레이트 테이블석", None),
+        ("중앙 테이블석", None),
+        ("외야 그린석", None),
+        ("홈응원/원정응원", None),
+    ],
+)
+def test_ticket_info_cheering_side_requires_explicit_wording(raw, expected):
+    assert vision.TicketInfo(cheeringSide=raw).cheeringSide == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("92%", 0.92),
+        ("1%", 0.01),
+        (float("nan"), None),
+        (float("inf"), None),
+        (True, None),
+        ("abc", None),
+    ],
+)
+def test_ticket_info_confidence_edge_values(raw, expected):
+    assert vision.TicketInfo(confidence=raw).confidence == expected
