@@ -1863,6 +1863,28 @@
             ],
             "title": "Awayteam"
           },
+          "cheeringSide": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cheeringside"
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
           "date": {
             "anyOf": [
               {
@@ -1939,6 +1961,17 @@
               }
             ],
             "title": "Seat"
+          },
+          "seatCategory": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seatcategory"
           },
           "section": {
             "anyOf": [

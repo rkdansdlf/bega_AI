@@ -2754,6 +2754,40 @@ Unsupported property awayTeam metadata:
   "title": "Awayteam"
 }
 ```
+| `cheeringSide` | no | `{   "anyOf": [     {       "type": "string"     },     {       "type": "null"     }   ],   "title": "Cheeringside" }` |  |  |
+
+Unsupported property cheeringSide metadata:
+
+```json
+{
+  "anyOf": [
+    {
+      "type": "string"
+    },
+    {
+      "type": "null"
+    }
+  ],
+  "title": "Cheeringside"
+}
+```
+| `confidence` | no | `{   "anyOf": [     {       "type": "number"     },     {       "type": "null"     }   ],   "title": "Confidence" }` |  |  |
+
+Unsupported property confidence metadata:
+
+```json
+{
+  "anyOf": [
+    {
+      "type": "number"
+    },
+    {
+      "type": "null"
+    }
+  ],
+  "title": "Confidence"
+}
+```
 | `date` | no | `{   "anyOf": [     {       "type": "string"     },     {       "type": "null"     }   ],   "title": "Date" }` |  |  |
 
 Unsupported property date metadata:
@@ -2871,6 +2905,23 @@ Unsupported property seat metadata:
     }
   ],
   "title": "Seat"
+}
+```
+| `seatCategory` | no | `{   "anyOf": [     {       "type": "string"     },     {       "type": "null"     }   ],   "title": "Seatcategory" }` |  |  |
+
+Unsupported property seatCategory metadata:
+
+```json
+{
+  "anyOf": [
+    {
+      "type": "string"
+    },
+    {
+      "type": "null"
+    }
+  ],
+  "title": "Seatcategory"
 }
 ```
 | `section` | no | `{   "anyOf": [     {       "type": "string"     },     {       "type": "null"     }   ],   "title": "Section" }` |  |  |
