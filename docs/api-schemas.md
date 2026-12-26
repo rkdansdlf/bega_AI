@@ -5,7 +5,7 @@
 > Regenerate with: `python scripts/export_openapi_contract.py`
 
 Version: `0.1.0`
-Schemas: **43**
+Schemas: **46**
 
 <a id="aidependencyunavailableresponse"></a>
 ## AIDependencyUnavailableResponse
@@ -1167,6 +1167,104 @@ Unsupported property source metadata:
 - Type: `string`
 - Enum: `release_gate`
 
+<a id="feedbackrecentitem"></a>
+## FeedbackRecentItem
+- Type: `object`
+- Required properties: `created_at`, `feedback_id`, `question`, `rating`
+
+### Properties
+
+| Name | Required | Schema | Description | Constraints |
+| --- | --- | --- | --- | --- |
+| `corrected_fact` | no | `{   "anyOf": [     {       "type": "string"     },     {       "type": "null"     }   ],   "title": "Corrected Fact" }` |  |  |
+
+Unsupported property corrected_fact metadata:
+
+```json
+{
+  "anyOf": [
+    {
+      "type": "string"
+    },
+    {
+      "type": "null"
+    }
+  ],
+  "title": "Corrected Fact"
+}
+```
+| `created_at` | yes | `string` |  |  |
+
+Unsupported property created_at metadata:
+
+```json
+{
+  "title": "Created At"
+}
+```
+| `feedback_id` | yes | `integer` |  |  |
+
+Unsupported property feedback_id metadata:
+
+```json
+{
+  "title": "Feedback Id"
+}
+```
+| `question` | yes | `string` |  |  |
+
+Unsupported property question metadata:
+
+```json
+{
+  "title": "Question"
+}
+```
+| `rating` | yes | `string` |  |  |
+- `rating`: Enum: `UP`, `DOWN`
+
+Unsupported property rating metadata:
+
+```json
+{
+  "title": "Rating"
+}
+```
+| `reason` | no | `{   "anyOf": [     {       "type": "string"     },     {       "type": "null"     }   ],   "title": "Reason" }` |  |  |
+
+Unsupported property reason metadata:
+
+```json
+{
+  "anyOf": [
+    {
+      "type": "string"
+    },
+    {
+      "type": "null"
+    }
+  ],
+  "title": "Reason"
+}
+```
+| `source` | no | `{   "anyOf": [     {       "type": "string"     },     {       "type": "null"     }   ],   "title": "Source" }` |  |  |
+
+Unsupported property source metadata:
+
+```json
+{
+  "anyOf": [
+    {
+      "type": "string"
+    },
+    {
+      "type": "null"
+    }
+  ],
+  "title": "Source"
+}
+```
+
 <a id="feedbackrequest"></a>
 ## FeedbackRequest
 - Type: `object`
@@ -1302,6 +1400,126 @@ Unsupported property feedback_id metadata:
 ```json
 {
   "title": "Feedback Id"
+}
+```
+
+<a id="feedbacksummaryresponse"></a>
+## FeedbackSummaryResponse
+- Type: `object`
+- Required properties: `down_count`, `recent_negative_items`, `satisfaction_rate`, `top_negative_questions`, `total_count`, `up_count`, `window_days`
+
+### Properties
+
+| Name | Required | Schema | Description | Constraints |
+| --- | --- | --- | --- | --- |
+| `down_count` | yes | `integer` |  |  |
+
+Unsupported property down_count metadata:
+
+```json
+{
+  "title": "Down Count"
+}
+```
+| `recent_negative_items` | yes | `array` |  |  |
+- `recent_negative_items`: Items: [FeedbackRecentItem](api-schemas.md#feedbackrecentitem)
+
+Unsupported property recent_negative_items metadata:
+
+```json
+{
+  "title": "Recent Negative Items"
+}
+```
+| `satisfaction_rate` | yes | `number` |  |  |
+
+Unsupported property satisfaction_rate metadata:
+
+```json
+{
+  "title": "Satisfaction Rate"
+}
+```
+| `top_negative_questions` | yes | `array` |  |  |
+- `top_negative_questions`: Items: [FeedbackTopQuestion](api-schemas.md#feedbacktopquestion)
+
+Unsupported property top_negative_questions metadata:
+
+```json
+{
+  "title": "Top Negative Questions"
+}
+```
+| `total_count` | yes | `integer` |  |  |
+
+Unsupported property total_count metadata:
+
+```json
+{
+  "title": "Total Count"
+}
+```
+| `up_count` | yes | `integer` |  |  |
+
+Unsupported property up_count metadata:
+
+```json
+{
+  "title": "Up Count"
+}
+```
+| `window_days` | yes | `integer` |  |  |
+
+Unsupported property window_days metadata:
+
+```json
+{
+  "title": "Window Days"
+}
+```
+
+<a id="feedbacktopquestion"></a>
+## FeedbackTopQuestion
+- Type: `object`
+- Required properties: `down_count`, `question`
+
+### Properties
+
+| Name | Required | Schema | Description | Constraints |
+| --- | --- | --- | --- | --- |
+| `down_count` | yes | `integer` |  |  |
+
+Unsupported property down_count metadata:
+
+```json
+{
+  "title": "Down Count"
+}
+```
+| `latest_reason` | no | `{   "anyOf": [     {       "type": "string"     },     {       "type": "null"     }   ],   "title": "Latest Reason" }` |  |  |
+
+Unsupported property latest_reason metadata:
+
+```json
+{
+  "anyOf": [
+    {
+      "type": "string"
+    },
+    {
+      "type": "null"
+    }
+  ],
+  "title": "Latest Reason"
+}
+```
+| `question` | yes | `string` |  |  |
+
+Unsupported property question metadata:
+
+```json
+{
+  "title": "Question"
 }
 ```
 
