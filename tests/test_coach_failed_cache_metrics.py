@@ -18,6 +18,7 @@ def test_sql_error_code_trim_characters_match_python_strip():
         chr(code) for code in range(0x110000) if chr(code).isspace()
     }
 
+
 AI_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -305,8 +306,14 @@ async def test_poll_uses_psycopg_server_cursor_with_autocommit(monkeypatch) -> N
             )
             await conn.execute(
                 "INSERT INTO coach_analysis_cache VALUES (%s, %s, %s, now()), (%s, %s, %s, now())",
-                ("FAILED", "\u00a0STREAM_CANCELLED\u3000", 3,
-                 "FAILED", "\u00a0COACH_LLM_TIMEOUT\u3000", 3),
+                (
+                    "FAILED",
+                    "\u00a0STREAM_CANCELLED\u3000",
+                    3,
+                    "FAILED",
+                    "\u00a0COACH_LLM_TIMEOUT\u3000",
+                    3,
+                ),
             )
 
         await deps._poll_coach_failed_cache_metrics_once()

@@ -19,7 +19,9 @@ def test_benchmark_keeps_serial_and_thread_samples_when_interpreters_fail(monkey
 
     monkeypatch.setenv("BEGA_EXPLICIT_ENV_ONLY", "1")
     monkeypatch.setenv("BEGA_SKIP_APP_INIT", "1")
-    monkeypatch.setattr(concurrent.futures, "InterpreterPoolExecutor", UnavailablePool, raising=False)
+    monkeypatch.setattr(
+        concurrent.futures, "InterpreterPoolExecutor", UnavailablePool, raising=False
+    )
     report = run_benchmark([2, 4], workers=2, repetitions=3)
 
     for result in report["results"]:

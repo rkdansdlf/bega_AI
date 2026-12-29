@@ -58,9 +58,13 @@ def exception_chain(exc: Exception) -> str:
         detail = str(current)
         if "Traceback (most recent call last)" in detail:
             detail = next(
-                (line for line in detail.splitlines() if line.startswith(
-                    ("ImportError:", "ModuleNotFoundError:", "RuntimeError:")
-                )),
+                (
+                    line
+                    for line in detail.splitlines()
+                    if line.startswith(
+                        ("ImportError:", "ModuleNotFoundError:", "RuntimeError:")
+                    )
+                ),
                 "worker initialization failed",
             )
         messages.append(f"{type(current).__name__}: {detail}")
@@ -91,7 +95,9 @@ def run_benchmark(sizes: list[int], workers: int, repetitions: int) -> dict[str,
         "results": [],
     }
     interpreter_available = InterpreterPoolExecutor is not None
-    interpreter_error = None if interpreter_available else "InterpreterPoolExecutor unavailable"
+    interpreter_error = (
+        None if interpreter_available else "InterpreterPoolExecutor unavailable"
+    )
     for size in sizes:
         tasks = synthetic_tasks(size)
         reference = _prepare_rows_with_thread_engine(tasks, 1)
@@ -125,7 +131,9 @@ def run_benchmark(sizes: list[int], workers: int, repetitions: int) -> dict[str,
                 if result != reference:
                     raise RuntimeError(f"{engine} output differs from serial output")
                 timings[engine].append(round(elapsed, 3))
-        medians = {key: round(statistics.median(values), 3) for key, values in timings.items()}
+        medians = {
+            key: round(statistics.median(values), 3) for key, values in timings.items()
+        }
         report["results"].append(
             {
                 "rows": size,
@@ -151,7 +159,9 @@ def main() -> int:
     args = parser.parse_args()
     if min(args.rows) < 1 or args.workers < 1 or args.repetitions < 1:
         parser.error("rows, workers and repetitions must be positive")
-    rendered = json.dumps(run_benchmark(args.rows, args.workers, args.repetitions), indent=2)
+    rendered = json.dumps(
+        run_benchmark(args.rows, args.workers, args.repetitions), indent=2
+    )
     if args.output:
         args.output.write_text(rendered + "\n", encoding="utf-8")
     else:

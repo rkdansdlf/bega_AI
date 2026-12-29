@@ -590,14 +590,18 @@ def _fallback_metrics(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def _measure_request(check: Callable[..., Dict[str, Any]]) -> Callable[..., Dict[str, Any]]:
+def _measure_request(
+    check: Callable[..., Dict[str, Any]],
+) -> Callable[..., Dict[str, Any]]:
     """Measure the entire check, including retry delays and failed attempts."""
 
     @wraps(check)
     def measured(*args: Any, **kwargs: Any) -> Dict[str, Any]:
         started = time.perf_counter()
         result = check(*args, **kwargs)
-        result["end_to_end_latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
+        result["end_to_end_latency_ms"] = round(
+            (time.perf_counter() - started) * 1000, 2
+        )
         return result
 
     return measured

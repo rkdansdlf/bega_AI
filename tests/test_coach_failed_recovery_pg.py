@@ -58,8 +58,12 @@ async def test_recovery_only_releases_old_retryable_failures_up_to_limit(monkeyp
             "(%s, 'FAILED', %s, %s, now() - interval '6 hours'), "
             "(%s, 'FAILED', %s, %s, now() - interval '7 hours')",
             (
-                "unicode_normalized", "\u00a0COACH_LLM_TIMEOUT\u3000", COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
-                "unicode_cancelled", "\u00a0STREAM_CANCELLED\u3000", COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+                "unicode_normalized",
+                "\u00a0COACH_LLM_TIMEOUT\u3000",
+                COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+                "unicode_cancelled",
+                "\u00a0STREAM_CANCELLED\u3000",
+                COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
             ),
         )
 

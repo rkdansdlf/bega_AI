@@ -32,11 +32,18 @@ def test_request_latency_includes_retry_wait(monkeypatch, endpoint: str) -> None
                 status_code=503 if self.attempts == 1 else 200,
                 headers={},
                 json=lambda: {"answer": "확인된 답변입니다."},
-                iter_lines=lambda: iter([
-                    "event: status", "data: {}", "event: message",
-                    'data: {"delta":"확인된 답변입니다."}', "event: meta", "data: {}",
-                    "event: done", "data: [DONE]",
-                ]),
+                iter_lines=lambda: iter(
+                    [
+                        "event: status",
+                        "data: {}",
+                        "event: message",
+                        'data: {"delta":"확인된 답변입니다."}',
+                        "event: meta",
+                        "data: {}",
+                        "event: done",
+                        "data: [DONE]",
+                    ]
+                ),
             )
 
         def post(self, *args, **kwargs):
@@ -46,11 +53,20 @@ def test_request_latency_includes_retry_wait(monkeypatch, endpoint: str) -> None
         def stream(self, *args, **kwargs):
             yield self.response()
 
-    options = dict(history_payload=None, headers={}, rate_limit_retries=1, rate_limit_base_delay=1.5)
+    options = dict(
+        history_payload=None,
+        headers={},
+        rate_limit_retries=1,
+        rate_limit_base_delay=1.5,
+    )
     if endpoint == "completion":
-        result = smoke._check_completion(Client(), "http://local", "question", **options)
+        result = smoke._check_completion(
+            Client(), "http://local", "question", **options
+        )
     else:
-        result = smoke._check_stream(Client(), "http://local", "question", stream_style="markdown", **options)
+        result = smoke._check_stream(
+            Client(), "http://local", "question", stream_style="markdown", **options
+        )
     assert result["latency_ms"] == 100.0
     assert result["end_to_end_latency_ms"] == 1700.0
     metrics = smoke._endpoint_metrics([result])
@@ -70,8 +86,13 @@ def test_timeout_is_in_end_to_end_latency(monkeypatch) -> None:
             raise smoke.httpx.ReadTimeout("")
 
     result = smoke._check_completion(
-        Client(), "http://local", "question", history_payload=None, headers={},
-        rate_limit_retries=0, rate_limit_base_delay=1.5,
+        Client(),
+        "http://local",
+        "question",
+        history_payload=None,
+        headers={},
+        rate_limit_retries=0,
+        rate_limit_base_delay=1.5,
     )
     metrics = smoke._endpoint_metrics([result])
     assert result["latency_ms"] is None

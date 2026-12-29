@@ -1028,7 +1028,10 @@ async def test_failed_cache_recovery_limits_deletion_to_cooldown_retryable_rows(
 
     normalized_query = " ".join(connection.query.split())
     assert "status = 'FAILED'" in normalized_query
-    assert 'LOWER(BTRIM(COALESCE(error_code, \'\'), %s) COLLATE "C") = ANY(%s)' in normalized_query
+    assert (
+        "LOWER(BTRIM(COALESCE(error_code, ''), %s) COLLATE \"C\") = ANY(%s)"
+        in normalized_query
+    )
     assert "attempt_count >= %s" in normalized_query
     assert "updated_at < now() - make_interval(secs => %s)" in normalized_query
     assert "ORDER BY updated_at ASC" in normalized_query
