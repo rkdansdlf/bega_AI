@@ -179,6 +179,21 @@ def main(argv: List[str] | None = None) -> int:
         ]
     else:
         problems += [
+            f"missing golden keys: {r['id']}"
+            for r in report["rows"]
+            if r["missing_golden_keys"]
+        ]
+        problems += [
+            f"source contract failed: {r['id']}"
+            for r in report["rows"]
+            if r["wrong_source"]
+        ]
+        problems += [
+            f"no matching topic in top 10: {r['id']}"
+            for r in report["rows"]
+            if r["recall@10"] == 0.0
+        ]
+        problems += [
             f"no-answer violated: {r['id']}"
             for r in report["rows"]
             if r["no_answer_violation"]

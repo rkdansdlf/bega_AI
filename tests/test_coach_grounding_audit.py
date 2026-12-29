@@ -26,6 +26,12 @@ from scripts.coach_grounding_audit import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _block_workspace_env_preload(monkeypatch) -> None:
+    """main() 이 상위 .env.prod/.env 를 테스트 프로세스에 주입하지 않게 막는다."""
+    monkeypatch.setattr(audit_module, "_preload_workspace_env", lambda root: None)
+
+
 def test_main_preloads_workspace_env_before_argument_parsing(monkeypatch) -> None:
     events: list[tuple[str, object]] = []
 
