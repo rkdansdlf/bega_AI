@@ -122,6 +122,85 @@ def test_wrong_source_detects_forbidden_and_missing_required():
     assert not rm.is_wrong_source([_doc("t", "1")], case)
 
 
+def test_required_sources_are_missing_when_results_are_empty_or_incomplete():
+    case = rm.RetrievalCase.from_dict(
+        {"id": "c", "question": "q", "required_source_tables": ["batting", "pitching"]}
+    )
+    assert rm.is_wrong_source([], case)
+    assert rm.is_wrong_source([_doc("batting", "1")], case)
+    assert not rm.is_wrong_source([_doc("batting", "1"), _doc("pitching", "2")], case)
+
+
+def test_retrieval_gate_rejects_missing_required_source_without_a_baseline(tmp_path):
+    dataset = tmp_path / "cases.jsonl"
+    recorded = tmp_path / "recorded.json"
+    dataset.write_text(
+        json.dumps({"id": "c", "question": "q", "required_source_tables": ["batting"]})
+        + "\n"
+    )
+    recorded.write_text(json.dumps({"c": []}))
+    assert (
+        gate.main(["retrieval", "--dataset", str(dataset), "--recorded", str(recorded)])
+        == 1
+    )
+
+
+def test_retrieval_gate_rejects_unmatched_topic_without_a_baseline(tmp_path):
+    dataset = tmp_path / "cases.jsonl"
+    recorded = tmp_path / "recorded.json"
+    dataset.write_text(
+        json.dumps(
+            {
+                "id": "c",
+                "question": "q",
+                "required_source_tables": ["definitions"],
+                "relevant_doc_keys": ["definitions:ops"],
+            }
+        )
+        + "\n"
+    )
+    recorded.write_text(
+        json.dumps(
+            {
+                "c": [
+                    {
+                        "source_table": "definitions",
+                        "source_row_id": "ops",
+                        "topic_key": "definitions:era",
+                    }
+                ]
+            }
+        )
+    )
+    assert (
+        gate.main(["retrieval", "--dataset", str(dataset), "--recorded", str(recorded)])
+        == 1
+    )
+
+
+def test_retrieval_gate_rejects_answerable_case_without_golden_keys(tmp_path):
+    dataset = tmp_path / "cases.jsonl"
+    recorded = tmp_path / "recorded.json"
+    dataset.write_text(json.dumps({"id": "c", "question": "q"}) + "\n")
+    recorded.write_text(
+        json.dumps(
+            {
+                "c": [
+                    {
+                        "source_table": "definitions",
+                        "source_row_id": "ops",
+                        "topic_key": "definitions:ops",
+                    }
+                ]
+            }
+        )
+    )
+    assert (
+        gate.main(["retrieval", "--dataset", str(dataset), "--recorded", str(recorded)])
+        == 1
+    )
+
+
 def test_no_answer_case_flags_violation_when_docs_returned():
     case = rm.RetrievalCase.from_dict(
         {"id": "n", "question": "q", "relevant_doc_keys": [], "expect_no_answer": True}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -471,6 +472,7 @@ async def test_generate_and_cache_team_force_rebuild_success_replaces_previous(
     class FakeGroundingValidation:
         reasons: list = []
         warnings: list = []
+        unsupported_numeric_tokens: list = []
 
     monkeypatch.setattr(
         batch_script,
@@ -916,6 +918,7 @@ async def test_generate_and_cache_team_cache_write_error(
     class FakeGroundingValidation:
         reasons: list = []
         warnings: list = []
+        unsupported_numeric_tokens: list = []
 
     monkeypatch.setattr(
         batch_script,
@@ -975,6 +978,7 @@ async def test_failed_cache_recovery_limits_deletion_to_cooldown_retryable_rows(
     monkeypatch,
 ) -> None:
     from app import deps
+    from app.coach.cache import COACH_ERROR_CODE_WHITESPACE
     from app.routers.coach import (
         COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
         COACH_STREAM_CANCELLED_ERROR_CODE,
@@ -1027,17 +1031,88 @@ async def test_failed_cache_recovery_limits_deletion_to_cooldown_retryable_rows(
 
     normalized_query = " ".join(connection.query.split())
     assert "status = 'FAILED'" in normalized_query
-    assert "LOWER(REGEXP_REPLACE( COALESCE(error_code, '')," in normalized_query
-    assert "'^[[:space:]]+|[[:space:]]+$', '', 'g' )) = ANY(%s)" in normalized_query
+    assert (
+        "LOWER(BTRIM(COALESCE(error_code, ''), %s) COLLATE \"C\") = ANY(%s)"
+        in normalized_query
+    )
     assert "attempt_count >= %s" in normalized_query
     assert "updated_at < now() - make_interval(secs => %s)" in normalized_query
     assert "ORDER BY updated_at ASC" in normalized_query
     assert "LIMIT %s FOR UPDATE SKIP LOCKED" in normalized_query
     assert "RETURNING cache_key" in normalized_query
     assert connection.params == (
+        COACH_ERROR_CODE_WHITESPACE,
         sorted(RETRYABLE_CACHE_ERROR_CODES - {COACH_STREAM_CANCELLED_ERROR_CODE}),
         COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
         3600,
         50,
     )
     assert connection.committed is True
+
+
+# ---------------------------------------------------------------------------
+# unsupported numeric claims: record tokens, strip and revalidate
+# ---------------------------------------------------------------------------
+async def _run_with_llm_response(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
+) -> tuple[dict[str, Any], FakeConnection]:
+    async def fake_llm(messages, **kwargs):
+        yield json.dumps(payload, ensure_ascii=False)
+
+    monkeypatch.setattr(batch_script, "DatabaseQueryTool", FakeDatabaseQueryTool)
+    monkeypatch.setattr(batch_script, "get_coach_llm_generator", lambda: fake_llm)
+    conn = FakeConnection()
+    result = await batch_script.generate_and_cache_team(
+        AsyncOnlyFakePool(conn), "LG", 2025, "REGULAR", [], False, False
+    )
+    return result, conn
+
+
+def _numeric_payload(*, headline: str, summary: str) -> dict[str, Any]:
+    return {
+        "headline": headline,
+        "analysis": {"summary": summary, "verdict": "마운드 운영이 관건입니다."},
+        "detailed_markdown": "## 진단\n- 타선 흐름을 지켜봐야 합니다.",
+        "coach_note": "불펜 관리가 필요합니다.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_unsupported_numbers_are_stripped_revalidated_and_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, conn = await _run_with_llm_response(
+        monkeypatch,
+        _numeric_payload(
+            headline="타선과 마운드 균형 점검",
+            summary="타선 흐름이 좋습니다. 팀 타율은 9.999입니다.",
+        ),
+    )
+
+    assert result["status"] == "success"
+    assert result["numeric_sanitized"] is True
+    assert "9.999" in result["unsupported_numeric_tokens"]
+    updates = [p for sql, p in conn.executed_queries if "'COMPLETED'" in sql]
+    assert len(updates) == 1
+    saved = json.loads(updates[0][0])
+    assert saved["analysis"]["summary"] == "타선 흐름이 좋습니다."
+
+
+@pytest.mark.asyncio
+async def test_failure_after_stripping_keeps_reason_and_records_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 헤드라인 전체가 근거 없는 수치라 제거하면 스키마를 만족하지 못한다.
+    result, conn = await _run_with_llm_response(
+        monkeypatch,
+        _numeric_payload(
+            headline="팀 타율 9.999 돌파", summary="타선 흐름이 좋습니다."
+        ),
+    )
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "unsupported_numeric_claim"
+    assert result["failure_category"] == "grounding_validation_fail"
+    assert "9.999" in result["unsupported_numeric_tokens"]
+    assert result["numeric_sanitized"] is False
+    assert not any("'COMPLETED'" in sql for sql, _ in conn.executed_queries)

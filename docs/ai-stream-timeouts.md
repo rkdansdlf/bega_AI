@@ -42,6 +42,8 @@ sum by (route) (rate(ai_http_requests_total{job="kbo-ai-chatbot",status_group="5
 
 LLM 히스토그램은 기록된 호출의 재시도 포함 소요시간이며 상위 유한 버킷은 60초다. 스트리밍 HTTP 미들웨어의 소요시간은 응답 시작까지의 시간으로 해석한다. 스트림 완료와 중단은 별도 클라이언트 측정이 필요하다. 5xx 비율만으로 공급자 타임아웃 비율을 산출할 수 없다. 승인된 환경에서 `scripts/smoke_chatbot_quality.py`의 타임아웃율과 오류율을 함께 확인한다.
 
+품질 스모크의 `end_to_end_latency_ms`는 재시도 대기와 실패한 시도를 포함한 클라이언트 총 소요시간이다. 엔드포인트별 p95와 표본 수를 함께 확인한다. `latency_ms`는 마지막 시도의 소요시간이며 이전 보고서와 비교할 때 사용한다. `request_error_rate`는 최종 HTTP 및 요청 오류 비율이고 기존 `error_rate`에는 품질 판정 실패도 포함된다. `timeout_rate`는 재시도 후 최종 결과의 타임아웃 비율이다. `retried_requests`와 `retry_count`로 재시도 규모를 함께 확인한다. 이전 보고서를 이어 실행하면 총 소요시간 표본 수가 전체 요청 수보다 적을 수 있다.
+
 ## 조정 절차
 
 1. 승인된 스테이징에서 캐시 적중과 미적중을 구분하고 채팅과 Coach 모드별로 충분한 표본을 수집한다. 실제 LLM 호출 비용을 사전에 확인한다.

@@ -275,6 +275,10 @@ class Settings(BaseSettings):
         "openrouter/free",
         validation_alias="COACH_OPENROUTER_FALLBACK_MODELS",
     )
+    coach_openrouter_disable_reasoning: bool = Field(
+        True,
+        validation_alias="COACH_OPENROUTER_DISABLE_REASONING",
+    )
     coach_brief_max_output_tokens: int = Field(
         8000, validation_alias="COACH_BRIEF_MAX_OUTPUT_TOKENS"
     )

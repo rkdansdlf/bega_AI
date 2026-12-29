@@ -141,6 +141,7 @@ COACH_OPENROUTER_BLOCKED_MODELS = {
 }
 COACH_OPENROUTER_RETRY_LIMIT = 1
 COACH_OPENROUTER_RETRY_BACKOFF_SECONDS = 0.75
+COACH_OPENROUTER_MAX_RETRY_BACKOFF_SECONDS = 8.0
 COACH_OPENROUTER_MAX_TOKENS = 4000
 
 
@@ -207,6 +208,50 @@ def _parse_openrouter_stream_delta(payload: Any) -> tuple[str, str]:
     return "", "empty_content"
 
 
+def _has_non_empty_reasoning_field(container: Any) -> bool:
+    if not isinstance(container, dict):
+        return False
+    for field in ("reasoning", "reasoning_content", "reasoning_details"):
+        value = container.get(field)
+        if isinstance(value, str) and value:
+            return True
+        if isinstance(value, (list, dict)) and value:
+            return True
+    return False
+
+
+def _inspect_openrouter_stream_meta(
+    payload: Any,
+) -> tuple[Optional[str], bool, Optional[str]]:
+    """SSE payload에서 resolved model, reasoning 유무, finish_reason을 추출합니다."""
+    if not isinstance(payload, dict):
+        return None, False, None
+
+    raw_model = payload.get("model")
+    resolved_model = (
+        raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+    )
+
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return resolved_model, False, None
+
+    first_choice = choices[0]
+    if not isinstance(first_choice, dict):
+        return resolved_model, False, None
+
+    raw_finish = first_choice.get("finish_reason")
+    finish_reason = (
+        raw_finish.strip()
+        if isinstance(raw_finish, str) and raw_finish.strip()
+        else None
+    )
+    has_reasoning = _has_non_empty_reasoning_field(
+        first_choice.get("delta")
+    ) or _has_non_empty_reasoning_field(first_choice.get("message"))
+    return resolved_model, has_reasoning, finish_reason
+
+
 def resolve_coach_openrouter_models(
     primary_model: str, fallback_models: list[str]
 ) -> list[str]:
@@ -231,7 +276,7 @@ def is_retryable_coach_openrouter_error(exc: Exception) -> bool:
     import httpx
 
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code >= 500
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
 
     return isinstance(
         exc,
@@ -587,6 +632,7 @@ async def _db_pool_metrics_loop(interval_seconds: int = 30) -> None:
 
 async def _poll_coach_failed_cache_metrics_once() -> None:
     """Publish a privacy-safe snapshot of Coach FAILED_LOCKED cache rows."""
+    from .coach.cache import COACH_ERROR_CODE_WHITESPACE
     from .observability.metrics import (
         AI_COACH_FAILED_LOCKED_CACHE_ENTRIES,
         AI_COACH_FAILED_LOCKED_CACHE_POLL_ERRORS_TOTAL,
@@ -609,7 +655,7 @@ async def _poll_coach_failed_cache_metrics_once() -> None:
                         """
                         WITH failed_cache AS (
                             SELECT
-                                LOWER(REGEXP_REPLACE(COALESCE(error_code, ''), '^[[:space:]]+|[[:space:]]+$', '', 'g')) AS failure_code,
+                                LOWER(BTRIM(COALESCE(error_code, ''), %s) COLLATE "C") AS failure_code,
                                 COALESCE(attempt_count, 0) AS attempt_count
                             FROM coach_analysis_cache
                             WHERE status = 'FAILED'
@@ -629,6 +675,7 @@ async def _poll_coach_failed_cache_metrics_once() -> None:
                         GROUP BY 1
                         """,
                         (
+                            COACH_ERROR_CODE_WHITESPACE,
                             sorted(ALLOWED_COACH_CACHE_ERROR_CODES),
                             sorted(RETRYABLE_CACHE_ERROR_CODES),
                             sorted(
@@ -693,6 +740,8 @@ async def _coach_failed_cache_recovery_loop() -> None:
         COACH_STREAM_CANCELLED_ERROR_CODE,
     )
 
+    from .coach.cache import COACH_ERROR_CODE_WHITESPACE
+
     retryable_codes = sorted(
         RETRYABLE_CACHE_ERROR_CODES - {COACH_STREAM_CANCELLED_ERROR_CODE}
     )
@@ -715,10 +764,7 @@ async def _coach_failed_cache_recovery_loop() -> None:
                     WHERE cache_key IN (
                         SELECT cache_key FROM coach_analysis_cache
                         WHERE status = 'FAILED'
-                          AND LOWER(REGEXP_REPLACE(
-                              COALESCE(error_code, ''),
-                              '^[[:space:]]+|[[:space:]]+$', '', 'g'
-                          )) = ANY(%s)
+                          AND LOWER(BTRIM(COALESCE(error_code, ''), %s) COLLATE "C") = ANY(%s)
                           AND attempt_count >= %s
                           AND updated_at < now() - make_interval(secs => %s)
                         ORDER BY updated_at ASC
@@ -728,6 +774,7 @@ async def _coach_failed_cache_recovery_loop() -> None:
                     RETURNING cache_key
                     """,
                         (
+                            COACH_ERROR_CODE_WHITESPACE,
                             retryable_codes,
                             COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
                             cooldown_seconds,
@@ -1380,29 +1427,20 @@ def get_coach_llm_generator():
                     model,
                 )
 
-            for retry_index in range(effective_retry_limit + 1):
-                payload = {
-                    "model": model,
-                    "messages": messages,
-                    "stream": True,
-                    "temperature": 0.2,
-                    "top_p": 0.6,
-                    "max_tokens": effective_max_tokens,
-                }
+            omit_reasoning = not bool(
+                getattr(settings, "coach_openrouter_disable_reasoning", True)
+            )
+            attempt_max_tokens = effective_max_tokens
 
+            for retry_index in range(effective_retry_limit + 1):
                 try:
                     attempt_started = perf_counter()
-                    logger.info(
-                        "[Coach LLM] Attempt start model=%s attempt=%d/%d timeout=%.1fs max_tokens=%d",
-                        model,
-                        retry_index + 1,
-                        effective_retry_limit + 1,
-                        effective_request_timeout_seconds,
-                        effective_max_tokens,
-                    )
                     chunk_count = 0
                     empty_choice_count = 0
                     malformed_chunk_count = 0
+                    reasoning_chunk_count = 0
+                    resolved_model: Optional[str] = None
+                    last_finish_reason: Optional[str] = None
                     client = get_shared_httpx_client(
                         (
                             "openrouter"
@@ -1415,110 +1453,187 @@ def get_coach_llm_generator():
                             max_keepalive_connections=10,
                         ),
                     )
-                    async with client.stream(
-                        "POST",
-                        f"{settings.openrouter_base_url.rstrip('/')}/chat/completions",
-                        json=payload,
-                        headers=headers,
-                    ) as response:
-                        if response.status_code >= 400 and response.status_code < 500:
-                            logger.error(
-                                "[Coach OpenRouter 4xx] Status: %s",
-                                response.status_code,
-                            )
-                        response.raise_for_status()
-                        async for line in response.aiter_lines():
-                            line = line.strip()
-                            if not line:
-                                continue
-                            if line.startswith("data: "):
-                                data_str = line[6:].strip()
-                                if data_str == "[DONE]":
-                                    break
-                                try:
-                                    data = json.loads(data_str)
-                                    delta, parse_reason = (
-                                        _parse_openrouter_stream_delta(data)
-                                    )
-                                    if parse_reason in {
-                                        "missing_choices",
-                                        "empty_choices",
-                                    }:
-                                        empty_choice_count += 1
-                                    elif parse_reason in {
-                                        "non_object_payload",
-                                        "malformed_choice",
-                                    }:
-                                        malformed_chunk_count += 1
-                                    if delta:
-                                        chunk_count += 1
-                                        yield delta
-                                except json.JSONDecodeError:
-                                    malformed_chunk_count += 1
-                                    continue
+                    for _reasoning_pass in range(2):
+                        payload: dict[str, Any] = {
+                            "model": model,
+                            "messages": messages,
+                            "stream": True,
+                            "temperature": 0.2,
+                            "top_p": 0.6,
+                            "max_tokens": attempt_max_tokens,
+                        }
+                        if not omit_reasoning:
+                            payload["reasoning"] = {"enabled": False}
+
+                        logger.info(
+                            "[Coach LLM] Attempt start model=%s attempt=%d/%d timeout=%.1fs max_tokens=%d reasoning_disabled=%s",
+                            model,
+                            retry_index + 1,
+                            effective_retry_limit + 1,
+                            effective_request_timeout_seconds,
+                            attempt_max_tokens,
+                            not omit_reasoning,
+                        )
+                        retry_without_reasoning = False
+                        chunk_count = 0
+                        empty_choice_count = 0
+                        malformed_chunk_count = 0
+                        reasoning_chunk_count = 0
+                        resolved_model = None
+                        last_finish_reason = None
+
+                        async with client.stream(
+                            "POST",
+                            f"{settings.openrouter_base_url.rstrip('/')}/chat/completions",
+                            json=payload,
+                            headers=headers,
+                        ) as response:
+                            if response.status_code == 400 and not omit_reasoning:
+                                logger.warning(
+                                    "[Coach LLM] Model %s returned HTTP 400 with reasoning disabled; retrying without reasoning parameter",
+                                    model,
+                                )
+                                omit_reasoning = True
+                                retry_without_reasoning = True
                             else:
-                                if line and not line.startswith(":"):
-                                    has_error_marker = "error" in line.lower()
-                                    logger.info(
-                                        "[Coach OpenRouter] Non-data stream line model=%s chars=%d contains_error=%s",
-                                        model,
-                                        len(line),
-                                        has_error_marker,
+                                if (
+                                    response.status_code >= 400
+                                    and response.status_code < 500
+                                ):
+                                    logger.error(
+                                        "[Coach OpenRouter 4xx] Status: %s",
+                                        response.status_code,
                                     )
-                                    if has_error_marker:
-                                        logger.error(
-                                            "[Coach OpenRouter] Non-data stream error line model=%s chars=%d",
-                                            model,
-                                            len(line),
-                                        )
+                                response.raise_for_status()
+                                async for line in response.aiter_lines():
+                                    line = line.strip()
+                                    if not line:
+                                        continue
+                                    if line.startswith("data: "):
+                                        data_str = line[6:].strip()
+                                        if data_str == "[DONE]":
+                                            break
+                                        try:
+                                            data = json.loads(data_str)
+                                            chunk_model, has_reasoning, finish = (
+                                                _inspect_openrouter_stream_meta(data)
+                                            )
+                                            if chunk_model and not resolved_model:
+                                                resolved_model = chunk_model
+                                            if has_reasoning:
+                                                reasoning_chunk_count += 1
+                                            if finish:
+                                                last_finish_reason = finish
+                                            delta, parse_reason = (
+                                                _parse_openrouter_stream_delta(data)
+                                            )
+                                            if parse_reason in {
+                                                "missing_choices",
+                                                "empty_choices",
+                                            }:
+                                                empty_choice_count += 1
+                                            elif parse_reason in {
+                                                "non_object_payload",
+                                                "malformed_choice",
+                                            }:
+                                                malformed_chunk_count += 1
+                                            if delta:
+                                                chunk_count += 1
+                                                yield delta
+                                        except json.JSONDecodeError:
+                                            malformed_chunk_count += 1
+                                            continue
+                                    else:
+                                        if line and not line.startswith(":"):
+                                            has_error_marker = "error" in line.lower()
+                                            logger.info(
+                                                "[Coach OpenRouter] Non-data stream line model=%s chars=%d contains_error=%s",
+                                                model,
+                                                len(line),
+                                                has_error_marker,
+                                            )
+                                            if has_error_marker:
+                                                logger.error(
+                                                    "[Coach OpenRouter] Non-data stream error line model=%s chars=%d",
+                                                    model,
+                                                    len(line),
+                                                )
+
+                        if retry_without_reasoning:
+                            continue
+                        break
 
                     if chunk_count == 0:
                         if malformed_chunk_count > 0:
                             empty_chunk_reason = "malformed_stream_payload"
+                        elif reasoning_chunk_count > 0:
+                            empty_chunk_reason = "reasoning_only_stream"
                         elif empty_choice_count > 0:
                             empty_chunk_reason = "empty_choices"
                         else:
                             empty_chunk_reason = "empty_chunk"
+                        resolved_label = resolved_model or "unknown"
+                        finish_label = last_finish_reason or "none"
                         error_msg = (
                             f"Empty response (0 chunks) from {model}. "
-                            f"reason={empty_chunk_reason}, empty_choices={empty_choice_count}, malformed={malformed_chunk_count}"
+                            f"reason={empty_chunk_reason}, resolved_model={resolved_label}, "
+                            f"reasoning_chunks={reasoning_chunk_count}, finish_reason={finish_label}, "
+                            f"empty_choices={empty_choice_count}, malformed={malformed_chunk_count}"
                         )
                         last_exception = RuntimeError(error_msg)
+                        if empty_chunk_reason == "reasoning_only_stream":
+                            attempt_max_tokens = clamp_coach_openrouter_max_tokens(
+                                max(attempt_max_tokens, COACH_OPENROUTER_MAX_TOKENS)
+                            )
                         if retry_index < effective_retry_limit:
                             logger.warning(
-                                "[Coach LLM Retry] model=%s retry_index=%d/%d reason=%s",
+                                "[Coach LLM Retry] model=%s resolved_model=%s retry_index=%d/%d reason=%s reasoning_chunks=%d finish_reason=%s next_max_tokens=%d",
                                 model,
+                                resolved_label,
                                 retry_index + 1,
                                 effective_retry_limit + 1,
                                 empty_chunk_reason,
+                                reasoning_chunk_count,
+                                finish_label,
+                                attempt_max_tokens,
                             )
                             await asyncio.sleep(
-                                COACH_OPENROUTER_RETRY_BACKOFF_SECONDS
-                                * (2**retry_index)
+                                min(
+                                    COACH_OPENROUTER_RETRY_BACKOFF_SECONDS
+                                    * (2**retry_index),
+                                    COACH_OPENROUTER_MAX_RETRY_BACKOFF_SECONDS,
+                                )
                             )
                             continue
                         logger.warning(
-                            "[Coach LLM] Empty response model=%s elapsed_sec=%.2f reason=%s empty_choices=%d malformed=%d",
+                            "[Coach LLM] Empty response model=%s resolved_model=%s elapsed_sec=%.2f reason=%s reasoning_chunks=%d finish_reason=%s empty_choices=%d malformed=%d",
                             model,
+                            resolved_label,
                             perf_counter() - attempt_started,
                             empty_chunk_reason,
+                            reasoning_chunk_count,
+                            finish_label,
                             empty_choice_count,
                             malformed_chunk_count,
                         )
                         break
                     if empty_choice_count > 0 or malformed_chunk_count > 0:
                         logger.info(
-                            "[Coach LLM StreamParse] model=%s chunk_count=%d empty_choices=%d malformed_chunks=%d",
+                            "[Coach LLM StreamParse] model=%s resolved_model=%s chunk_count=%d reasoning_chunks=%d empty_choices=%d malformed_chunks=%d",
                             model,
+                            resolved_model or "unknown",
                             chunk_count,
+                            reasoning_chunk_count,
                             empty_choice_count,
                             malformed_chunk_count,
                         )
                     logger.info(
-                        "[Coach LLM] Success model=%s elapsed_sec=%.2f chunk_count=%d empty_choices=%d malformed_chunks=%d",
+                        "[Coach LLM] Success model=%s resolved_model=%s elapsed_sec=%.2f chunk_count=%d reasoning_chunks=%d empty_choices=%d malformed_chunks=%d",
                         model,
+                        resolved_model or "unknown",
                         perf_counter() - attempt_started,
                         chunk_count,
+                        reasoning_chunk_count,
                         empty_choice_count,
                         malformed_chunk_count,
                     )
@@ -1537,7 +1652,11 @@ def get_coach_llm_generator():
                     last_exception = e
                     if retryable and retry_index < effective_retry_limit:
                         await asyncio.sleep(
-                            COACH_OPENROUTER_RETRY_BACKOFF_SECONDS * (2**retry_index)
+                            min(
+                                COACH_OPENROUTER_RETRY_BACKOFF_SECONDS
+                                * (2**retry_index),
+                                COACH_OPENROUTER_MAX_RETRY_BACKOFF_SECONDS,
+                            )
                         )
                         continue
                     break

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import subprocess
@@ -19,20 +20,25 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import psycopg
 
 # 프로젝트 루트를 Python path에 추가
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from app.coach.response_sanitizer import (
+    _sanitize_response_unsupported_numeric_claims,
+)
 from app.core.coach_validator import (
+    CoachResponse,
     classify_parse_error,
     parse_coach_response_with_meta,
     validate_coach_response,
 )
 from app.core.coach_grounding import (
     CoachFactSheet,
+    CoachGroundingValidationResult,
     collect_numeric_tokens,
     validate_response_against_fact_sheet,
 )
@@ -69,6 +75,8 @@ MODEL_NAME = "openrouter/free"
 CACHE_SCHEMA_VERSION = "v3"
 COACH_YEAR_MIN = 1982
 STALE_PENDING_HOURS = 3
+DEFAULT_BATCH_LLM_MAX_TOKENS = 4000
+DEFAULT_BATCH_LLM_EMPTY_CHUNK_RETRIES = 5
 FOCUS_SECTION_HEADERS: Dict[str, str] = {
     "recent_form": "## 최근 전력",
     "bullpen": "## 불펜 상태",
@@ -102,6 +110,8 @@ class RunOptions:
     dry_run: bool = False
     purge_invalid_years: bool = False
     cleanup_legacy: bool = False
+    llm_max_tokens: int = DEFAULT_BATCH_LLM_MAX_TOKENS
+    llm_empty_chunk_retries: int = DEFAULT_BATCH_LLM_EMPTY_CHUNK_RETRIES
 
 
 def parse_years(years_arg: str) -> List[int]:
@@ -494,6 +504,25 @@ def build_batch_fact_sheet(
     )
 
 
+def _sanitize_numeric_claims(
+    payload: Dict[str, Any],
+    unsupported_tokens: List[str],
+    fact_sheet: CoachFactSheet,
+) -> Optional[Tuple[CoachResponse, CoachGroundingValidationResult]]:
+    """Strip unsupported numbers; return None unless the result is still valid."""
+    stripped = _sanitize_response_unsupported_numeric_claims(
+        payload, unsupported_tokens=unsupported_tokens
+    )
+    try:
+        response = CoachResponse.model_validate(stripped)
+    except ValueError:
+        return None
+    validation = validate_response_against_fact_sheet(response.model_dump(), fact_sheet)
+    if validation.reasons:
+        return None
+    return response, validation
+
+
 async def _mark_failed(pool, cache_key: str, message: str) -> None:
     async with pool.connection() as conn:
         await conn.execute(
@@ -505,6 +534,32 @@ async def _mark_failed(pool, cache_key: str, message: str) -> None:
         await conn.commit()
 
 
+def _invoke_coach_llm(
+    coach_llm: Any,
+    messages: List[Dict[str, str]],
+    *,
+    max_tokens: Optional[int],
+    empty_chunk_retry_limit: Optional[int],
+):
+    """Pass batch tuning kwargs only when accepted by the LLM callable."""
+    try:
+        params = inspect.signature(coach_llm).parameters
+    except (TypeError, ValueError):
+        return coach_llm(messages)
+
+    accepts_var_kw = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    kwargs: Dict[str, Any] = {}
+    if max_tokens is not None and (accepts_var_kw or "max_tokens" in params):
+        kwargs["max_tokens"] = max_tokens
+    if empty_chunk_retry_limit is not None and (
+        accepts_var_kw or "empty_chunk_retry_limit" in params
+    ):
+        kwargs["empty_chunk_retry_limit"] = empty_chunk_retry_limit
+    return coach_llm(messages, **kwargs)
+
+
 async def generate_and_cache_team(
     pool,
     team_id: str,
@@ -514,6 +569,8 @@ async def generate_and_cache_team(
     skip_completed: bool,
     only_missing: bool,
     force_rebuild: bool = False,
+    llm_max_tokens: Optional[int] = None,
+    llm_empty_chunk_retries: Optional[int] = None,
 ) -> Dict[str, Any]:
     start = datetime.now()
     cache_key, cache_key_payload = build_coach_cache_key(
@@ -545,6 +602,8 @@ async def generate_and_cache_team(
         "validator_hard_fail": False,
         "normalization_applied": False,
         "normalization_reasons": [],
+        "unsupported_numeric_tokens": [],
+        "numeric_sanitized": False,
     }
 
     async with pool.connection() as conn:
@@ -635,7 +694,12 @@ async def generate_and_cache_team(
 
     try:
         chunks: List[str] = []
-        async for chunk in coach_llm(messages):
+        async for chunk in _invoke_coach_llm(
+            coach_llm,
+            messages,
+            max_tokens=llm_max_tokens,
+            empty_chunk_retry_limit=llm_empty_chunk_retries,
+        ):
             chunks.append(chunk)
         full_response = "".join(chunks)
     except Exception as exc:
@@ -662,6 +726,24 @@ async def generate_and_cache_team(
             parsed_payload,
             fact_sheet,
         )
+        unsupported_tokens = grounding_validation.unsupported_numeric_tokens
+        if unsupported_tokens:
+            result["unsupported_numeric_tokens"] = list(unsupported_tokens)
+            logger.warning(
+                "Unsupported numeric claims team=%s year=%s tokens=%s",
+                team_id,
+                year,
+                unsupported_tokens,
+            )
+        # 근거 없는 수치만 문제라면 실서비스 경로처럼 제거한 뒤 다시 검증한다.
+        if set(grounding_validation.reasons) == {"unsupported_numeric_claim"}:
+            sanitized = _sanitize_numeric_claims(
+                parsed_payload, unsupported_tokens, fact_sheet
+            )
+            if sanitized is not None:
+                parsed_response, grounding_validation = sanitized
+                parsed_payload = parsed_response.model_dump()
+                result["numeric_sanitized"] = True
         if grounding_validation.reasons:
             error_msg = ",".join(grounding_validation.reasons)
             if keep_previous:
@@ -757,6 +839,7 @@ async def summarize_results(
     )
     critical_over_limit_count = sum(1 for row in rows if row.get("critical_over_limit"))
     validator_fail_count = sum(1 for row in rows if row.get("validator_hard_fail"))
+    numeric_sanitized_count = sum(1 for row in rows if row.get("numeric_sanitized"))
     parse_success_count = sum(1 for row in rows if row.get("json_parse_ok"))
     normalization_applied_count = sum(
         1 for row in rows if row.get("normalization_applied")
@@ -833,6 +916,7 @@ async def summarize_results(
             round(parse_success_count / total, 4) if total else 0.0
         ),
         "validator_fail_count": validator_fail_count,
+        "numeric_sanitized_count": numeric_sanitized_count,
         "normalization_applied_count": normalization_applied_count,
         "warning_rate": round(warnings_total / success, 4) if success else 0.0,
         "critical_over_limit_rate": (
@@ -946,7 +1030,30 @@ def parse_args() -> RunOptions:
             " Only the weekly quality workflow passes this flag."
         ),
     )
+    parser.add_argument(
+        "--llm-max-tokens",
+        type=int,
+        default=DEFAULT_BATCH_LLM_MAX_TOKENS,
+        help=(
+            "Maximum output tokens per batch LLM call"
+            f" (default: {DEFAULT_BATCH_LLM_MAX_TOKENS})"
+        ),
+    )
+    parser.add_argument(
+        "--llm-empty-chunk-retries",
+        type=int,
+        default=DEFAULT_BATCH_LLM_EMPTY_CHUNK_RETRIES,
+        help=(
+            "Retry count on empty/reasoning-only stream responses per model"
+            f" (default: {DEFAULT_BATCH_LLM_EMPTY_CHUNK_RETRIES})"
+        ),
+    )
     args = parser.parse_args()
+
+    if args.llm_max_tokens < 256:
+        parser.error("--llm-max-tokens must be >= 256")
+    if args.llm_empty_chunk_retries < 0:
+        parser.error("--llm-empty-chunk-retries must be >= 0")
 
     resolver = TeamCodeResolver()
     years = parse_years(args.years)
@@ -971,6 +1078,8 @@ def parse_args() -> RunOptions:
         dry_run=args.dry_run,
         purge_invalid_years=args.purge_invalid_years,
         cleanup_legacy=args.cleanup_legacy,
+        llm_max_tokens=args.llm_max_tokens,
+        llm_empty_chunk_retries=args.llm_empty_chunk_retries,
     )
 
 
@@ -1094,6 +1203,8 @@ async def _run_batch(options: RunOptions, pool) -> int:
                     skip_completed=(not options.force_rebuild),
                     only_missing=(options.only_missing and not options.force_rebuild),
                     force_rebuild=options.force_rebuild,
+                    llm_max_tokens=options.llm_max_tokens,
+                    llm_empty_chunk_retries=options.llm_empty_chunk_retries,
                 )
             except Exception as exc:  # isolate DB/replace errors per key
                 logger.exception("Team %s %s failed with unexpected error", year, team)

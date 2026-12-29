@@ -101,9 +101,9 @@ def is_wrong_source(
             or str(doc.get("source_table")) in case.must_not_sources
         ):
             return True
-    if case.required_source_tables and top:
+    if case.required_source_tables:
         tables = {str(d.get("source_table")) for d in top}
-        if not tables & case.required_source_tables:
+        if not case.required_source_tables.issubset(tables):
             return True
     return False
 
@@ -128,6 +128,7 @@ def evaluate_case(
         "mrr": reciprocal_rank(ranking_keys, case.relevant),
         "ndcg@10": ndcg_at_k(ranking_keys, case.relevant, 10),
         "wrong_source": is_wrong_source(docs, case),
+        "missing_golden_keys": not case.expect_no_answer and not case.relevant,
         # expect_no_answer cases pass only when retrieval returns nothing.
         "no_answer_violation": bool(case.expect_no_answer and docs),
     }
