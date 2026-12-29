@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 import subprocess
 import sys
@@ -97,7 +99,7 @@ def test_contract_document_contains_named_requests_and_event_union() -> None:
     schemas = document["components"]["schemas"]
 
     assert document["openapi"] == "3.1.0"
-    assert document["info"]["version"] == "2.1.0"
+    assert document["info"]["version"] == "2.2.0"
     assert "ChatStreamRequest" in schemas
     assert "CoachAnalyzeRequest" in schemas
     assert "AiStreamV2Event" in schemas
@@ -151,3 +153,13 @@ def test_exporter_cli_imports_app_from_repository_root() -> None:
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_v2_chat_meta_keeps_the_response_fingerprint() -> None:
+    from app.streaming.versioned_sse import _canonical_chat_meta, _serialize_v2
+
+    fingerprint = {"prompt_hash": "abc", "llm_fallback_depth": 0}
+    for value in (fingerprint, None):
+        data = _canonical_chat_meta({"fingerprint": value, "provenance_hash": "x"})
+        event = _serialize_v2({"version": 2, "type": "chat.meta", "data": data})
+        assert json.loads(event["data"])["data"]["fingerprint"] == value
