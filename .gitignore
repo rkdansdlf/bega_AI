@@ -164,6 +164,7 @@ test_rag_search.py
 !/tests/test_internal_auth_unit.py
 !/tests/test_retrieval_pure_helpers.py
 !/tests/test_runtime_factory_helpers.py
+!/tests/test_baseball_agent_answers_split.py
 /.worktrees
 /.claude
 /CLAUDE.md
