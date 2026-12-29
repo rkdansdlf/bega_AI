@@ -46,6 +46,14 @@ def test_quality_workflow_has_batch_plan_dryrun_before_execute() -> None:
     )
 
 
+def test_quality_workflow_reads_coach_model_from_repository_variable() -> None:
+    workflow = _workflow_path("coach-quality-2025-weekly.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "COACH_OPENROUTER_MODEL: ${{ vars.COACH_OPENROUTER_MODEL }}" in workflow
+
+
 def test_warmup_workflow_uses_staging_only() -> None:
     workflow = _workflow_path("coach-warmup.yml").read_text(encoding="utf-8")
 

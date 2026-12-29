@@ -22,6 +22,9 @@ jobs:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY_STAGING }}
       LLM_PROVIDER: openrouter
       COACH_LLM_PROVIDER: openrouter
+      # Optional repository variable. When unset the value is empty and the
+      # app falls back to OPENROUTER_MODEL (default openrouter/free).
+      COACH_OPENROUTER_MODEL: ${{ vars.COACH_OPENROUTER_MODEL }}
 
     steps:
       - name: Checkout code
