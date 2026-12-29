@@ -166,6 +166,7 @@ test_rag_search.py
 !/tests/test_runtime_factory_helpers.py
 !/tests/test_baseball_agent_answers_split.py
 !/tests/test_baseball_agent_answers_explainer.py
+!/tests/test_baseball_agent_tools_split.py
 /.worktrees
 /.claude
 /CLAUDE.md
