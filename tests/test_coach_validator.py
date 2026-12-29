@@ -554,3 +554,114 @@ class TestCoachErrorMaskingHelpers:
 # ============================================================
 # Coach Evidence Helpers Tests
 # ============================================================
+
+
+class TestWhyItMattersNormalization:
+    """analysis.why_it_matters 정규화 및 보강 테스트"""
+
+    def test_scalar_string_why_it_matters_coerced_to_list(self):
+        from app.core.coach_validator import (
+            AnalysisSection,
+            CoachResponse,
+            validate_coach_response,
+        )
+
+        section = AnalysisSection(
+            why_it_matters="OPS 격차가 초반 득점 기대치를 높입니다."
+        )
+        assert section.why_it_matters == ["OPS 격차가 초반 득점 기대치를 높입니다."]
+
+        response = CoachResponse(
+            headline="테스트 헤드라인",
+            analysis=section,
+            detailed_markdown="## 코치 판단\n- 내용",
+            coach_note="선발 이닝 소화 여부를 먼저 확인해야 합니다.",
+        )
+        warnings = validate_coach_response(response)
+        assert all("why_it_matters" not in w for w in warnings)
+
+    def test_normalize_coach_payload_backfills_why_it_matters_from_markdown(self):
+        from app.core.coach_validator import normalize_coach_payload
+
+        payload = {
+            "headline": "SSG vs KT 전략 브리핑",
+            "key_metrics": [],
+            "analysis": {
+                "summary": "투수력 우위가 두드러집니다.",
+                "verdict": "선발 안정감이 후반 운영 폭을 넓힙니다.",
+                "why_it_matters": [],
+            },
+            "detailed_markdown": (
+                "## 코치 판단\n- 선발 우세.\n\n"
+                "## 왜 중요한가\n"
+                "- 팀 ERA 1위 흐름이 후반 불펜 부담을 낮춥니다.\n"
+                "- 장타 억제력이 접전 승률과 직결됩니다.\n\n"
+                "## 체크 포인트\n- 6회 이전 실점 여부 확인."
+            ),
+            "coach_note": "선발 5회 돌파 여부를 체크하세요.",
+        }
+
+        normalized, reasons = normalize_coach_payload(payload)
+        assert "backfill_empty_why_it_matters" in reasons
+        assert normalized["analysis"]["why_it_matters"] == [
+            "팀 ERA 1위 흐름이 후반 불펜 부담을 낮춥니다.",
+            "장타 억제력이 접전 승률과 직결됩니다.",
+        ]
+
+    def test_normalize_coach_payload_falls_back_to_verdict_and_swing_factors(self):
+        from app.core.coach_validator import normalize_coach_payload
+
+        payload_verdict = {
+            "headline": "테스트",
+            "key_metrics": [],
+            "analysis": {
+                "verdict": "불펜 과부하가 7회 이후 변수입니다.",
+                "swing_factors": ["선발 5이닝 소화 여부"],
+                "why_it_matters": [],
+            },
+            "detailed_markdown": "## 코치 판단\n- 요약",
+            "coach_note": "불펜 카드 소모를 확인하세요.",
+        }
+        normalized, reasons = normalize_coach_payload(payload_verdict)
+        assert "backfill_empty_why_it_matters" in reasons
+        assert normalized["analysis"]["why_it_matters"] == [
+            "불펜 과부하가 7회 이후 변수입니다."
+        ]
+
+        payload_swing = {
+            "headline": "테스트",
+            "key_metrics": [],
+            "analysis": {
+                "swing_factors": ["상위 타순 출루율 반등 여부"],
+                "why_it_matters": [],
+            },
+            "detailed_markdown": "## 코치 판단\n- 요약",
+            "coach_note": "상위 타순 연결을 확인하세요.",
+        }
+        normalized2, reasons2 = normalize_coach_payload(payload_swing)
+        assert "backfill_empty_why_it_matters" in reasons2
+        assert normalized2["analysis"]["why_it_matters"] == [
+            "상위 타순 출루율 반등 여부"
+        ]
+
+    def test_completely_empty_analysis_does_not_fabricate_why_it_matters(self):
+        from app.core.coach_validator import (
+            CoachResponse,
+            normalize_coach_payload,
+            validate_coach_response,
+        )
+
+        payload = {
+            "headline": "빈 분석 헤드라인",
+            "key_metrics": [],
+            "analysis": {},
+            "detailed_markdown": "",
+            "coach_note": "",
+        }
+        normalized, reasons = normalize_coach_payload(payload)
+        assert "backfill_empty_why_it_matters" not in reasons
+        assert normalized["analysis"].get("why_it_matters", []) == []
+
+        response = CoachResponse(**normalized)
+        warnings = validate_coach_response(response)
+        assert any("why_it_matters가 비어있습니다" in w for w in warnings)
