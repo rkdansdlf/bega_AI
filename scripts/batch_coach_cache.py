@@ -32,7 +32,9 @@ from app.coach.response_sanitizer import (
 )
 from app.core.coach_validator import (
     CoachResponse,
+    _load_json_object_with_repairs,
     classify_parse_error,
+    extract_json_from_response,
     parse_coach_response_with_meta,
     validate_coach_response,
 )
@@ -504,6 +506,33 @@ def build_batch_fact_sheet(
     )
 
 
+def _describe_why_it_matters_shape(raw_response: str) -> str:
+    """Describe the field as the model sent it, before normalization drops it.
+
+    Records only the type and item count, never the text.
+    """
+    json_text = extract_json_from_response(raw_response)
+    data = _load_json_object_with_repairs(json_text)[0] if json_text else None
+    if not isinstance(data, dict):
+        return "unparsed"
+
+    analysis = data.get("analysis")
+    if isinstance(analysis, dict) and "why_it_matters" in analysis:
+        value = analysis["why_it_matters"]
+        if value is None:
+            return "null"
+        if not isinstance(value, list):
+            return type(value).__name__
+        if value and not any(str(item or "").strip() for item in value):
+            return f"list_blank:{len(value)}"
+        return f"list:{len(value)}"
+    if "why_it_matters" in data:
+        return f"top_level:{type(data['why_it_matters']).__name__}"
+    if analysis is not None and not isinstance(analysis, dict):
+        return "analysis_not_object"
+    return "missing"
+
+
 def _sanitize_numeric_claims(
     payload: Dict[str, Any],
     unsupported_tokens: List[str],
@@ -604,6 +633,7 @@ async def generate_and_cache_team(
         "normalization_reasons": [],
         "unsupported_numeric_tokens": [],
         "numeric_sanitized": False,
+        "why_it_matters_raw_shape": None,
     }
 
     async with pool.connection() as conn:
@@ -714,6 +744,7 @@ async def generate_and_cache_team(
         return result
 
     full_response = _remove_duplicate_json_start(full_response)
+    result["why_it_matters_raw_shape"] = _describe_why_it_matters_shape(full_response)
     parsed_response, parse_error, parse_meta = parse_coach_response_with_meta(
         full_response
     )
