@@ -12,8 +12,7 @@ import logging
 import openai
 import os
 import secrets
-import time
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from dotenv import load_dotenv
 
@@ -176,6 +175,14 @@ from .chat_stream_semantic_guard import (  # noqa: F401 - re-exported
     _semantic_cache_quality_gate,
     _safe_serialize,
     _result_model_name,
+)
+
+from .chat_stream_pipeline import (  # noqa: F401 - re-exported
+    StreamPipelineDeps,
+    _close_live_stream_iterator,
+    chat_event_generator as _delegate_chat_event_generator,
+    chat_live_event_generator as _delegate_chat_live_event_generator,
+    chat_live_event_generator_body as _delegate_chat_live_event_generator_body,
 )
 
 
@@ -356,6 +363,23 @@ async def _request_is_disconnected(request: Optional[Request]) -> bool:
         return False
 
 
+def _build_stream_pipeline_deps() -> StreamPipelineDeps:
+    return StreamPipelineDeps(
+        get_settings_fn=get_settings,
+        request_is_disconnected_fn=_request_is_disconnected,
+        render_answer_fn=_render_answer,
+        build_fingerprint_fn=build_response_fingerprint,
+        save_response_caches_fn=_save_chat_response_caches,
+        record_cache_by_intent_fn=_record_cache_by_intent,
+        record_token_estimate_fn=record_chat_token_estimate,
+        log_cancelled_stream_fn=_log_cancelled_stream,
+        finalize_perf_payload_fn=_finalize_stream_perf_payload,
+        public_chat_error_fn=_public_chat_error,
+        temporary_error_event_fn=_temporary_generation_error_event,
+        fill_answer_sources_fn=_fill_stream_result_answer_sources,
+    )
+
+
 async def _chat_event_generator(
     *,
     request: Optional[Request],
@@ -367,284 +391,20 @@ async def _chat_event_generator(
     cache_key: Optional[str],
 ) -> AsyncGenerator[Dict[str, str], None]:
     """Build the SSE event stream while respecting downstream disconnects."""
-    stream_started_at = time.perf_counter()
-    first_message_ms: Optional[float] = None
-
-    def _mark_first_message() -> None:
-        nonlocal first_message_ms
-        if first_message_ms is None:
-            first_message_ms = round(
-                (time.perf_counter() - stream_started_at) * 1000,
-                2,
-            )
-
-    if error_payload:
-        if await _request_is_disconnected(request):
-            _log_cancelled_stream("before-error-status")
-            return
-        yield {
-            "event": "status",
-            "data": json.dumps({"message": "⚠️"}, ensure_ascii=False),
-        }
-        if await _request_is_disconnected(request):
-            _log_cancelled_stream("after-error-status")
-            return
-        yield {
-            "event": "error",
-            "data": json.dumps(error_payload, ensure_ascii=False),
-        }
-        if await _request_is_disconnected(request):
-            _log_cancelled_stream("after-error")
-            return
-        yield {"event": "done", "data": "[DONE]"}
-        return
-
-    if not result:
-        if not await _request_is_disconnected(request):
-            yield {"event": "done", "data": "[DONE]"}
-        return
-
-    if await _request_is_disconnected(request):
-        _log_cancelled_stream("before-status")
-        return
-
-    yield {
-        "event": "status",
-        "data": json.dumps({"message": "⏺️"}, ensure_ascii=False),
-    }
-
-    answer = result.get("answer")
-    full_response_chunks: List[str] = []
-    answer_stream_error: Optional[str] = None
-    stream_cancelled = False
-
-    if hasattr(answer, "__aiter__"):
-        try:
-            async for delta in answer:
-                if await _request_is_disconnected(request):
-                    stream_cancelled = True
-                    _log_cancelled_stream("downstream-disconnect")
-                    break
-                if not delta:
-                    continue
-                full_response_chunks.append(delta)
-                _mark_first_message()
-                yield {
-                    "event": "message",
-                    "data": json.dumps({"delta": delta}, ensure_ascii=False),
-                }
-        except asyncio.CancelledError:
-            stream_cancelled = True
-            _log_cancelled_stream("answer-iterator-cancelled")
-        except Exception as exc:  # noqa: BLE001
-            answer_stream_error = type(exc).__name__
-            logger.error(
-                "chat_stream answer iteration failed (error_type=%s)",
-                answer_stream_error,
-            )
-            fallback_text = (
-                "지금 답변이 중간에 잠깐 끊겼습니다. "
-                "같은 질문을 한 번 더 보내주시면 바로 다시 이어서 볼게요."
-            )
-            full_response_chunks.append(fallback_text)
-            _mark_first_message()
-            yield {
-                "event": "message",
-                "data": json.dumps({"delta": fallback_text}, ensure_ascii=False),
-            }
-            yield _temporary_generation_error_event()
-    else:
-        if await _request_is_disconnected(request):
-            stream_cancelled = True
-            _log_cancelled_stream("before-single-message")
-        else:
-            rendered = await _render_answer(result, style)
-            full_response_chunks.append(_ensure_quality_answer_text(rendered))
-            full_response_text = "".join(full_response_chunks)
-            _mark_first_message()
-            yield {
-                "event": "message",
-                "data": json.dumps({"delta": full_response_text}, ensure_ascii=False),
-            }
-
-    full_response_text = "".join(full_response_chunks)
-    if not stream_cancelled and await _request_is_disconnected(request):
-        stream_cancelled = True
-        _log_cancelled_stream("before-meta")
-
-    tool_results_raw = result.get("tool_results", [])
-    tool_results_serialized = _safe_serialize(tool_results_raw)
-    tool_calls_raw = result.get("tool_calls", [])
-    tool_calls_serialized = [
-        tc.to_dict() if hasattr(tc, "to_dict") else tc for tc in tool_calls_raw
-    ]
-
-    intent = result.get("intent")
-    public_error = None
-    internal_result_error = result.get("error")
-    if internal_result_error:
-        public_result_error = _public_chat_error(internal_result_error)
-        logger.warning(
-            "chat_stream user_error_hidden result_error=%s",
-            public_result_error,
-        )
-        public_error = public_result_error
-    if answer_stream_error:
-        logger.warning(
-            "chat_stream user_error_hidden stream_error_type=%s",
-            answer_stream_error,
-        )
-        public_error = "temporary_generation_issue"
-
-    finish_reason = (
-        "cancelled" if stream_cancelled else ("error" if public_error else "completed")
-    )
-    _fill_stream_result_answer_sources(
-        result,
-        stream_cancelled=stream_cancelled,
-        public_error=public_error,
-        answer_stream_error=answer_stream_error,
-    )
-    meta_payload_raw = {
-        "tool_calls": tool_calls_serialized,
-        "tool_results": tool_results_serialized,
-        "data_sources": result.get("data_sources", []),
-        "verified": bool(result.get("verified", False))
-        and not bool(answer_stream_error),
-        "visualizations": result.get("visualizations", []),
-        "style": style,
-        "cached": False,
-        "intent": intent,
-        "strategy": result.get("strategy"),
-        "planner_mode": result.get("planner_mode"),
-        "planner_cache_hit": bool(result.get("planner_cache_hit", False)),
-        "tool_execution_mode": result.get("tool_execution_mode"),
-        "grounding_mode": result.get("grounding_mode"),
-        "source_tier": result.get("source_tier"),
-        "answer_sources": result.get("answer_sources", []),
-        "as_of_date": result.get("as_of_date"),
-        "fallback_reason": result.get("fallback_reason"),
-        "fingerprint": build_response_fingerprint(get_settings(), result),
-        "claim_grounding": result.get("claim_grounding"),
-        "llm_attribution": result.get("llm_attribution"),
-        "fallback_answer_used": bool(result.get("fallback_answer_used", False))
-        or bool(answer_stream_error),
-        "model_usage": result.get("model_usage", []),
-        "model_usage_complete": not stream_cancelled and answer_stream_error is None,
-        "perf": _finalize_stream_perf_payload(
-            result.get("perf"),
-            first_message_ms=first_message_ms,
-        ),
-        "error": public_error,
-        "finish_reason": finish_reason,
-        "cancelled": stream_cancelled,
-    }
-
-    if stream_cancelled:
-        if cache_key and full_response_text:
-            logger.info(
-                "[ChatCache] SKIP save key=%s... reason=cancelled",
-                cache_key[:8],
-            )
-
-        if not await _request_is_disconnected(request):
-            meta_payload = _safe_serialize(meta_payload_raw)
-            yield {
-                "event": "meta",
-                "data": json.dumps(meta_payload, ensure_ascii=False),
-            }
-            yield {"event": "done", "data": "[DONE]"}
-        return
-    meta_payload = _safe_serialize(meta_payload_raw)
-    yield {
-        "event": "meta",
-        "data": json.dumps(meta_payload, ensure_ascii=False),
-    }
-
-    result_error = result.get("error") if isinstance(result, dict) else None
-    if (
-        cache_key
-        and full_response_text
-        and not result_error
-        and not public_error
-        and not bool(answer_stream_error)
-        and not _is_non_cacheable_response(full_response_text)
-    ):
-        from ..config import get_settings as _get_settings
-
-        _settings = _get_settings()
-        model_name = (
-            getattr(_settings, "coach_openrouter_model", None)
-            or getattr(_settings, "openrouter_model", None)
-            or getattr(_settings, "gemini_model", None)
-            or "unknown"
-        )
-        try:
-            await _save_chat_response_caches(
-                cache_key=cache_key,
-                question=question,
-                filters=filters,
-                intent=intent,
-                source_tier=result.get("source_tier"),
-                response_text=full_response_text,
-                model_name=model_name,
-                provenance=build_cache_provenance(
-                    result, build_response_fingerprint(get_settings(), result)
-                ),
-            )
-            logger.info(
-                "[ChatCache] SAVED key=%s... intent=%s",
-                cache_key[:8],
-                intent,
-            )
-            _record_cache_by_intent(intent, "miss")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[ChatCache] save failed (error_type=%s)", type(exc).__name__
-            )
-    if full_response_text and not result_error and not public_error:
-        record_chat_token_estimate(
-            get_settings(),
-            route="stream",
-            cache_state="generated",
+    async with aclosing(
+        _delegate_chat_event_generator(
+            request=request,
             question=question,
-            answer=full_response_text,
-            planner_mode=str(result.get("planner_mode") or "unknown"),
-            model_name=_result_model_name(result),
+            filters=filters,
+            style=style,
+            result=result,
+            error_payload=error_payload,
+            cache_key=cache_key,
+            deps=_build_stream_pipeline_deps(),
         )
-    elif cache_key and full_response_text:
-        if result_error:
-            reason = "result_error"
-        elif public_error or answer_stream_error:
-            reason = "public_or_stream_error"
-        else:
-            reason = "non_cacheable_response"
-        logger.info(
-            "[ChatCache] SKIP save key=%s... reason=%s",
-            cache_key[:8],
-            reason,
-        )
-
-    yield {"event": "done", "data": "[DONE]"}
-
-
-async def _close_live_stream_iterator(iterator: Any, *, source: str) -> None:
-    close_iterator = getattr(iterator, "aclose", None)
-    if not callable(close_iterator):
-        return
-    try:
-        await close_iterator()
-    except asyncio.CancelledError:
-        current_task = asyncio.current_task()
-        if current_task is None or current_task.cancelling():
-            raise
-        logger.warning("chat_stream %s cleanup was cancelled", source)
-    except Exception as exc:  # cleanup must not mask the stream outcome
-        logger.warning(
-            "chat_stream %s cleanup failed: %s",
-            source,
-            type(exc).__name__,
-        )
+    ) as events:
+        async for event in events:
+            yield event
 
 
 async def _chat_live_event_generator(
@@ -656,22 +416,19 @@ async def _chat_live_event_generator(
     cache_key: Optional[str],
     stream,
 ) -> AsyncGenerator[Dict[str, str], None]:
-    event_stream = _chat_live_event_generator_body(
-        request=request,
-        question=question,
-        filters=filters,
-        style=style,
-        cache_key=cache_key,
-        stream=stream,
-    )
-    try:
-        async for event in event_stream:
+    async with aclosing(
+        _delegate_chat_live_event_generator(
+            request=request,
+            question=question,
+            filters=filters,
+            style=style,
+            cache_key=cache_key,
+            stream=stream,
+            deps=_build_stream_pipeline_deps(),
+        )
+    ) as events:
+        async for event in events:
             yield event
-    finally:
-        try:
-            await _close_live_stream_iterator(event_stream, source="event stream")
-        finally:
-            await _close_live_stream_iterator(stream, source="upstream stream")
 
 
 async def _chat_live_event_generator_body(
@@ -683,259 +440,19 @@ async def _chat_live_event_generator_body(
     cache_key: Optional[str],
     stream,
 ) -> AsyncGenerator[Dict[str, str], None]:
-    settings = get_settings()
-    stream_started_at = time.perf_counter()
-    first_message_ms: Optional[float] = None
-    full_response_chunks: List[str] = []
-    buffered_meta: Dict[str, Any] = {}
-    answer_stream_error: Optional[str] = None
-    stream_cancelled = False
-
-    if await _request_is_disconnected(request):
-        _log_cancelled_stream("before-live-status")
-        return
-
-    yield {
-        "event": "status",
-        "data": json.dumps({"message": "⏺️"}, ensure_ascii=False),
-    }
-
-    def _mark_first_message() -> None:
-        nonlocal first_message_ms
-        if first_message_ms is None:
-            first_message_ms = round(
-                (time.perf_counter() - stream_started_at) * 1000,
-                2,
-            )
-
-    try:
-        async for event in stream:
-            if await _request_is_disconnected(request):
-                stream_cancelled = True
-                _log_cancelled_stream("downstream-disconnect-live")
-                break
-
-            event_type = event.get("type")
-            if event_type == "status":
-                status_message = str(event.get("message", "")).strip()
-                if status_message:
-                    yield {
-                        "event": "status",
-                        "data": json.dumps(
-                            {"message": status_message}, ensure_ascii=False
-                        ),
-                    }
-            elif event_type == "tool_start":
-                tool_name = str(event.get("tool", "")).strip()
-                if tool_name:
-                    yield {
-                        "event": "status",
-                        "data": json.dumps(
-                            {"message": f"{tool_name} 조회 중"}, ensure_ascii=False
-                        ),
-                    }
-            elif event_type == "tool_result":
-                tool_message = str(event.get("message", "")).strip()
-                if tool_message:
-                    yield {
-                        "event": "status",
-                        "data": json.dumps(
-                            {"message": tool_message}, ensure_ascii=False
-                        ),
-                    }
-            elif event_type == "answer_chunk":
-                delta = event.get("content")
-                if not delta:
-                    continue
-                full_response_chunks.append(delta)
-                _mark_first_message()
-                yield {
-                    "event": "message",
-                    "data": json.dumps({"delta": delta}, ensure_ascii=False),
-                }
-            elif event_type == "metadata":
-                raw_meta = event.get("data")
-                if isinstance(raw_meta, dict):
-                    buffered_meta = raw_meta
-    except asyncio.CancelledError:
-        stream_cancelled = True
-        _log_cancelled_stream("live-stream-cancelled")
-    except Exception as exc:  # noqa: BLE001
-        answer_stream_error = type(exc).__name__
-        logger.error(
-            "chat_stream process_query_stream iteration failed (error_type=%s)",
-            answer_stream_error,
-        )
-        fallback_text = (
-            "지금 답변이 중간에 잠깐 끊겼습니다. "
-            "같은 질문을 한 번 더 보내주시면 바로 다시 이어서 볼게요."
-        )
-        full_response_chunks.append(fallback_text)
-        _mark_first_message()
-        yield {
-            "event": "message",
-            "data": json.dumps({"delta": fallback_text}, ensure_ascii=False),
-        }
-        yield _temporary_generation_error_event()
-
-    full_response_text = "".join(full_response_chunks)
-    if not stream_cancelled and await _request_is_disconnected(request):
-        stream_cancelled = True
-        _log_cancelled_stream("before-live-meta")
-
-    tool_results_raw = buffered_meta.get("tool_results", [])
-    tool_results_serialized = _safe_serialize(tool_results_raw)
-    tool_calls_raw = buffered_meta.get("tool_calls", [])
-    tool_calls_serialized = [
-        tc.to_dict() if hasattr(tc, "to_dict") else tc for tc in tool_calls_raw
-    ]
-
-    public_error = None
-    internal_result_error = buffered_meta.get("error")
-    if internal_result_error:
-        public_result_error = _public_chat_error(internal_result_error)
-        logger.warning(
-            "chat_stream user_error_hidden result_error=%s",
-            public_result_error,
-        )
-        public_error = public_result_error
-    if answer_stream_error:
-        logger.warning(
-            "chat_stream user_error_hidden stream_error_type=%s",
-            answer_stream_error,
-        )
-        public_error = "temporary_generation_issue"
-
-    intent = buffered_meta.get("intent")
-    finish_reason = (
-        "cancelled" if stream_cancelled else ("error" if public_error else "completed")
-    )
-    _fill_stream_result_answer_sources(
-        buffered_meta,
-        stream_cancelled=stream_cancelled,
-        public_error=public_error,
-        answer_stream_error=answer_stream_error,
-    )
-    meta_payload_raw = {
-        "tool_calls": tool_calls_serialized,
-        "tool_results": tool_results_serialized,
-        "data_sources": buffered_meta.get("data_sources", []),
-        "verified": bool(buffered_meta.get("verified", False))
-        and not bool(answer_stream_error),
-        "visualizations": buffered_meta.get("visualizations", []),
-        "style": style,
-        "cached": False,
-        "intent": intent,
-        "strategy": buffered_meta.get("strategy"),
-        "planner_mode": buffered_meta.get("planner_mode"),
-        "planner_cache_hit": bool(buffered_meta.get("planner_cache_hit", False)),
-        "tool_execution_mode": buffered_meta.get("tool_execution_mode"),
-        "grounding_mode": buffered_meta.get("grounding_mode"),
-        "source_tier": buffered_meta.get("source_tier"),
-        "answer_sources": buffered_meta.get("answer_sources", []),
-        "as_of_date": buffered_meta.get("as_of_date"),
-        "fallback_reason": buffered_meta.get("fallback_reason"),
-        "fingerprint": build_response_fingerprint(get_settings(), buffered_meta),
-        "claim_grounding": buffered_meta.get("claim_grounding"),
-        "llm_attribution": buffered_meta.get("llm_attribution"),
-        "fallback_answer_used": bool(buffered_meta.get("fallback_answer_used", False))
-        or bool(answer_stream_error),
-        "model_usage": buffered_meta.get("model_usage", []),
-        "model_usage_complete": not stream_cancelled and answer_stream_error is None,
-        "perf": _finalize_stream_perf_payload(
-            buffered_meta.get("perf"),
-            first_message_ms=first_message_ms,
-        ),
-        "error": public_error,
-        "finish_reason": finish_reason,
-        "cancelled": stream_cancelled,
-    }
-
-    if stream_cancelled:
-        if cache_key and full_response_text:
-            logger.info(
-                "[ChatCache] SKIP save key=%s... reason=cancelled",
-                cache_key[:8],
-            )
-
-        if not await _request_is_disconnected(request):
-            meta_payload = _safe_serialize(meta_payload_raw)
-            yield {
-                "event": "meta",
-                "data": json.dumps(meta_payload, ensure_ascii=False),
-            }
-            yield {"event": "done", "data": "[DONE]"}
-        return
-    meta_payload = _safe_serialize(meta_payload_raw)
-    yield {
-        "event": "meta",
-        "data": json.dumps(meta_payload, ensure_ascii=False),
-    }
-
-    result_error = buffered_meta.get("error")
-    intent = buffered_meta.get("intent")
-    if (
-        cache_key
-        and full_response_text
-        and not result_error
-        and not public_error
-        and not bool(answer_stream_error)
-        and not _is_non_cacheable_response(full_response_text)
-    ):
-        model_name = (
-            getattr(settings, "coach_openrouter_model", None)
-            or getattr(settings, "openrouter_model", None)
-            or getattr(settings, "gemini_model", None)
-            or "unknown"
-        )
-        try:
-            await _save_chat_response_caches(
-                cache_key=cache_key,
-                question=question,
-                filters=filters,
-                intent=intent,
-                source_tier=buffered_meta.get("source_tier"),
-                response_text=full_response_text,
-                model_name=model_name,
-                provenance=build_cache_provenance(
-                    buffered_meta,
-                    build_response_fingerprint(get_settings(), buffered_meta),
-                ),
-            )
-            logger.info(
-                "[ChatCache] SAVED key=%s... intent=%s",
-                cache_key[:8],
-                intent,
-            )
-            _record_cache_by_intent(intent, "miss")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[ChatCache] save failed (error_type=%s)", type(exc).__name__
-            )
-    if full_response_text and not result_error and not public_error:
-        record_chat_token_estimate(
-            settings,
-            route="stream",
-            cache_state="generated",
+    async with aclosing(
+        _delegate_chat_live_event_generator_body(
+            request=request,
             question=question,
-            answer=full_response_text,
-            planner_mode=str(buffered_meta.get("planner_mode") or "unknown"),
-            model_name=_result_model_name(buffered_meta),
+            filters=filters,
+            style=style,
+            cache_key=cache_key,
+            stream=stream,
+            deps=_build_stream_pipeline_deps(),
         )
-    elif cache_key and full_response_text:
-        if result_error:
-            reason = "result_error"
-        elif public_error or answer_stream_error:
-            reason = "public_or_stream_error"
-        else:
-            reason = "non_cacheable_response"
-        logger.info(
-            "[ChatCache] SKIP save key=%s... reason=%s",
-            cache_key[:8],
-            reason,
-        )
-
-    yield {"event": "done", "data": "[DONE]"}
+    ) as events:
+        async for event in events:
+            yield event
 
 
 async def _stream_response(
