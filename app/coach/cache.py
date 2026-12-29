@@ -52,6 +52,11 @@ COACH_OCI_MAPPING_DEGRADED_ERROR_CODE = "oci_mapping_degraded"
 COACH_UNSUPPORTED_ENTITY_ERROR_CODE = "unsupported_entity_name"
 COACH_UNSUPPORTED_CLAIM_ERROR_CODE = "grounding_validation_failed"
 COACH_NON_RETRYABLE_ERROR_CODE = "non_retryable_internal_error"
+COACH_ERROR_CODE_WHITESPACE = (
+    " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680"
+    + "".join(chr(code) for code in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000"
+)
 COACH_CACHE_ERROR_MESSAGES: Dict[str, str] = {
     COACH_INTERNAL_ERROR_CODE: "분석 시스템 내부 오류로 캐시를 생성하지 못했습니다.",
     COACH_TOOL_FETCH_FAILED_CODE: "분석에 필요한 팀 데이터를 조회하지 못했습니다.",

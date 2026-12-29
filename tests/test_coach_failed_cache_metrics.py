@@ -10,6 +10,14 @@ import uuid
 
 import pytest
 
+
+def test_sql_error_code_trim_characters_match_python_strip():
+    from app.coach.cache import COACH_ERROR_CODE_WHITESPACE
+
+    assert set(COACH_ERROR_CODE_WHITESPACE) == {
+        chr(code) for code in range(0x110000) if chr(code).isspace()
+    }
+
 AI_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -148,6 +156,7 @@ async def test_poll_counts_only_locked_rows_with_allowlisted_failure_labels(
     monkeypatch,
 ) -> None:
     from app import deps
+    from app.coach.cache import COACH_ERROR_CODE_WHITESPACE
     from app.routers.coach import ALLOWED_COACH_CACHE_ERROR_CODES
 
     rows = [
@@ -181,7 +190,8 @@ async def test_poll_counts_only_locked_rows_with_allowlisted_failure_labels(
     assert "where status = 'failed'" in normalized_sql
     assert "attempt_count >= %s" in normalized_sql
     assert "group by 1" in normalized_sql
-    assert set(connection.cursor_value.params[0]) == ALLOWED_COACH_CACHE_ERROR_CODES
+    assert connection.cursor_value.params[0] == COACH_ERROR_CODE_WHITESPACE
+    assert set(connection.cursor_value.params[1]) == ALLOWED_COACH_CACHE_ERROR_CODES
     assert all(
         field not in normalized_sql
         for field in ("cache_key", "team_id", "year", "question")
@@ -293,13 +303,18 @@ async def test_poll_uses_psycopg_server_cursor_with_autocommit(monkeypatch) -> N
                     3,
                 ),
             )
+            await conn.execute(
+                "INSERT INTO coach_analysis_cache VALUES (%s, %s, %s, now()), (%s, %s, %s, now())",
+                ("FAILED", "\u00a0STREAM_CANCELLED\u3000", 3,
+                 "FAILED", "\u00a0COACH_LLM_TIMEOUT\u3000", 3),
+            )
 
         await deps._poll_coach_failed_cache_metrics_once()
 
         assert (
             backlog.values[(("failure_reason", "non_retryable_internal_error"),)] == 1
         )
-        assert backlog.values[(("failure_reason", "coach_llm_timeout"),)] == 2
+        assert backlog.values[(("failure_reason", "coach_llm_timeout"),)] == 3
         assert backlog.values[(("failure_reason", "unknown"),)] == 1
         assert success.values[()] == 1
     finally:

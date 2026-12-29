@@ -53,6 +53,15 @@ async def test_recovery_only_releases_old_retryable_failures_up_to_limit(monkeyp
             """,
             (COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,) * 8,
         )
+        await conn.execute(
+            "INSERT INTO coach_analysis_cache VALUES "
+            "(%s, 'FAILED', %s, %s, now() - interval '6 hours'), "
+            "(%s, 'FAILED', %s, %s, now() - interval '7 hours')",
+            (
+                "unicode_normalized", "\u00a0COACH_LLM_TIMEOUT\u3000", COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+                "unicode_cancelled", "\u00a0STREAM_CANCELLED\u3000", COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
+            ),
+        )
 
         class Pool:
             @asynccontextmanager
@@ -69,7 +78,7 @@ async def test_recovery_only_releases_old_retryable_failures_up_to_limit(monkeyp
         settings = SimpleNamespace(
             coach_failed_recovery_interval_seconds=60,
             coach_failed_recovery_cooldown_seconds=3600,
-            coach_failed_recovery_max_rows_per_cycle=1,
+            coach_failed_recovery_max_rows_per_cycle=2,
         )
         monkeypatch.setattr(deps, "get_settings", lambda: settings)
         monkeypatch.setattr(deps, "get_connection_pool", lambda: Pool())
@@ -81,6 +90,7 @@ async def test_recovery_only_releases_old_retryable_failures_up_to_limit(monkeyp
         remaining = {row[0] for row in await cursor.fetchall()}
         assert remaining == {
             "cancelled",
+            "unicode_cancelled",
             "oldest",
             "old",
             "recent",

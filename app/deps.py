@@ -632,6 +632,7 @@ async def _db_pool_metrics_loop(interval_seconds: int = 30) -> None:
 
 async def _poll_coach_failed_cache_metrics_once() -> None:
     """Publish a privacy-safe snapshot of Coach FAILED_LOCKED cache rows."""
+    from .coach.cache import COACH_ERROR_CODE_WHITESPACE
     from .observability.metrics import (
         AI_COACH_FAILED_LOCKED_CACHE_ENTRIES,
         AI_COACH_FAILED_LOCKED_CACHE_POLL_ERRORS_TOTAL,
@@ -654,7 +655,7 @@ async def _poll_coach_failed_cache_metrics_once() -> None:
                         """
                         WITH failed_cache AS (
                             SELECT
-                                LOWER(REGEXP_REPLACE(COALESCE(error_code, ''), '^[[:space:]]+|[[:space:]]+$', '', 'g')) AS failure_code,
+                                LOWER(BTRIM(COALESCE(error_code, ''), %s) COLLATE "C") AS failure_code,
                                 COALESCE(attempt_count, 0) AS attempt_count
                             FROM coach_analysis_cache
                             WHERE status = 'FAILED'
@@ -674,6 +675,7 @@ async def _poll_coach_failed_cache_metrics_once() -> None:
                         GROUP BY 1
                         """,
                         (
+                            COACH_ERROR_CODE_WHITESPACE,
                             sorted(ALLOWED_COACH_CACHE_ERROR_CODES),
                             sorted(RETRYABLE_CACHE_ERROR_CODES),
                             sorted(
@@ -738,6 +740,8 @@ async def _coach_failed_cache_recovery_loop() -> None:
         COACH_STREAM_CANCELLED_ERROR_CODE,
     )
 
+    from .coach.cache import COACH_ERROR_CODE_WHITESPACE
+
     retryable_codes = sorted(
         RETRYABLE_CACHE_ERROR_CODES - {COACH_STREAM_CANCELLED_ERROR_CODE}
     )
@@ -760,10 +764,7 @@ async def _coach_failed_cache_recovery_loop() -> None:
                     WHERE cache_key IN (
                         SELECT cache_key FROM coach_analysis_cache
                         WHERE status = 'FAILED'
-                          AND LOWER(REGEXP_REPLACE(
-                              COALESCE(error_code, ''),
-                              '^[[:space:]]+|[[:space:]]+$', '', 'g'
-                          )) = ANY(%s)
+                          AND LOWER(BTRIM(COALESCE(error_code, ''), %s) COLLATE "C") = ANY(%s)
                           AND attempt_count >= %s
                           AND updated_at < now() - make_interval(secs => %s)
                         ORDER BY updated_at ASC
@@ -773,6 +774,7 @@ async def _coach_failed_cache_recovery_loop() -> None:
                     RETURNING cache_key
                     """,
                         (
+                            COACH_ERROR_CODE_WHITESPACE,
                             retryable_codes,
                             COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
                             cooldown_seconds,

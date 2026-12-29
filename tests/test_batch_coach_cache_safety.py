@@ -975,6 +975,7 @@ async def test_failed_cache_recovery_limits_deletion_to_cooldown_retryable_rows(
     monkeypatch,
 ) -> None:
     from app import deps
+    from app.coach.cache import COACH_ERROR_CODE_WHITESPACE
     from app.routers.coach import (
         COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
         COACH_STREAM_CANCELLED_ERROR_CODE,
@@ -1027,14 +1028,14 @@ async def test_failed_cache_recovery_limits_deletion_to_cooldown_retryable_rows(
 
     normalized_query = " ".join(connection.query.split())
     assert "status = 'FAILED'" in normalized_query
-    assert "LOWER(REGEXP_REPLACE( COALESCE(error_code, '')," in normalized_query
-    assert "'^[[:space:]]+|[[:space:]]+$', '', 'g' )) = ANY(%s)" in normalized_query
+    assert 'LOWER(BTRIM(COALESCE(error_code, \'\'), %s) COLLATE "C") = ANY(%s)' in normalized_query
     assert "attempt_count >= %s" in normalized_query
     assert "updated_at < now() - make_interval(secs => %s)" in normalized_query
     assert "ORDER BY updated_at ASC" in normalized_query
     assert "LIMIT %s FOR UPDATE SKIP LOCKED" in normalized_query
     assert "RETURNING cache_key" in normalized_query
     assert connection.params == (
+        COACH_ERROR_CODE_WHITESPACE,
         sorted(RETRYABLE_CACHE_ERROR_CODES - {COACH_STREAM_CANCELLED_ERROR_CODE}),
         COACH_CACHE_MAX_RETRYABLE_ATTEMPTS,
         3600,
