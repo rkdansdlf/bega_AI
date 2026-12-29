@@ -25,6 +25,7 @@ jobs:
       # Optional repository variable. When unset the value is empty and the
       # app falls back to OPENROUTER_MODEL (default openrouter/free).
       COACH_OPENROUTER_MODEL: ${{ vars.COACH_OPENROUTER_MODEL }}
+      COACH_OPENROUTER_FALLBACK_MODELS: ${{ vars.COACH_OPENROUTER_FALLBACK_MODELS }}
 
     steps:
       - name: Checkout code
