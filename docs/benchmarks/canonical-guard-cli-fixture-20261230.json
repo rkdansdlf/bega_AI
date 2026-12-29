@@ -1,0 +1,1211 @@
+{
+  "identical": true,
+  "fixture": "test_canonical_matrix_payloads_pg.py",
+  "cases_per_phase": 12,
+  "runs": [
+    {
+      "workers": 1,
+      "wall_seconds": 0.233,
+      "report_seconds": 0.04,
+      "profile": {
+        "dual": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0297,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0119,
+              "p50_seconds": 0.0017,
+              "p95_seconds": 0.006,
+              "max_seconds": 0.006
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.0149,
+              "p50_seconds": 0.0021,
+              "p95_seconds": 0.0085,
+              "max_seconds": 0.0085
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0028,
+              "p50_seconds": 0.0005,
+              "p95_seconds": 0.0015,
+              "max_seconds": 0.0015
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 17,
+              "failed": 0,
+              "seconds": 0.0117
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0125
+            },
+            "team_last_game_date": {
+              "count": 5,
+              "failed": 0,
+              "seconds": 0.0026
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0085
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.006
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0027
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0024
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0021
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.002
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0017
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0015
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0015
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0005
+            }
+          ]
+        },
+        "canonical_only": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.011,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0048,
+              "p50_seconds": 0.0009,
+              "p95_seconds": 0.0016,
+              "max_seconds": 0.0016
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.005,
+              "p50_seconds": 0.001,
+              "p95_seconds": 0.002,
+              "max_seconds": 0.002
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0012,
+              "p50_seconds": 0.0003,
+              "p95_seconds": 0.0005,
+              "max_seconds": 0.0005
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.0046
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0049
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0011
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.002
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0016
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0015
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0011
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.001
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0009
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0009
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0008
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0005
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0003
+            }
+          ]
+        },
+        "comparison_seconds": 0.0
+      }
+    },
+    {
+      "workers": 4,
+      "wall_seconds": 0.1864,
+      "report_seconds": 0.03,
+      "profile": {
+        "dual": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0386,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0139,
+              "p50_seconds": 0.0034,
+              "p95_seconds": 0.0036,
+              "max_seconds": 0.0036
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.0215,
+              "p50_seconds": 0.0051,
+              "p95_seconds": 0.0058,
+              "max_seconds": 0.0058
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0032,
+              "p50_seconds": 0.0008,
+              "p95_seconds": 0.0009,
+              "max_seconds": 0.0009
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.0137
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0214
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0031
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0058
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0056
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0051
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0049
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0036
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0035
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0034
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0033
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0009
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0008
+            }
+          ]
+        },
+        "canonical_only": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0195,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0077,
+              "p50_seconds": 0.0019,
+              "p95_seconds": 0.0021,
+              "max_seconds": 0.0021
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.01,
+              "p50_seconds": 0.0024,
+              "p95_seconds": 0.0026,
+              "max_seconds": 0.0026
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0018,
+              "p50_seconds": 0.0004,
+              "p95_seconds": 0.0005,
+              "max_seconds": 0.0005
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.0077
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0099
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0017
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0026
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0026
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0024
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0024
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0021
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0019
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0019
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0018
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0005
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0005
+            }
+          ]
+        },
+        "comparison_seconds": 0.0
+      }
+    },
+    {
+      "workers": 4,
+      "wall_seconds": 0.1847,
+      "report_seconds": 0.02,
+      "profile": {
+        "dual": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0167,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0086,
+              "p50_seconds": 0.0021,
+              "p95_seconds": 0.0024,
+              "max_seconds": 0.0024
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.0064,
+              "p50_seconds": 0.0016,
+              "p95_seconds": 0.0017,
+              "max_seconds": 0.0017
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0017,
+              "p50_seconds": 0.0004,
+              "p95_seconds": 0.0005,
+              "max_seconds": 0.0005
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.0084
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0062
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0015
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0024
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0021
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0021
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.002
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0017
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0016
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0016
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0015
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0005
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0004
+            }
+          ]
+        },
+        "canonical_only": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0118,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0052,
+              "p50_seconds": 0.0013,
+              "p95_seconds": 0.0014,
+              "max_seconds": 0.0014
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.0051,
+              "p50_seconds": 0.0013,
+              "p95_seconds": 0.0013,
+              "max_seconds": 0.0013
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0014,
+              "p50_seconds": 0.0003,
+              "p95_seconds": 0.0004,
+              "max_seconds": 0.0004
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.0051
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.005
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0013
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0014
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0013
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0013
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0013
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0013
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0013
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0013
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0012
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0004
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0004
+            }
+          ]
+        },
+        "comparison_seconds": 0.0
+      }
+    },
+    {
+      "workers": 1,
+      "wall_seconds": 0.1852,
+      "report_seconds": 0.03,
+      "profile": {
+        "dual": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0231,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0099,
+              "p50_seconds": 0.0016,
+              "p95_seconds": 0.0046,
+              "max_seconds": 0.0046
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.0107,
+              "p50_seconds": 0.0025,
+              "p95_seconds": 0.0032,
+              "max_seconds": 0.0032
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0025,
+              "p50_seconds": 0.0004,
+              "p95_seconds": 0.0012,
+              "max_seconds": 0.0012
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 17,
+              "failed": 0,
+              "seconds": 0.0097
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0106
+            },
+            "team_last_game_date": {
+              "count": 5,
+              "failed": 0,
+              "seconds": 0.0023
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0046
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0032
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.003
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0025
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0022
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.002
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0016
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0015
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0012
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0005
+            }
+          ]
+        },
+        "canonical_only": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0116,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0048,
+              "p50_seconds": 0.0009,
+              "p95_seconds": 0.0017,
+              "max_seconds": 0.0017
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.0055,
+              "p50_seconds": 0.001,
+              "p95_seconds": 0.0025,
+              "max_seconds": 0.0025
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0013,
+              "p50_seconds": 0.0003,
+              "p95_seconds": 0.0005,
+              "max_seconds": 0.0005
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.0047
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0053
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0012
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0025
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0017
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0013
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0012
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.001
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0009
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0009
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0008
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0005
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0003
+            }
+          ]
+        },
+        "comparison_seconds": 0.0
+      }
+    },
+    {
+      "workers": 1,
+      "wall_seconds": 0.2297,
+      "report_seconds": 0.04,
+      "profile": {
+        "dual": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0229,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0098,
+              "p50_seconds": 0.0016,
+              "p95_seconds": 0.0047,
+              "max_seconds": 0.0047
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.0101,
+              "p50_seconds": 0.0022,
+              "p95_seconds": 0.0036,
+              "max_seconds": 0.0036
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.003,
+              "p50_seconds": 0.0005,
+              "p95_seconds": 0.0014,
+              "max_seconds": 0.0014
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 17,
+              "failed": 0,
+              "seconds": 0.0096
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0099
+            },
+            "team_last_game_date": {
+              "count": 5,
+              "failed": 0,
+              "seconds": 0.0027
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0047
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0036
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0023
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0022
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.002
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.002
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0016
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0015
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0014
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0007
+            }
+          ]
+        },
+        "canonical_only": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0121,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0051,
+              "p50_seconds": 0.0009,
+              "p95_seconds": 0.002,
+              "max_seconds": 0.002
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.0054,
+              "p50_seconds": 0.0009,
+              "p95_seconds": 0.0019,
+              "max_seconds": 0.0019
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0015,
+              "p50_seconds": 0.0003,
+              "p95_seconds": 0.0006,
+              "max_seconds": 0.0006
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.005
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0053
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0014
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.002
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0019
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0017
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0014
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0009
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0009
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0009
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0008
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0006
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0004
+            }
+          ]
+        },
+        "comparison_seconds": 0.0
+      }
+    },
+    {
+      "workers": 4,
+      "wall_seconds": 0.185,
+      "report_seconds": 0.03,
+      "profile": {
+        "dual": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0321,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0161,
+              "p50_seconds": 0.004,
+              "p95_seconds": 0.0041,
+              "max_seconds": 0.0041
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.013,
+              "p50_seconds": 0.0032,
+              "p95_seconds": 0.0034,
+              "max_seconds": 0.0034
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.003,
+              "p50_seconds": 0.0007,
+              "p95_seconds": 0.0008,
+              "max_seconds": 0.0008
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.0159
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0129
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0029
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0041
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.004
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.004
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0039
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=SSG",
+              "seconds": 0.0034
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=LG",
+              "seconds": 0.0033
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0032
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0031
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=NC",
+              "seconds": 0.0008
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=dual year=2022 team=KT",
+              "seconds": 0.0008
+            }
+          ]
+        },
+        "canonical_only": {
+          "operation_count": 12,
+          "operation_seconds_total": 0.0182,
+          "operations": {
+            "team_summary": {
+              "count": 4,
+              "total_seconds": 0.0077,
+              "p50_seconds": 0.0019,
+              "p95_seconds": 0.0021,
+              "max_seconds": 0.0021
+            },
+            "team_advanced_metrics": {
+              "count": 4,
+              "total_seconds": 0.009,
+              "p50_seconds": 0.0023,
+              "p95_seconds": 0.0023,
+              "max_seconds": 0.0023
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "total_seconds": 0.0015,
+              "p50_seconds": 0.0003,
+              "p95_seconds": 0.0005,
+              "max_seconds": 0.0005
+            }
+          },
+          "db_queries": {
+            "team_summary": {
+              "count": 16,
+              "failed": 0,
+              "seconds": 0.0076
+            },
+            "team_advanced_metrics": {
+              "count": 12,
+              "failed": 0,
+              "seconds": 0.0089
+            },
+            "team_last_game_date": {
+              "count": 4,
+              "failed": 0,
+              "seconds": 0.0014
+            }
+          },
+          "slowest_calls": [
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0023
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0023
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0023
+            },
+            {
+              "operation": "team_advanced_metrics",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0022
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=SSG",
+              "seconds": 0.0021
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.002
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=LG",
+              "seconds": 0.0019
+            },
+            {
+              "operation": "team_summary",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0018
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=NC",
+              "seconds": 0.0005
+            },
+            {
+              "operation": "team_last_game_date",
+              "context": "phase=canonical_only year=2022 team=KT",
+              "seconds": 0.0004
+            }
+          ]
+        },
+        "comparison_seconds": 0.0
+      }
+    }
+  ],
+  "wall_median_seconds": {
+    "1": 0.2297,
+    "4": 0.185
+  }
+}

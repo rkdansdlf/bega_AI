@@ -55,6 +55,8 @@ test_rag_search.py
 !/tests/test_coach_live_and_delayed_status.py
 !/tests/test_explicit_env_only.py
 !/tests/test_canonical_matrix_payloads_pg.py
+!/tests/bench_canonical_guard_cli.py
+!/tests/test_canonical_guard_benchmark.py
 !/tests/test_baseball_agent_deterministic_answers_split.py
 !/tests/test_llm_model_candidates.py
 !/tests/test_llm_provider_sse.py
