@@ -57,7 +57,7 @@ def build_contract_document() -> dict[str, Any]:
         "openapi": "3.1.0",
         "info": {
             "title": "Bega AI Stream Contract",
-            "version": "2.1.0",
+            "version": "2.2.0",
         },
         "paths": {},
         "components": {"schemas": schemas},
@@ -67,12 +67,15 @@ def build_contract_document() -> dict[str, Any]:
 def render_contract_json(document: dict[str, Any]) -> str:
     """Render stable UTF-8 JSON with one trailing newline."""
 
-    return json.dumps(
-        document,
-        ensure_ascii=False,
-        indent=2,
-        sort_keys=True,
-    ) + "\n"
+    return (
+        json.dumps(
+            document,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
 
 
 def _write_atomic(path: Path, content: str) -> None:
@@ -98,9 +101,10 @@ def main() -> int:
     rendered = render_contract_json(build_contract_document())
 
     if args.check:
-        if not CONTRACT_PATH.exists() or CONTRACT_PATH.read_text(
-            encoding="utf-8"
-        ) != rendered:
+        if (
+            not CONTRACT_PATH.exists()
+            or CONTRACT_PATH.read_text(encoding="utf-8") != rendered
+        ):
             print(
                 "AI stream contract artifact is out of date. "
                 "Run scripts/export_ai_stream_contract.py."
