@@ -151,3 +151,74 @@ def test_async_main_returns_failure_when_baseline_gate_fails(
     assert calls["baseline"] == 1
     assert fake_pool.opened is True
     assert fake_pool.closed is True
+
+
+def test_parse_args_defaults_batch_llm_tuning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(batch_coach_cache.sys, "argv", ["batch_coach_cache.py"])
+
+    options = batch_coach_cache.parse_args()
+    assert options.llm_max_tokens == 4000
+    assert options.llm_empty_chunk_retries == 5
+
+
+def test_parse_args_validates_batch_llm_tuning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        batch_coach_cache.sys,
+        "argv",
+        ["batch_coach_cache.py", "--llm-max-tokens", "100"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        batch_coach_cache.parse_args()
+    assert exc_info.value.code == 2
+
+    monkeypatch.setattr(
+        batch_coach_cache.sys,
+        "argv",
+        ["batch_coach_cache.py", "--llm-empty-chunk-retries", "-1"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        batch_coach_cache.parse_args()
+    assert exc_info.value.code == 2
+
+
+def test_invoke_coach_llm_respects_callable_signature() -> None:
+    async def one_arg_llm(messages):
+        yield f"len={len(messages)}"
+
+    captured: dict[str, object] = {}
+
+    async def full_llm(
+        messages,
+        max_tokens=None,
+        empty_chunk_retry_limit=None,
+    ):
+        captured["messages"] = messages
+        captured["max_tokens"] = max_tokens
+        captured["empty_chunk_retry_limit"] = empty_chunk_retry_limit
+        yield "ok"
+
+    async def run() -> tuple[list[str], list[str]]:
+        msgs = [{"role": "user", "content": "hi"}]
+        first = [
+            c
+            async for c in batch_coach_cache._invoke_coach_llm(
+                one_arg_llm, msgs, max_tokens=4000, empty_chunk_retry_limit=5
+            )
+        ]
+        second = [
+            c
+            async for c in batch_coach_cache._invoke_coach_llm(
+                full_llm, msgs, max_tokens=4000, empty_chunk_retry_limit=5
+            )
+        ]
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert first == ["len=1"]
+    assert second == ["ok"]
+    assert captured["max_tokens"] == 4000
+    assert captured["empty_chunk_retry_limit"] == 5

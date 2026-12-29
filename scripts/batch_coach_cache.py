@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import subprocess
@@ -19,7 +20,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
 
 import psycopg
 
@@ -69,6 +70,8 @@ MODEL_NAME = "openrouter/free"
 CACHE_SCHEMA_VERSION = "v3"
 COACH_YEAR_MIN = 1982
 STALE_PENDING_HOURS = 3
+DEFAULT_BATCH_LLM_MAX_TOKENS = 4000
+DEFAULT_BATCH_LLM_EMPTY_CHUNK_RETRIES = 5
 FOCUS_SECTION_HEADERS: Dict[str, str] = {
     "recent_form": "## 최근 전력",
     "bullpen": "## 불펜 상태",
@@ -102,6 +105,8 @@ class RunOptions:
     dry_run: bool = False
     purge_invalid_years: bool = False
     cleanup_legacy: bool = False
+    llm_max_tokens: int = DEFAULT_BATCH_LLM_MAX_TOKENS
+    llm_empty_chunk_retries: int = DEFAULT_BATCH_LLM_EMPTY_CHUNK_RETRIES
 
 
 def parse_years(years_arg: str) -> List[int]:
@@ -505,6 +510,32 @@ async def _mark_failed(pool, cache_key: str, message: str) -> None:
         await conn.commit()
 
 
+def _invoke_coach_llm(
+    coach_llm: Any,
+    messages: List[Dict[str, str]],
+    *,
+    max_tokens: Optional[int],
+    empty_chunk_retry_limit: Optional[int],
+):
+    """Pass batch tuning kwargs only when accepted by the LLM callable."""
+    try:
+        params = inspect.signature(coach_llm).parameters
+    except (TypeError, ValueError):
+        return coach_llm(messages)
+
+    accepts_var_kw = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    kwargs: Dict[str, Any] = {}
+    if max_tokens is not None and (accepts_var_kw or "max_tokens" in params):
+        kwargs["max_tokens"] = max_tokens
+    if empty_chunk_retry_limit is not None and (
+        accepts_var_kw or "empty_chunk_retry_limit" in params
+    ):
+        kwargs["empty_chunk_retry_limit"] = empty_chunk_retry_limit
+    return coach_llm(messages, **kwargs)
+
+
 async def generate_and_cache_team(
     pool,
     team_id: str,
@@ -514,6 +545,8 @@ async def generate_and_cache_team(
     skip_completed: bool,
     only_missing: bool,
     force_rebuild: bool = False,
+    llm_max_tokens: Optional[int] = None,
+    llm_empty_chunk_retries: Optional[int] = None,
 ) -> Dict[str, Any]:
     start = datetime.now()
     cache_key, cache_key_payload = build_coach_cache_key(
@@ -635,7 +668,12 @@ async def generate_and_cache_team(
 
     try:
         chunks: List[str] = []
-        async for chunk in coach_llm(messages):
+        async for chunk in _invoke_coach_llm(
+            coach_llm,
+            messages,
+            max_tokens=llm_max_tokens,
+            empty_chunk_retry_limit=llm_empty_chunk_retries,
+        ):
             chunks.append(chunk)
         full_response = "".join(chunks)
     except Exception as exc:
@@ -946,7 +984,30 @@ def parse_args() -> RunOptions:
             " Only the weekly quality workflow passes this flag."
         ),
     )
+    parser.add_argument(
+        "--llm-max-tokens",
+        type=int,
+        default=DEFAULT_BATCH_LLM_MAX_TOKENS,
+        help=(
+            "Maximum output tokens per batch LLM call"
+            f" (default: {DEFAULT_BATCH_LLM_MAX_TOKENS})"
+        ),
+    )
+    parser.add_argument(
+        "--llm-empty-chunk-retries",
+        type=int,
+        default=DEFAULT_BATCH_LLM_EMPTY_CHUNK_RETRIES,
+        help=(
+            "Retry count on empty/reasoning-only stream responses per model"
+            f" (default: {DEFAULT_BATCH_LLM_EMPTY_CHUNK_RETRIES})"
+        ),
+    )
     args = parser.parse_args()
+
+    if args.llm_max_tokens < 256:
+        parser.error("--llm-max-tokens must be >= 256")
+    if args.llm_empty_chunk_retries < 0:
+        parser.error("--llm-empty-chunk-retries must be >= 0")
 
     resolver = TeamCodeResolver()
     years = parse_years(args.years)
@@ -971,6 +1032,8 @@ def parse_args() -> RunOptions:
         dry_run=args.dry_run,
         purge_invalid_years=args.purge_invalid_years,
         cleanup_legacy=args.cleanup_legacy,
+        llm_max_tokens=args.llm_max_tokens,
+        llm_empty_chunk_retries=args.llm_empty_chunk_retries,
     )
 
 
@@ -1094,6 +1157,8 @@ async def _run_batch(options: RunOptions, pool) -> int:
                     skip_completed=(not options.force_rebuild),
                     only_missing=(options.only_missing and not options.force_rebuild),
                     force_rebuild=options.force_rebuild,
+                    llm_max_tokens=options.llm_max_tokens,
+                    llm_empty_chunk_retries=options.llm_empty_chunk_retries,
                 )
             except Exception as exc:  # isolate DB/replace errors per key
                 logger.exception("Team %s %s failed with unexpected error", year, team)
