@@ -129,6 +129,7 @@ class ChatMetaData(_StrictModel):
     perf: dict[str, JsonValue] = Field(default_factory=dict)
     model_usage: list[JsonValue] = Field(default_factory=list)
     model_usage_complete: bool | None = None
+    fingerprint: dict[str, JsonValue] | None = None
 
 
 class CoachStatusData(_StrictModel):
@@ -162,13 +163,16 @@ class CoachMetaData(_StrictModel):
     llm_skip_reason: str | None = None
     focus_section_missing: bool | None = None
     missing_focus_sections: list[str] = Field(default_factory=list)
-    generation_mode: Literal[
-        "deterministic_auto",
-        "deterministic_review",
-        "deterministic_preview",
-        "llm_manual",
-        "evidence_fallback",
-    ] | None = None
+    generation_mode: (
+        Literal[
+            "deterministic_auto",
+            "deterministic_review",
+            "deterministic_preview",
+            "llm_manual",
+            "evidence_fallback",
+        ]
+        | None
+    ) = None
     data_quality: Literal["grounded", "partial", "insufficient"] | None = None
     used_evidence: list[str] = Field(default_factory=list)
     grounding_warnings: list[str] = Field(default_factory=list)
@@ -189,9 +193,7 @@ class AiStreamHttpError(_StrictModel):
 
     @model_validator(mode="after")
     def validate_supported_versions(self) -> Self:
-        expected = (
-            ["1", "2"] if self.code == "AI_EVENT_VERSION_UNSUPPORTED" else []
-        )
+        expected = ["1", "2"] if self.code == "AI_EVENT_VERSION_UNSUPPORTED" else []
         if self.supported_versions != expected:
             raise ValueError("supported_versions does not match code")
         return self

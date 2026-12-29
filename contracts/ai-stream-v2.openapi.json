@@ -353,6 +353,21 @@
             "default": null,
             "title": "Fallback Triggered"
           },
+          "fingerprint": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Fingerprint"
+          },
           "finish_reason": {
             "anyOf": [
               {
@@ -1852,7 +1867,7 @@
   },
   "info": {
     "title": "Bega AI Stream Contract",
-    "version": "2.1.0"
+    "version": "2.2.0"
   },
   "openapi": "3.1.0",
   "paths": {}
