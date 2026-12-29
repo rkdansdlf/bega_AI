@@ -1,0 +1,51 @@
+{
+  "environment": "local-postgres; local embedding; existing 24 kbo_definitions chunks",
+  "exit_code": 1,
+  "summary": {
+    "cases": 5,
+    "recall@5": 0.0,
+    "recall@10": 0.0,
+    "mrr": 0.0,
+    "ndcg@10": 0.0,
+    "wrong_source_rate": 0.6,
+    "zero_hit_rate": 0.5,
+    "no_answer_violations": 0
+  },
+  "rows": [
+    {
+      "id": "ret-team-season-001",
+      "recall@10": 0.0,
+      "wrong_source": true,
+      "zero_hit": true,
+      "no_answer_violation": false
+    },
+    {
+      "id": "ret-team-season-002",
+      "recall@10": 0.0,
+      "wrong_source": true,
+      "zero_hit": true,
+      "no_answer_violation": false
+    },
+    {
+      "id": "ret-regulation-001",
+      "recall@10": 0.0,
+      "wrong_source": true,
+      "zero_hit": false,
+      "no_answer_violation": false
+    },
+    {
+      "id": "ret-definition-001",
+      "recall@10": 0.0,
+      "wrong_source": false,
+      "zero_hit": false,
+      "no_answer_violation": false
+    },
+    {
+      "id": "ret-no-answer-001",
+      "recall@10": null,
+      "wrong_source": false,
+      "zero_hit": true,
+      "no_answer_violation": false
+    }
+  ]
+}

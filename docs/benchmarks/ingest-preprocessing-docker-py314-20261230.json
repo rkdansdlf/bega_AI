@@ -1,0 +1,78 @@
+{
+  "python": "3.14.11",
+  "gil_enabled": true,
+  "workers": 4,
+  "repetitions": 3,
+  "input": "synthetic player_season_batting rows",
+  "results": [
+    {
+      "rows": 100,
+      "median_ms": {
+        "serial": 2.429,
+        "thread": 3.767
+      },
+      "samples_ms": {
+        "serial": [
+          2.516,
+          2.429,
+          2.39
+        ],
+        "thread": [
+          3.902,
+          3.767,
+          3.277
+        ]
+      },
+      "speedup_vs_serial": {
+        "thread": 0.645
+      },
+      "subinterpreter_error": "NotShareableError: args not shareable <- Exception: ImportError: module pydantic_core._pydantic_core does not support loading in subinterpreters"
+    },
+    {
+      "rows": 1000,
+      "median_ms": {
+        "serial": 26.132,
+        "thread": 33.076
+      },
+      "samples_ms": {
+        "serial": [
+          25.146,
+          27.943,
+          26.132
+        ],
+        "thread": [
+          28.455,
+          35.109,
+          33.076
+        ]
+      },
+      "speedup_vs_serial": {
+        "thread": 0.79
+      },
+      "subinterpreter_error": "NotShareableError: args not shareable <- Exception: ImportError: module pydantic_core._pydantic_core does not support loading in subinterpreters"
+    },
+    {
+      "rows": 5000,
+      "median_ms": {
+        "serial": 134.798,
+        "thread": 175.983
+      },
+      "samples_ms": {
+        "serial": [
+          130.876,
+          144.062,
+          134.798
+        ],
+        "thread": [
+          177.121,
+          173.779,
+          175.983
+        ]
+      },
+      "speedup_vs_serial": {
+        "thread": 0.766
+      },
+      "subinterpreter_error": "NotShareableError: args not shareable <- Exception: ImportError: module pydantic_core._pydantic_core does not support loading in subinterpreters"
+    }
+  ]
+}
