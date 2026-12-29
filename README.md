@@ -759,6 +759,12 @@ readiness를 통과시키지 마세요.
 -   **SSE 프록시**: 현재 배포의 ingress/proxy 설정에서 버퍼링과 타임아웃을 함께 점검
 -   **임베딩 프로바이더**: 용도에 맞게 OpenRouter, Gemini, OpenAI 중 선택
 
+## 📄 라이선스
+
+Copyright (c) 2026 BEGA. All Rights Reserved.
+
+본 저장소의 소스 코드 및 리소스는 별도 허가 없이 복제, 수정, 재배포 또는 상업적으로 이용할 수 없습니다.
+
 ----------
 
 <div align="left"><a href="#top">⬆ 돌아가기</a></div>
