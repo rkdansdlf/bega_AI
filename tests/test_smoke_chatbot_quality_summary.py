@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+from contextlib import contextmanager
 import json
 import sys
 from types import SimpleNamespace
@@ -8,6 +9,75 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import smoke_chatbot_quality as smoke
+
+
+@pytest.mark.parametrize("endpoint", ["completion", "stream"])
+def test_request_latency_includes_retry_wait(monkeypatch, endpoint: str) -> None:
+    clock = [0.0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(
+        smoke, "time", SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep)
+    )
+
+    class Client:
+        attempts = 0
+
+        def response(self):
+            self.attempts += 1
+            clock[0] += 0.1
+            return SimpleNamespace(
+                status_code=503 if self.attempts == 1 else 200,
+                headers={},
+                json=lambda: {"answer": "확인된 답변입니다."},
+                iter_lines=lambda: iter([
+                    "event: status", "data: {}", "event: message",
+                    'data: {"delta":"확인된 답변입니다."}', "event: meta", "data: {}",
+                    "event: done", "data: [DONE]",
+                ]),
+            )
+
+        def post(self, *args, **kwargs):
+            return self.response()
+
+        @contextmanager
+        def stream(self, *args, **kwargs):
+            yield self.response()
+
+    options = dict(history_payload=None, headers={}, rate_limit_retries=1, rate_limit_base_delay=1.5)
+    if endpoint == "completion":
+        result = smoke._check_completion(Client(), "http://local", "question", **options)
+    else:
+        result = smoke._check_stream(Client(), "http://local", "question", stream_style="markdown", **options)
+    assert result["latency_ms"] == 100.0
+    assert result["end_to_end_latency_ms"] == 1700.0
+    metrics = smoke._endpoint_metrics([result])
+    assert metrics["end_to_end_latency_ms"]["p95"] == 1700.0
+    assert metrics["request_error_rate"] == 0.0
+    assert metrics["retried_requests"] == 1
+    assert metrics["retry_count"] == 1
+
+
+def test_timeout_is_in_end_to_end_latency(monkeypatch) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(smoke, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+
+    class Client:
+        def post(self, *args, **kwargs):
+            clock[0] += 3.0
+            raise smoke.httpx.ReadTimeout("")
+
+    result = smoke._check_completion(
+        Client(), "http://local", "question", history_payload=None, headers={},
+        rate_limit_retries=0, rate_limit_base_delay=1.5,
+    )
+    metrics = smoke._endpoint_metrics([result])
+    assert result["latency_ms"] is None
+    assert metrics["end_to_end_latency_ms"]["p95"] == 3000.0
+    assert metrics["timeout_rate"] == 1.0
+    assert metrics["request_error_rate"] == 1.0
 
 
 def test_summarize_results_includes_latency_and_error_metrics() -> None:

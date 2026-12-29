@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from functools import wraps
 import json
 import os
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ import re
 import subprocess
 from threading import Event, Lock, Thread
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -589,6 +590,20 @@ def _fallback_metrics(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _measure_request(check: Callable[..., Dict[str, Any]]) -> Callable[..., Dict[str, Any]]:
+    """Measure the entire check, including retry delays and failed attempts."""
+
+    @wraps(check)
+    def measured(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        started = time.perf_counter()
+        result = check(*args, **kwargs)
+        result["end_to_end_latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
+        return result
+
+    return measured
+
+
+@_measure_request
 def _check_completion(
     client: httpx.Client,
     base_url: str,
@@ -665,7 +680,7 @@ def _check_completion(
                 "sample_response": body,
             }
         except Exception as exc:  # noqa: BLE001
-            last_error = str(exc)
+            last_error = f"{type(exc).__name__}: {exc}"
             if attempt >= attempts:
                 break
             delay = _transient_backoff(rate_limit_base_delay, attempt)
@@ -691,6 +706,7 @@ def _check_completion(
     }
 
 
+@_measure_request
 def _check_stream(
     client: httpx.Client,
     base_url: str,
@@ -841,7 +857,7 @@ def _check_stream(
                 time.sleep(_transient_backoff(rate_limit_base_delay, attempt))
                 continue
         except Exception as exc:  # noqa: BLE001
-            last_error = str(exc)
+            last_error = f"{type(exc).__name__}: {exc}"
             if attempt >= attempts:
                 break
             delay = _transient_backoff(rate_limit_base_delay, attempt)
@@ -1128,6 +1144,21 @@ def _endpoint_metrics(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         "p95": _percentile(latency_values, 0.95),
         "p99": _percentile(latency_values, 0.99),
     }
+    end_to_end = sorted(
+        float(item["end_to_end_latency_ms"])
+        for item in items
+        if isinstance(item.get("end_to_end_latency_ms"), (int, float))
+    )
+    request_errors = sum(
+        1
+        for item in items
+        if item.get("error") or item.get("status_code") not in (None, 200)
+    )
+    retries = [
+        max(0, item["attempt"] - 1)
+        for item in items
+        if isinstance(item.get("attempt"), int)
+    ]
 
     return {
         "total": total,
@@ -1137,6 +1168,15 @@ def _endpoint_metrics(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         "error_rate": _ratio(error_count, total),
         "timeout_rate": _ratio(timeout_count, total),
         "latency_ms": latency_summary,
+        "end_to_end_latency_ms": {
+            "count": len(end_to_end),
+            "p50": _percentile(end_to_end, 0.50),
+            "p95": _percentile(end_to_end, 0.95),
+            "p99": _percentile(end_to_end, 0.99),
+        },
+        "request_error_rate": _ratio(request_errors, total),
+        "retried_requests": sum(1 for count in retries if count > 0),
+        "retry_count": sum(retries),
         "quality_natural_chat_passed": sum(
             1 for item in items if item.get("quality", {}).get("natural_chat")
         ),
