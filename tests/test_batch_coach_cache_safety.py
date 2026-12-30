@@ -1116,3 +1116,39 @@ async def test_failure_after_stripping_keeps_reason_and_records_tokens(
     assert "9.999" in result["unsupported_numeric_tokens"]
     assert result["numeric_sanitized"] is False
     assert not any("'COMPLETED'" in sql for sql, _ in conn.executed_queries)
+
+
+# ---------------------------------------------------------------------------
+# why_it_matters raw shape diagnostics
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('{"analysis": {"why_it_matters": ["근거"]}}', "list:1"),
+        ('{"analysis": {"why_it_matters": []}}', "list:0"),
+        ('{"analysis": {"why_it_matters": ["", "  "]}}', "list_blank:2"),
+        ('{"analysis": {"why_it_matters": "근거"}}', "str"),
+        ('{"analysis": {"why_it_matters": {"a": 1}}}', "dict"),
+        ('{"analysis": {"why_it_matters": null}}', "null"),
+        ('{"analysis": {}}', "missing"),
+        ('{"why_it_matters": ["근거"], "analysis": {}}', "top_level:list"),
+        ('{"analysis": "요약"}', "analysis_not_object"),
+        ("JSON 없음", "unparsed"),
+    ],
+)
+def test_describe_why_it_matters_raw_shape(raw: str, expected: str) -> None:
+    assert batch_script._describe_why_it_matters_shape(raw) == expected
+
+
+@pytest.mark.asyncio
+async def test_report_records_why_it_matters_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _numeric_payload(
+        headline="타선과 마운드 균형 점검", summary="타선 흐름이 좋습니다."
+    )
+    payload["analysis"]["why_it_matters"] = "문자열로 온 판단 근거입니다."
+
+    result, _ = await _run_with_llm_response(monkeypatch, payload)
+
+    assert result["why_it_matters_raw_shape"] == "str"
