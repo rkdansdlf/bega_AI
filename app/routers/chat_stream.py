@@ -13,7 +13,7 @@ import openai
 import os
 import secrets
 from contextlib import aclosing, asynccontextmanager
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Coroutine, Dict, List, Optional
 from dotenv import load_dotenv
 
 
@@ -93,6 +93,33 @@ def _record_cache_by_intent(intent: str, result: str) -> None:
 
 
 logger = logging.getLogger(__name__)
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _on_background_task_done(task: asyncio.Task[Any], label: str) -> None:
+    _background_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning(
+            "[ChatStream] background task failed label=%s error_type=%s",
+            label,
+            type(exc).__name__,
+        )
+
+
+def _schedule_background_task(
+    coro: Coroutine[Any, Any, Any],
+    *,
+    label: str,
+) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(lambda done: _on_background_task_done(done, label))
+    return task
+
+
 # BEGA_EXPLICIT_ENV_ONLY 이면 .env 를 프로세스 환경에 주입하지 않는다(OCI_DB_URL 등이 새어 들어온다).
 if not explicit_env_only_enabled():
     load_dotenv()
@@ -793,7 +820,9 @@ async def chat_completion(
                     "[ChatCache] BYPASS stale key=%s... reason=non_cacheable_response",
                     cache_key[:8],
                 )
-                asyncio.create_task(_async_delete_cache_key(cache_key))
+                _schedule_background_task(
+                    _async_delete_cache_key(cache_key), label="cache_delete"
+                )
             else:
                 logger.info(
                     "[ChatCache] HIT key=%s... hit_count=%d",
@@ -801,7 +830,9 @@ async def chat_completion(
                     cached["hit_count"],
                 )
                 _record_cache_by_intent(cached.get("intent", "unknown"), "hit")
-                asyncio.create_task(_async_update_hit_count(cache_key))
+                _schedule_background_task(
+                    _async_update_hit_count(cache_key), label="cache_hit_count"
+                )
                 record_chat_token_estimate(
                     get_settings(),
                     route="completion",
@@ -1117,7 +1148,9 @@ async def chat_stream_post(
                     "[ChatCache] BYPASS stale key=%s... reason=non_cacheable_response",
                     cache_key[:8],
                 )
-                asyncio.create_task(_async_delete_cache_key(cache_key))
+                _schedule_background_task(
+                    _async_delete_cache_key(cache_key), label="cache_delete"
+                )
             else:
                 logger.info(
                     "[ChatCache] HIT key=%s... hit_count=%d",
@@ -1126,7 +1159,9 @@ async def chat_stream_post(
                 )
                 _record_cache_by_intent(cached.get("intent", "unknown"), "hit")
                 # hit_count는 background에서 업데이트 (응답 지연 없음)
-                asyncio.create_task(_async_update_hit_count(cache_key))
+                _schedule_background_task(
+                    _async_update_hit_count(cache_key), label="cache_hit_count"
+                )
                 record_chat_token_estimate(
                     get_settings(),
                     route="stream",
