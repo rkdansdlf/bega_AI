@@ -83,6 +83,18 @@ from .rag_postprocess import (  # noqa: F401 - re-exported
     _append_unique_term,
     _build_rrf_keyword,
 )
+from .rag_retrieval_stages import (  # noqa: F401 - re-exported
+    _new_retrieval_state,
+    _record_retrieval_state_error,
+    embed_query_for_retrieval,
+    guard_and_rerank_docs,
+    record_pipeline_retrieval_event,
+    rerank_docs_by_score,
+    run_multi_query_retrieval,
+    run_single_query_retrieval,
+    search_documents_for_embedding,
+    should_use_single_query_retrieval,
+)
 from .rag_static_routes import (  # noqa: F401 - re-exported
     _STATIC_KBO_TEAMS,
     _STATIC_TEAM_STADIUMS,
@@ -558,33 +570,6 @@ def _meta_cache_key(meta: Dict[str, Any]) -> str:
         )
     except (TypeError, ValueError):
         return str(meta)
-
-
-def _new_retrieval_state() -> RetrievalState:
-    return {
-        "db_error": None,
-        "embedding_error": None,
-        "partial_errors": [],
-        "error_type": None,
-    }
-
-
-def _record_retrieval_state_error(
-    retrieval_state: Optional[RetrievalState],
-    *,
-    error_type: str,
-    message: str,
-) -> None:
-    if retrieval_state is None:
-        return
-    retrieval_state["error_type"] = error_type
-    if error_type == "db_unavailable":
-        retrieval_state["db_error"] = message
-    elif error_type == "embedding_failed":
-        retrieval_state["embedding_error"] = message
-    partial_errors = retrieval_state.setdefault("partial_errors", [])
-    if isinstance(partial_errors, list):
-        partial_errors.append({"error_type": error_type, "message": message})
 
 
 def _resolve_default_season_year(settings: Settings) -> int:
@@ -1132,100 +1117,27 @@ class RAGPipeline:
         intent: str = "",
         retrieval_state: Optional[RetrievalState] = None,
     ) -> List[Dict[str, Any]]:
-        search_query = query
-        if use_hyde:
-            hyde_prompt = HYDE_PROMPT.format(question=query)
-            hyde_messages = [{"role": "user", "content": hyde_prompt}]
-
-            try:
-                hypothetical_document = await self._generate(hyde_messages)
-                search_query = hypothetical_document
-            except Exception:
-                search_query = query
-
-        limit = limit or self.settings.default_search_limit
-        _embed_start = _rag_perf_counter()
-        try:
-            embedding = await async_embed_query(search_query, self.settings)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "[RAG] Query embedding failed; returning zero retrieval results error_type=%s",
-                type(exc).__name__,
-            )
-            _record_retrieval_state_error(
-                retrieval_state,
-                error_type="embedding_failed",
-                message=str(exc),
-            )
-            return []
-        finally:
-            try:
-                AI_RAG_STAGE_DURATION_SECONDS.labels(stage="embed").observe(
-                    _rag_perf_counter() - _embed_start
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        if not embedding:
-            _record_retrieval_state_error(
-                retrieval_state,
-                error_type="embedding_failed",
-                message="empty embedding",
-            )
-            return []
-
-        keyword = _build_rrf_keyword(query, entity_filter)
-        logger.debug(
-            "[RAG] RRF terms prepared keyword_chars=%d query_chars=%d",
-            len(keyword),
-            len(query),
+        return await run_single_query_retrieval(
+            query,
+            settings=self.settings,
+            limit=limit,
+            filters=filters,
+            entity_filter=entity_filter,
+            use_hyde=use_hyde,
+            intent=intent,
+            oracle_rag=self._oracle_rag,
+            retrieval_state=retrieval_state,
+            checkout_rag_conn=self._checkout_rag_conn,
+            embed_query_fn=async_embed_query,
+            similarity_search_fn=similarity_search,
+            oracle_similarity_search_fn=oracle_similarity_search,
+            build_rrf_keyword_fn=_build_rrf_keyword,
+            resolve_embedding_model_fn=resolve_embedding_model,
+            generate_fn=self._generate,
+            perf_counter_fn=_rag_perf_counter,
+            stage_duration_metric=AI_RAG_STAGE_DURATION_SECONDS,
+            stage_logger=logger,
         )
-        _search_start = _rag_perf_counter()
-        try:
-            # 풀 모드: 매 호출마다 풀에서 짧게 커넥션을 빌림 (멀티 variation 병렬 가능)
-            # 단일 커넥션 모드: 기존 방식 유지 (테스트/스크립트용)
-            async with self._checkout_rag_conn() as conn:
-                if self._oracle_rag:
-                    docs = await oracle_similarity_search(
-                        conn,
-                        embedding,
-                        limit=limit,
-                        filters=filters,
-                        keyword=keyword,
-                        intent=intent,
-                    )
-                else:
-                    docs = await similarity_search(
-                        conn,
-                        embedding,
-                        limit=limit,
-                        filters=filters,
-                        keyword=keyword,
-                        settings=self.settings,
-                        embedding_model=(
-                            resolve_embedding_model(self.settings)
-                            if getattr(self.settings, "embed_provider", None)
-                            else None
-                        ),
-                    )
-        except DBRetrievalError as exc:
-            logger.error(
-                "[RAG] DB retrieval error in retrieve() error_type=%s",
-                type(exc).__name__,
-            )
-            _record_retrieval_state_error(
-                retrieval_state,
-                error_type="db_unavailable",
-                message=str(exc.cause),
-            )
-            return []
-        finally:
-            try:
-                AI_RAG_STAGE_DURATION_SECONDS.labels(stage="search").observe(
-                    _rag_perf_counter() - _search_start
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        return docs
 
     async def retrieve_with_multi_query(
         self,
@@ -1242,57 +1154,20 @@ class RAGPipeline:
         Multi-query retrieval을 사용하여 검색 품질을 향상시킵니다.
         여러 쿼리 변형으로 검색하고 결과를 결합합니다.
         """
-        logger.info("[RAG] Multi-query retrieval query_chars=%d", len(query))
-
-        # 규칙 기반 쿼리 확장
-        rule_variation_cap = max(
-            1,
-            int(
-                getattr(
-                    self.settings,
-                    "retrieval_multi_query_rule_variation_max",
-                    5,
-                )
-            ),
-        )
-        query_variations = self.query_transformer.expand_query_with_rules(
+        return await run_multi_query_retrieval(
             query,
             entity_filter,
-            max_variations=rule_variation_cap,
-        )
-
-        # LLM 기반 쿼리 확장 (선택적)
-        if use_llm_expansion and len(query_variations) < 3:
-            try:
-                llm_variations = await self.query_transformer.llm_expand_query(query)
-                query_variations.extend(llm_variations)
-            except Exception as e:
-                logger.warning(
-                    "[RAG] LLM query expansion failed error_type=%s",
-                    type(e).__name__,
-                )
-
-        # Multi-query retrieval 수행
-        effective_limit = max(1, int(limit or self.settings.default_search_limit))
-        effective_limit_per_query = max(
-            int(self.settings.retrieval_multi_query_limit_per_query),
-            effective_limit,
-        )
-
-        docs = await multi_query_retrieval(
-            query_variations,
-            self.retrieve,
-            filters or {},
-            entity_filter=entity_filter,
-            limit_per_query=effective_limit_per_query,
-            limit=effective_limit,
+            settings=self.settings,
+            query_transformer=self.query_transformer,
+            retrieve_fn=self.retrieve,
+            multi_query_fn=multi_query_retrieval,
+            filters=filters,
+            use_llm_expansion=use_llm_expansion,
+            limit=limit,
             intent=intent,
             retrieval_state=retrieval_state,
-            settings=self.settings,
+            stage_logger=logger,
         )
-
-        logger.info(f"[RAG] Multi-query retrieval returned {len(docs)} documents")
-        return docs
 
     def _should_use_single_query_retrieval(
         self,
@@ -1302,22 +1177,14 @@ class RAGPipeline:
         entity_filter: Any,
         final_filters: Dict[str, Any],
     ) -> bool:
-        if not bool(
-            getattr(self.settings, "retrieval_single_query_for_strict_entity", True)
-        ):
-            return False
-        if bool(search_strategy.get("is_ranking_query")):
-            return False
-        if getattr(entity_filter, "player_name", None):
-            query_lower = query.lower()
-            return any(
-                keyword in query_lower for keyword in _FORCE_PLAYER_FAST_PATH_KEYWORDS
-            )
-        if final_filters.get("source_table"):
-            return True
-        if getattr(entity_filter, "team_id", None):
-            return True
-        return False
+        return should_use_single_query_retrieval(
+            settings=self.settings,
+            query=query,
+            search_strategy=search_strategy,
+            entity_filter=entity_filter,
+            final_filters=final_filters,
+            force_player_fast_path_keywords=_FORCE_PLAYER_FAST_PATH_KEYWORDS,
+        )
 
     async def _guard_and_rerank(
         self,
@@ -1330,68 +1197,23 @@ class RAGPipeline:
         retrieval_state: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Drop chunks that contradict the asked player/team/season, then rerank."""
-        info: Dict[str, Any] = {
-            "relevance_guard_dropped": 0,
-            "reranker": "none",
-            "reranker_version": None,
-            "reranker_degraded": False,
-        }
-        if docs and bool(getattr(self.settings, "rag_relevance_guard_enabled", True)):
-            protected = protected_filter_keys(
-                final_filters, intent=intent, is_regulation=is_regulation
-            )
-            constraints = {k: final_filters.get(k) for k in protected}
-            guard = apply_relevance_guard(docs, constraints)
-            if guard.dropped:
-                logger.info(
-                    "[RAG] relevance guard dropped %d/%d docs: %s",
-                    len(guard.dropped),
-                    len(docs),
-                    guard.reasons[:3],
-                )
-                info["relevance_guard_dropped"] = len(guard.dropped)
-                docs = guard.kept
-        reranker = build_reranker(self.settings) if docs else None
-        if reranker is not None:
-            candidate_limit = max(
-                1, int(getattr(self.settings, "rag_rerank_candidate_limit", 20) or 20)
-            )
-            context_limit = max(
-                1, int(getattr(self.settings, "rag_context_limit", 10) or 10)
-            )
-            outcome = await reranker.rerank(
-                query, docs[:candidate_limit], context_limit
-            )
-            docs = outcome.docs
-            info.update(
-                reranker=outcome.reranker,
-                reranker_version=outcome.version,
-                reranker_degraded=outcome.degraded,
-            )
-        if retrieval_state is not None:
-            retrieval_state["retrieval_quality"] = info
-        return docs
+        return await guard_and_rerank_docs(
+            query,
+            docs,
+            settings=self.settings,
+            final_filters=final_filters,
+            intent=intent,
+            is_regulation=is_regulation,
+            protected_filter_keys_fn=protected_filter_keys,
+            apply_relevance_guard_fn=apply_relevance_guard,
+            build_reranker_fn=build_reranker,
+            retrieval_state=retrieval_state,
+            stage_logger=logger,
+        )
 
     def _rerank_docs(self, docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """v1 rerank interface; disabled by default and uses existing scores only."""
-        if not bool(getattr(self.settings, "rag_rerank_enabled", False)):
-            return docs
-        candidate_limit = max(
-            1, int(getattr(self.settings, "rag_rerank_candidate_limit", 20) or 20)
-        )
-        context_limit = max(
-            1, int(getattr(self.settings, "rag_context_limit", 10) or 10)
-        )
-        candidates = docs[:candidate_limit]
-        candidates.sort(
-            key=lambda doc: (
-                float(doc.get("combined_score") or 0.0),
-                float(doc.get("similarity") or 0.0),
-                float(doc.get("quality_score") or 0.0),
-            ),
-            reverse=True,
-        )
-        return candidates[:context_limit]
+        return rerank_docs_by_score(self.settings, docs)
 
     async def _record_retrieval_event(
         self,
@@ -1410,66 +1232,27 @@ class RAGPipeline:
         fallback_stage: Optional[str] = "none",
         quality_info: Optional[Dict[str, Any]] = None,
     ) -> None:
-        selected = selected_docs if selected_docs is not None else docs
-        rewritten_queries = [
-            str(doc.get("_source_query")) for doc in docs if doc.get("_source_query")
-        ]
-        seen_queries: set[str] = set()
-        unique_rewritten_queries: List[str] = []
-        for rewritten_query in rewritten_queries:
-            if rewritten_query in seen_queries:
-                continue
-            seen_queries.add(rewritten_query)
-            unique_rewritten_queries.append(rewritten_query)
-
-        def _doc_id(doc: Dict[str, Any]) -> Any:
-            return doc.get("id")
-
-        scores = [
-            {
-                "id": _doc_id(doc),
-                "similarity": doc.get("similarity"),
-                "combined_score": doc.get("combined_score"),
-                "keyword_rank_val": doc.get("keyword_rank_val"),
-                "quality_score": doc.get("quality_score"),
-            }
-            for doc in docs
-        ]
-        if original_filters is None and actual_filters is None and not fallback_used:
-            metadata_filter = final_filters
-        else:
-            metadata_filter = _build_retrieval_event_filter(
-                original_filters or final_filters,
-                actual_filters=(
-                    actual_filters if actual_filters is not None else final_filters
-                ),
-                fallback_used=fallback_used,
-                fallback_stage=fallback_stage,
-            )
-        if quality_info:
-            metadata_filter = {**metadata_filter, **quality_info}
-        latency_ms = int((_rag_perf_counter() - retrieval_started_at) * 1000)
-        try:
-            async with self._checkout_conn() as conn:
-                await record_retrieval_event(
-                    conn,
-                    user_query=query,
-                    intent=intent,
-                    rewritten_queries=unique_rewritten_queries,
-                    metadata_filter=metadata_filter,
-                    retrieved_chunk_ids=[_doc_id(doc) for doc in docs],
-                    selected_chunk_ids=[_doc_id(doc) for doc in selected],
-                    scores=scores,
-                    latency_ms=latency_ms,
-                    success=success,
-                    error_type=error_type,
-                    settings=self.settings,
-                )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[RAG] Failed to record retrieval event error_type=%s",
-                type(exc).__name__,
-            )
+        await record_pipeline_retrieval_event(
+            settings=self.settings,
+            checkout_conn=self._checkout_conn,
+            record_event_fn=record_retrieval_event,
+            build_event_filter_fn=_build_retrieval_event_filter,
+            query=query,
+            intent=intent,
+            final_filters=final_filters,
+            docs=docs,
+            selected_docs=selected_docs,
+            retrieval_started_at=retrieval_started_at,
+            success=success,
+            error_type=error_type,
+            original_filters=original_filters,
+            actual_filters=actual_filters,
+            fallback_used=fallback_used,
+            fallback_stage=fallback_stage,
+            quality_info=quality_info,
+            perf_counter_fn=_rag_perf_counter,
+            stage_logger=logger,
+        )
 
     def _llm_router(self) -> ProviderRouter:
         return build_router(self.settings)

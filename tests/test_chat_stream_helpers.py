@@ -458,3 +458,45 @@ class TestDecodeHistoryPayload:
         assert result is not None
         assert len(result) == 1
         assert result[0]["content"] == "정상"
+
+
+def test_schedule_background_task_retains_and_discards_reference() -> None:
+    import asyncio
+    from app.routers import chat_stream
+
+    async def _run() -> None:
+        gate = asyncio.Event()
+
+        async def _work() -> None:
+            await gate.wait()
+
+        task = chat_stream._schedule_background_task(_work(), label="unit_test")
+        assert task in chat_stream._background_tasks
+        gate.set()
+        await task
+        await asyncio.sleep(0)
+        assert task not in chat_stream._background_tasks
+
+    asyncio.run(_run())
+
+
+def test_schedule_background_task_logs_and_consumes_failure(caplog) -> None:
+    import asyncio
+    import logging
+    from app.routers import chat_stream
+
+    async def _run() -> None:
+        async def _boom() -> None:
+            raise RuntimeError("boom")
+
+        task = chat_stream._schedule_background_task(_boom(), label="unit_boom")
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert task not in chat_stream._background_tasks
+
+    with caplog.at_level(logging.WARNING, logger=chat_stream.logger.name):
+        asyncio.run(_run())
+
+    assert (
+        "background task failed label=unit_boom error_type=RuntimeError" in caplog.text
+    )

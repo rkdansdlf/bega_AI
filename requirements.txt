@@ -24,9 +24,5 @@ tenacity>=9.1.4
 redis>=7.4.0
 prometheus_client>=0.25.0
 
-sentry-sdk[fastapi]
+sentry-sdk[fastapi]>=2.20.0
 structlog>=25.5.0
-
-# Test tooling (PR gate runs `pytest tests/`; async tests use @pytest.mark.asyncio)
-pytest>=8.0
-pytest-asyncio>=1.3.0
