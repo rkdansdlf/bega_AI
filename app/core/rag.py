@@ -22,6 +22,7 @@ from psycopg_pool import AsyncConnectionPool
 import httpx
 
 from ..config import Settings
+from .background_tasks import spawn_background_task
 from .embeddings import async_embed_query
 from .http_clients import get_shared_httpx_client
 from .prompts import FOLLOWUP_PROMPT, SYSTEM_PROMPT, HYDE_PROMPT
@@ -2329,7 +2330,7 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
             db_unavailable_messages.append({"role": "user", "content": prompt})
             answer = await self._generate(db_unavailable_messages)
             answer = _ensure_answer_prefix(answer, DB_UNAVAILABLE_PREFIX)
-            asyncio.create_task(
+            spawn_background_task(
                 self._record_retrieval_event(
                     query=query,
                     intent=intent,
@@ -2342,7 +2343,10 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
                     actual_filters=actual_filters,
                     fallback_used=fallback_used,
                     fallback_stage=fallback_stage,
-                )
+                ),
+                label="record_retrieval_event_db_unavailable",
+                log=logger,
+                prefix="[RAG]",
             )
             return {
                 "answer": answer,
@@ -2381,7 +2385,7 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
             embedding_messages.append({"role": "user", "content": prompt})
             answer = await self._generate(embedding_messages)
             answer = _ensure_answer_prefix(answer, EMBEDDING_FAILED_PREFIX)
-            asyncio.create_task(
+            spawn_background_task(
                 self._record_retrieval_event(
                     query=query,
                     intent=intent,
@@ -2394,7 +2398,10 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
                     actual_filters=actual_filters,
                     fallback_used=fallback_used,
                     fallback_stage=fallback_stage,
-                )
+                ),
+                label="record_retrieval_event_embedding_failed",
+                log=logger,
+                prefix="[RAG]",
             )
             return {
                 "answer": answer,
@@ -2420,7 +2427,7 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
             retrieval_state=retrieval_state,
         )
         retrieved_docs = list(docs)
-        asyncio.create_task(
+        spawn_background_task(
             self._record_retrieval_event(
                 query=query,
                 intent=intent,
@@ -2439,7 +2446,10 @@ KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니
                 fallback_used=fallback_used,
                 fallback_stage=fallback_stage,
                 quality_info=retrieval_state.get("retrieval_quality"),
-            )
+            ),
+            label="record_retrieval_event",
+            log=logger,
+            prefix="[RAG]",
         )
 
         docs = _sort_docs_for_context(

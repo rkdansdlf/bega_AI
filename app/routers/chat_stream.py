@@ -93,20 +93,10 @@ def _record_cache_by_intent(intent: str, result: str) -> None:
 
 
 logger = logging.getLogger(__name__)
-_background_tasks: set[asyncio.Task[Any]] = set()
-
-
-def _on_background_task_done(task: asyncio.Task[Any], label: str) -> None:
-    _background_tasks.discard(task)
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.warning(
-            "[ChatStream] background task failed label=%s error_type=%s",
-            label,
-            type(exc).__name__,
-        )
+from ..core.background_tasks import (
+    _tracked_background_tasks as _background_tasks,
+    spawn_background_task,
+)
 
 
 def _schedule_background_task(
@@ -114,10 +104,12 @@ def _schedule_background_task(
     *,
     label: str,
 ) -> asyncio.Task[Any]:
-    task = asyncio.create_task(coro)
-    _background_tasks.add(task)
-    task.add_done_callback(lambda done: _on_background_task_done(done, label))
-    return task
+    return spawn_background_task(
+        coro,
+        label=label,
+        log=logger,
+        prefix="[ChatStream]",
+    )
 
 
 # BEGA_EXPLICIT_ENV_ONLY 이면 .env 를 프로세스 환경에 주입하지 않는다(OCI_DB_URL 등이 새어 들어온다).

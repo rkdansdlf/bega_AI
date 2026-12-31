@@ -500,3 +500,51 @@ def test_schedule_background_task_logs_and_consumes_failure(caplog) -> None:
     assert (
         "background task failed label=unit_boom error_type=RuntimeError" in caplog.text
     )
+
+
+def test_shared_background_task_registry_tracks_and_cancels_tasks(caplog) -> None:
+    import asyncio
+    import logging
+    from app.routers import chat_stream
+    from app.core.background_tasks import (
+        _tracked_background_tasks,
+        cancel_tracked_background_tasks,
+        spawn_background_task,
+    )
+
+    assert chat_stream._background_tasks is _tracked_background_tasks
+
+    async def _run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _long_work() -> None:
+            started.set()
+            await release.wait()
+
+        async def _failing_work() -> None:
+            raise ValueError("registry boom")
+
+        long_task = spawn_background_task(_long_work(), label="long_work")
+        await started.wait()
+        assert long_task in _tracked_background_tasks
+
+        fail_task = spawn_background_task(
+            _failing_work(), label="fail_work", prefix="[RegistryTest]"
+        )
+        await asyncio.gather(fail_task, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert fail_task not in _tracked_background_tasks
+
+        cancelled_count = await cancel_tracked_background_tasks(timeout=1.0)
+        assert cancelled_count >= 1
+        assert long_task.cancelled()
+        assert long_task not in _tracked_background_tasks
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(_run())
+
+    assert (
+        "[RegistryTest] background task failed label=fail_work error_type=ValueError"
+        in caplog.text
+    )
