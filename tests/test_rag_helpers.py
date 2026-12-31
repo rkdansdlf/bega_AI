@@ -362,3 +362,134 @@ class TestAppendUniqueTerm:
         _append_unique_term(terms, seen, "LG")
         assert len(terms) == 2
         assert terms[1] == "LG"
+
+
+# ── TestRagRetrievalStages ────────────────────────────────────────────────────
+
+
+class TestRagRetrievalStages:
+    def test_rag_reexports_retrieval_stage_helpers(self):
+        import app.core.rag as rag_module
+        from app.core import rag_retrieval_stages
+
+        for name in (
+            "_new_retrieval_state",
+            "_record_retrieval_state_error",
+            "embed_query_for_retrieval",
+            "search_documents_for_embedding",
+            "run_single_query_retrieval",
+            "run_multi_query_retrieval",
+            "should_use_single_query_retrieval",
+            "guard_and_rerank_docs",
+            "rerank_docs_by_score",
+            "record_pipeline_retrieval_event",
+        ):
+            assert getattr(rag_module, name) is getattr(rag_retrieval_stages, name)
+
+    def test_embed_stage_records_error_state_on_exception_and_empty(self):
+        import asyncio
+        from types import SimpleNamespace
+        from app.core.rag_retrieval_stages import (
+            _new_retrieval_state,
+            embed_query_for_retrieval,
+        )
+
+        settings = SimpleNamespace(default_search_limit=5)
+
+        async def boom(_q, _s):
+            raise RuntimeError("embed down")
+
+        state_err = _new_retrieval_state()
+        assert (
+            asyncio.run(
+                embed_query_for_retrieval(
+                    "김도영 홈런",
+                    settings=settings,
+                    embed_query_fn=boom,
+                    retrieval_state=state_err,
+                )
+            )
+            is None
+        )
+        assert state_err["error_type"] == "embedding_failed"
+        assert state_err["embedding_error"] == "embed down"
+
+        async def empty(_q, _s):
+            return []
+
+        state_empty = _new_retrieval_state()
+        assert (
+            asyncio.run(
+                embed_query_for_retrieval(
+                    "김도영 홈런",
+                    settings=settings,
+                    embed_query_fn=empty,
+                    retrieval_state=state_empty,
+                )
+            )
+            is None
+        )
+        assert state_empty["error_type"] == "embedding_failed"
+        assert state_empty["embedding_error"] == "empty embedding"
+
+    def test_guard_and_rerank_docs_updates_retrieval_quality_and_score_rerank(self):
+        import asyncio
+        from types import SimpleNamespace
+        from app.core.rag_retrieval_stages import (
+            guard_and_rerank_docs,
+            rerank_docs_by_score,
+        )
+
+        settings = SimpleNamespace(
+            rag_relevance_guard_enabled=True,
+            rag_rerank_enabled=True,
+            rag_rerank_candidate_limit=5,
+            rag_context_limit=2,
+        )
+        docs = [
+            {"id": 1, "combined_score": 0.4, "similarity": 0.4, "quality_score": 0.5},
+            {"id": 2, "combined_score": 0.9, "similarity": 0.8, "quality_score": 0.9},
+            {"id": 3, "combined_score": 0.7, "similarity": 0.7, "quality_score": 0.7},
+        ]
+
+        class _FakeReranker:
+            async def rerank(self, _query, candidates, limit):
+                return SimpleNamespace(
+                    docs=list(reversed(candidates))[:limit],
+                    reranker="fake-reranker",
+                    version="v1",
+                    degraded=False,
+                )
+
+        def fake_guard(items, _constraints):
+            return SimpleNamespace(
+                kept=items[:2],
+                dropped=items[2:],
+                reasons=["season_mismatch"],
+            )
+
+        state = {}
+        result = asyncio.run(
+            guard_and_rerank_docs(
+                "2025 김도영",
+                docs,
+                settings=settings,
+                final_filters={"season_year": 2025},
+                intent="stats",
+                is_regulation=False,
+                protected_filter_keys_fn=lambda *_a, **_kw: ("season_year",),
+                apply_relevance_guard_fn=fake_guard,
+                build_reranker_fn=lambda _s: _FakeReranker(),
+                retrieval_state=state,
+            )
+        )
+        assert [d["id"] for d in result] == [2, 1]
+        assert state["retrieval_quality"] == {
+            "relevance_guard_dropped": 1,
+            "reranker": "fake-reranker",
+            "reranker_version": "v1",
+            "reranker_degraded": False,
+        }
+
+        score_sorted = rerank_docs_by_score(settings, docs)
+        assert [d["id"] for d in score_sorted] == [2, 3]
