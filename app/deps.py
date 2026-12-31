@@ -996,6 +996,7 @@ async def lifespan(app):
 
             await cancel_auto_brief_background_tasks()
 
+        from .core.background_tasks import cancel_tracked_background_tasks
         from .core.redis_ratelimit import close_rate_limit_redis_client
 
         await attempt_async_cleanup("rate_limit_redis", close_rate_limit_redis_client)
@@ -1003,6 +1004,11 @@ async def lifespan(app):
             await attempt_async_cleanup(
                 "coach_auto_brief_tasks",
                 cancel_coach_background_tasks,
+            )
+            # HTTP·Redis 클라이언트와 DB 풀을 닫기 전에 요청이 남긴 태스크를 정리한다.
+            await attempt_async_cleanup(
+                "background_tasks",
+                cancel_tracked_background_tasks,
             )
             await attempt_async_cleanup("http_clients", close_shared_httpx_clients)
 

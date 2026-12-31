@@ -548,3 +548,34 @@ def test_shared_background_task_registry_tracks_and_cancels_tasks(caplog) -> Non
         "[RegistryTest] background task failed label=fail_work error_type=ValueError"
         in caplog.text
     )
+
+
+def test_cancel_tracked_background_tasks_respects_timeout() -> None:
+    import asyncio
+    from app.core.background_tasks import (
+        cancel_tracked_background_tasks,
+        spawn_background_task,
+    )
+
+    async def _run() -> None:
+        release = asyncio.Event()
+
+        async def _ignores_cancel() -> None:
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+
+        task = spawn_background_task(_ignores_cancel(), label="ignores_cancel")
+        await asyncio.sleep(0)
+        # 제한 시간이 지켜지지 않아도 테스트가 멈추지 않게 태스크를 풀어 준다.
+        asyncio.get_running_loop().call_later(2.0, release.set)
+        started = asyncio.get_running_loop().time()
+        assert await cancel_tracked_background_tasks(timeout=0.1) == 1
+        assert asyncio.get_running_loop().time() - started < 1.0
+        assert not task.done()
+        release.set()
+        await task
+
+    asyncio.run(_run())

@@ -66,14 +66,11 @@ async def cancel_tracked_background_tasks(*, timeout: float = 2.0) -> int:
         return 0
     for task in pending:
         task.cancel()
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(*pending, return_exceptions=True),
-            timeout=max(0.1, float(timeout)),
-        )
-    except asyncio.TimeoutError:
+    # wait_for(gather)는 취소를 무시하는 태스크가 있으면 timeout을 넘겨 대기한다.
+    _, unfinished = await asyncio.wait(pending, timeout=max(0.1, float(timeout)))
+    if unfinished:
         logger.warning(
             "[BackgroundTask] Timed out waiting for %d cancelled background tasks",
-            len(pending),
+            len(unfinished),
         )
     return len(pending)
