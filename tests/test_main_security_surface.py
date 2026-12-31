@@ -329,3 +329,64 @@ def test_deps_reexports_canonical_internal_auth_dependency():
     from app.deps import require_ai_internal_token as deps_auth
 
     assert deps_auth is require_ai_internal_token
+
+
+def test_request_id_middleware_is_outermost_over_cors(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "local")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "local-test-token")
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5176")
+    monkeypatch.delenv("AI_DIRECT_BROWSER_ACCESS_ENABLED", raising=False)
+    get_settings.cache_clear()
+
+    from app.main import create_app
+    from app.observability.tracing import RequestIdMiddleware
+
+    app = create_app()
+    middleware_classes = [middleware.cls for middleware in app.user_middleware]
+    assert RequestIdMiddleware in middleware_classes
+    assert CORSMiddleware in middleware_classes
+    # Starlette stores user_middleware outermost-first (index 0 is outermost).
+    assert middleware_classes.index(RequestIdMiddleware) < middleware_classes.index(
+        CORSMiddleware
+    )
+
+    client = TestClient(app)
+    preflight = client.options(
+        "/health",
+        headers={
+            "Origin": "http://localhost:5176",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert preflight.headers.get("X-Request-ID")
+
+
+def test_metrics_mounts_require_internal_api_token(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "a-strong-prod-token")
+    monkeypatch.setenv("CORS_ORIGINS", "https://www.begabaseball.xyz")
+    monkeypatch.setenv("AI_DOCS_ENABLED", "false")
+    monkeypatch.setenv("AI_METRICS_ENABLED", "true")
+    get_settings.cache_clear()
+
+    from app.main import create_app
+
+    app = create_app()
+    client = TestClient(app)
+
+    for path in ("/metrics", "/ai/metrics"):
+        assert client.get(path).status_code == 401
+        assert (
+            client.get(
+                path,
+                headers={"X-Internal-Api-Key": "a-strong-prod-token"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                path,
+                headers={"Authorization": "Bearer a-strong-prod-token"},
+            ).status_code
+            == 200
+        )

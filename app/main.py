@@ -4,6 +4,7 @@
 애플리케이션의 핵심 구성 요소를 설정하는 팩토리 함수를 포함합니다.
 """
 
+import secrets
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -24,7 +25,11 @@ from .core.rag_runtime import (
 )
 from .deprecation import LegacyApiDeprecationMiddleware
 from .deps import get_readiness_report, lifespan
-from .internal_auth import require_ai_internal_token
+from .core.security_metrics import record_security_event
+from .internal_auth import (
+    _extract_internal_token_from_authorization,
+    require_ai_internal_token,
+)
 from .routers import (
     chat_stream,
     feedback,
@@ -148,6 +153,61 @@ class ChatRequestBodySizeLimitMiddleware:
         await response(scope, receive, send)
 
 
+class _InternalTokenProtectedASGI:
+    """Protect mounted ASGI apps (e.g. Prometheus /metrics) with the internal API token."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in scope.get("headers", ())
+        }
+        endpoint = str(scope.get("root_path", "") or scope.get("path", "/metrics"))
+        expected_token = (
+            getattr(get_settings(), "resolved_ai_internal_token", "") or ""
+        ).strip()
+        if not expected_token:
+            record_security_event(
+                "AI_INTERNAL_AUTH_MISCONFIGURED",
+                endpoint=endpoint,
+                detail="missing_ai_internal_token",
+            )
+            response = JSONResponse(
+                status_code=503,
+                content={"detail": "AI internal authentication is not configured"},
+            )
+            await response(scope, receive, send)
+            return
+
+        provided_token = headers.get(
+            "x-internal-api-key", ""
+        ).strip() or _extract_internal_token_from_authorization(
+            headers.get("authorization", "")
+        )
+        if not provided_token or not secrets.compare_digest(
+            provided_token, expected_token
+        ):
+            record_security_event(
+                "AI_INTERNAL_AUTH_REJECT",
+                endpoint=endpoint,
+                detail="missing_or_invalid_token",
+            )
+            response = JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid internal API token"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
 def _include_internal_router(
     app: FastAPI,
     router: APIRouter,
@@ -210,10 +270,9 @@ def create_app() -> FastAPI:
         ChatRequestBodySizeLimitMiddleware,
         max_bytes=chat_stream.MAX_CHAT_REQUEST_BYTES,
     )
-    # Outermost: every response carries X-Request-ID, logs/Sentry share the id.
-    app.add_middleware(RequestIdMiddleware)
-
     # 브라우저의 FastAPI 직접 호출은 로컬 개발 또는 명시적 opt-in에서만 허용합니다.
+    # Starlette는 add_middleware를 LIFO 순으로 감싸므로 CORSMiddleware를 먼저 등록해
+    # RequestIdMiddleware가 실제 최외곽에서 CORS preflight/거절 응답에도 X-Request-ID를 부여하도록 합니다.
     if settings.browser_direct_access_enabled and settings.cors_allowed_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -222,6 +281,9 @@ def create_app() -> FastAPI:
             allow_methods=["*"],
             allow_headers=["*"],
         )
+
+    # Outermost: every response carries X-Request-ID, logs/Sentry share the id.
+    app.add_middleware(RequestIdMiddleware)
 
     # API 라우터 등록
     # 각 라우터는 특정 기능 그룹(채팅, 검색, 데이터 수집)에 대한 엔드포인트를 정의합니다.
@@ -248,8 +310,9 @@ def create_app() -> FastAPI:
             from app.observability.metrics import metrics_asgi_app
 
             install_http_metrics(app)
-            app.mount("/metrics", metrics_asgi_app())
-            app.mount("/ai/metrics", metrics_asgi_app())
+            protected_metrics_app = _InternalTokenProtectedASGI(metrics_asgi_app())
+            app.mount("/metrics", protected_metrics_app)
+            app.mount("/ai/metrics", protected_metrics_app)
         except Exception as exc:  # noqa: BLE001
             import logging
 
