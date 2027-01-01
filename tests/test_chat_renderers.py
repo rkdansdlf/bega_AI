@@ -1,3 +1,8 @@
+from datetime import datetime
+
+import pytest
+
+from app.agents import chat_renderers
 from app.agents.chat_intent_router import ChatIntent, IntentDecision
 from app.agents.chat_renderers import ChatRendererRegistry
 
@@ -182,7 +187,22 @@ def test_render_game_flow_filters_multiple_games_by_query_team() -> None:
     assert "OB 베어스" not in rendered
 
 
-def test_render_current_home_run_king_uses_current_leader_wording() -> None:
+def _freeze_renderer_today(monkeypatch, year: int) -> None:
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(year, 6, 1, tzinfo=tz)
+
+    monkeypatch.setattr(chat_renderers, "datetime", _FrozenDatetime)
+
+
+@pytest.mark.parametrize(
+    ("today_year", "is_current_season"), [(2026, True), (2027, False)]
+)
+def test_render_home_run_king_wording_depends_on_season(
+    monkeypatch, today_year: int, is_current_season: bool
+) -> None:
+    _freeze_renderer_today(monkeypatch, today_year)
     registry = ChatRendererRegistry(_StubAgent())
     decision = IntentDecision(intent=ChatIntent.LEADERBOARD_LOOKUP)
 
@@ -203,8 +223,8 @@ def test_render_current_home_run_king_uses_current_leader_wording() -> None:
         decision,
     )
 
-    assert "최종 홈런왕은 확정 전" in rendered
-    assert "현재 홈런 선두" in rendered
+    assert ("최종 홈런왕은 확정 전" in rendered) is is_current_season
+    assert ("현재 홈런 선두" in rendered) is is_current_season
     assert "데일" in rendered
     assert "Unknown" not in rendered
 
