@@ -470,7 +470,8 @@ async def test_registered_database_query_families_emit_oracle_sql():
         ),
         (
             "team rank",
-            lambda tool: tool.get_team_season_rank("LG", 2026),
+            # team_standings_daily 경로는 진행 중인 시즌에만 실행된다.
+            lambda tool: tool.get_team_season_rank("LG", date.today().year),
             ("to_date(to_char(:p1", " in (:p3_1"),
         ),
         (
