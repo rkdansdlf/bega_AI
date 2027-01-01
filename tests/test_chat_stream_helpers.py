@@ -500,3 +500,82 @@ def test_schedule_background_task_logs_and_consumes_failure(caplog) -> None:
     assert (
         "background task failed label=unit_boom error_type=RuntimeError" in caplog.text
     )
+
+
+def test_shared_background_task_registry_tracks_and_cancels_tasks(caplog) -> None:
+    import asyncio
+    import logging
+    from app.routers import chat_stream
+    from app.core.background_tasks import (
+        _tracked_background_tasks,
+        cancel_tracked_background_tasks,
+        spawn_background_task,
+    )
+
+    assert chat_stream._background_tasks is _tracked_background_tasks
+
+    async def _run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _long_work() -> None:
+            started.set()
+            await release.wait()
+
+        async def _failing_work() -> None:
+            raise ValueError("registry boom")
+
+        long_task = spawn_background_task(_long_work(), label="long_work")
+        await started.wait()
+        assert long_task in _tracked_background_tasks
+
+        fail_task = spawn_background_task(
+            _failing_work(), label="fail_work", prefix="[RegistryTest]"
+        )
+        await asyncio.gather(fail_task, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert fail_task not in _tracked_background_tasks
+
+        cancelled_count = await cancel_tracked_background_tasks(timeout=1.0)
+        assert cancelled_count >= 1
+        assert long_task.cancelled()
+        assert long_task not in _tracked_background_tasks
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(_run())
+
+    assert (
+        "[RegistryTest] background task failed label=fail_work error_type=ValueError"
+        in caplog.text
+    )
+
+
+def test_cancel_tracked_background_tasks_respects_timeout() -> None:
+    import asyncio
+    from app.core.background_tasks import (
+        cancel_tracked_background_tasks,
+        spawn_background_task,
+    )
+
+    async def _run() -> None:
+        release = asyncio.Event()
+
+        async def _ignores_cancel() -> None:
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+
+        task = spawn_background_task(_ignores_cancel(), label="ignores_cancel")
+        await asyncio.sleep(0)
+        # 제한 시간이 지켜지지 않아도 테스트가 멈추지 않게 태스크를 풀어 준다.
+        asyncio.get_running_loop().call_later(2.0, release.set)
+        started = asyncio.get_running_loop().time()
+        assert await cancel_tracked_background_tasks(timeout=0.1) == 1
+        assert asyncio.get_running_loop().time() - started < 1.0
+        assert not task.done()
+        release.set()
+        await task
+
+    asyncio.run(_run())

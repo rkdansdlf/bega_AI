@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+from ..core.background_tasks import spawn_background_task
 import hashlib
 import logging
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -236,7 +236,12 @@ async def prepare_semantic_cache_hit_for_response(
         )
         if shadow_enabled:
             record_semantic_shadow_decision(route=route, result="stale")
-        asyncio.create_task(on_delete_semantic_key(semantic_key))
+        spawn_background_task(
+            on_delete_semantic_key(semantic_key),
+            label="delete_stale_semantic_cache",
+            log=logger,
+            prefix="[ChatSemanticCache]",
+        )
         return None
 
     quality_ok, quality_reason = _semantic_cache_quality_gate(
@@ -306,7 +311,12 @@ async def prepare_semantic_cache_hit_for_response(
         similarity,
     )
     record_cache_by_intent_fn(semantic_cached.get("intent", "unknown"), "hit")
-    asyncio.create_task(on_update_semantic_hit(semantic_key))
+    spawn_background_task(
+        on_update_semantic_hit(semantic_key),
+        label="update_semantic_cache_hit",
+        log=logger,
+        prefix="[ChatSemanticCache]",
+    )
     record_token_estimate_fn(
         settings,
         route=route,

@@ -14,6 +14,7 @@ from __future__ import annotations
 """
 
 import asyncio
+from .background_tasks import spawn_background_task
 import hashlib
 import hmac
 import json
@@ -896,10 +897,13 @@ async def async_embed_queries_batch(
         )
         for list_idx, vec in zip(miss_indices, miss_vectors):
             cached_results[list_idx] = vec
-            asyncio.create_task(
+            spawn_background_task(
                 _set_cached_query_embedding(
                     cache_keys[list_idx], vec, query=queries[list_idx]
-                )
+                ),
+                label="set_cached_query_embedding",
+                log=logger,
+                prefix="[Embeddings]",
             )
 
     return [c if c is not None else [] for c in cached_results]

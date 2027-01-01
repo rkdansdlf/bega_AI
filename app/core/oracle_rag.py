@@ -43,6 +43,9 @@ logger = logging.getLogger(__name__)
 _ORACLE_POOL_CLOSE_TIMEOUT_SECONDS = 5.0
 _ORACLE_SCHEMES = ("oracle+oracledb://", "oracle://")
 _RETRIEVABLE_STATUSES = ("ACTIVE", "INDEXED")
+# 풀 없이 닫는 지연 연결의 태스크 참조. 종료 시 일괄 취소되면 연결이 새므로
+# 공용 background_tasks 레지스트리와 분리한다.
+_connection_close_tasks: set[asyncio.Task[None]] = set()
 
 
 async def _close_oracle_connection(connection: Any) -> None:
@@ -63,6 +66,13 @@ def _log_oracle_cleanup_failure(task: asyncio.Future[Any]) -> None:
         logger.warning("Failed to clean up a late Oracle RAG resource", exc_info=True)
 
 
+def _schedule_oracle_connection_close(connection: Any) -> None:
+    task = asyncio.create_task(_close_oracle_connection(connection))
+    _connection_close_tasks.add(task)
+    task.add_done_callback(_connection_close_tasks.discard)
+    task.add_done_callback(_log_oracle_cleanup_failure)
+
+
 def _close_completed_oracle_acquire(task: asyncio.Future[Any]) -> None:
     if task.cancelled():
         return
@@ -73,8 +83,7 @@ def _close_completed_oracle_acquire(task: asyncio.Future[Any]) -> None:
     except Exception:
         return
 
-    close_task = asyncio.create_task(_close_oracle_connection(connection))
-    close_task.add_done_callback(_log_oracle_cleanup_failure)
+    _schedule_oracle_connection_close(connection)
 
 
 _ORACLE_RRF_K_BY_INTENT = {
@@ -586,8 +595,7 @@ class OracleRagPool:
 
         pool = pool_ref()
         if pool is None or pool in self._closed_pools:
-            close_task = asyncio.create_task(_close_oracle_connection(raw_connection))
-            close_task.add_done_callback(_log_oracle_cleanup_failure)
+            _schedule_oracle_connection_close(raw_connection)
             return
 
         release_task = asyncio.create_task(

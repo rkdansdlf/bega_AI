@@ -1131,3 +1131,43 @@ async def test_oracle_sparse_failure_keeps_dense_results_without_logging_error(
     assert rows == dense_rows
     assert "RuntimeError" in caplog.text
     assert sentinel not in caplog.text
+
+
+def test_late_connection_close_tasks_are_retained_until_done() -> None:
+    from app.core import oracle_rag
+
+    async def _run() -> None:
+        release = asyncio.Event()
+        closed: list[str] = []
+
+        class _Connection:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            async def close(self) -> None:
+                await release.wait()
+                closed.append(self.name)
+
+        loop = asyncio.get_running_loop()
+        without_owner = loop.create_future()
+        without_owner.set_result(_Connection("without_owner"))
+        oracle_rag._close_completed_oracle_acquire(without_owner)
+
+        without_pool = loop.create_future()
+        without_pool.set_result(_Connection("without_pool"))
+        owner = oracle_rag.OracleRagPool.__new__(oracle_rag.OracleRagPool)
+        owner._acquire_tasks = {}
+        owner._late_acquire_tasks = {}
+        owner._handled_acquire_tasks = set()
+        owner._finish_late_acquire(without_pool, lambda: None)
+
+        tasks = set(oracle_rag._connection_close_tasks)
+        assert len(tasks) == 2
+
+        release.set()
+        await asyncio.gather(*tasks)
+        await asyncio.sleep(0)
+        assert sorted(closed) == ["without_owner", "without_pool"]
+        assert not oracle_rag._connection_close_tasks
+
+    asyncio.run(_run())

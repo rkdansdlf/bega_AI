@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 
 from app import deps
+from app.core.background_tasks import spawn_background_task
 
 
 class _PoolTimeoutPool:
@@ -324,6 +325,59 @@ async def test_lifespan_retries_pool_close_after_startup_cleanup_failure(
     assert deps._ingest_connection_pool is None
     assert deps._baseball_connection_pool is None
     assert deps._rag_connection_pool is None
+
+
+@pytest.mark.asyncio
+async def test_lifespan_cancels_request_background_tasks_before_closing_pools(
+    monkeypatch,
+) -> None:
+    background: list[asyncio.Task[object]] = []
+    cancelled_at_close: list[bool] = []
+
+    class _Pool:
+        async def open(self, *, wait, timeout):
+            pass
+
+        async def close(self):
+            cancelled_at_close.append(background[0].cancelled())
+
+        def get_stats(self):
+            return {"pool_available": 0}
+
+    for name in (
+        "_connection_pool",
+        "_ingest_connection_pool",
+        "_baseball_connection_pool",
+        "_rag_connection_pool",
+    ):
+        pool = _Pool()
+        monkeypatch.setattr(deps, name, pool)
+        monkeypatch.setattr(deps, f"get{name}", lambda pool=pool: pool)
+
+    settings = SimpleNamespace(
+        ai_db_schema_mode="managed",
+        metrics_enabled=False,
+        coach_failed_recovery_enabled=False,
+        ingest_worker_enabled=False,
+    )
+    monkeypatch.setattr(deps, "get_settings", lambda: settings)
+    monkeypatch.setattr(deps, "load_clf", lambda: None)
+    monkeypatch.setattr(deps, "_initialize_shared_baseball_agent_runtime", lambda: None)
+    monkeypatch.setattr(deps, "_chat_cache_cleanup_loop", AsyncMock())
+    monkeypatch.setattr(deps, "_db_pool_metrics_loop", AsyncMock())
+    monkeypatch.setattr(deps, "_prepare_schema", AsyncMock())
+    monkeypatch.setattr(deps, "close_shared_httpx_clients", AsyncMock())
+
+    from app.routers import coach
+
+    monkeypatch.setattr(coach, "cancel_auto_brief_background_tasks", AsyncMock())
+
+    async with deps.lifespan(None):
+        background.append(
+            spawn_background_task(asyncio.Event().wait(), label="lifespan_test")
+        )
+
+    assert cancelled_at_close == [True, True, True, True]
 
 
 def test_close_ingest_pool_is_idempotent(monkeypatch) -> None:
