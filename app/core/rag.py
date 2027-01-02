@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 import logging
-import re
 from contextlib import asynccontextmanager
 from datetime import datetime
 from functools import lru_cache, wraps
@@ -134,443 +132,60 @@ from .rag_static_routes import (  # noqa: F401 - re-exported
     _build_static_kbo_faq_result,
     _attribution_dict,
 )
+from .rag_query_routing import (  # noqa: F401 - re-exported
+    _FORCE_AGENT_FAST_PATH_KEYWORDS,
+    _FORCE_TEAM_ANALYSIS_FAST_PATH_KEYWORDS,
+    _FORCE_PLAYER_FAST_PATH_KEYWORDS,
+    _STAT_CHITCHAT_KEYWORDS,
+    _STATISTICAL_KEYWORDS,
+    _STAT_SPECIFIC_REQUEST_WORDS,
+    _STAT_CORE_INDICATORS,
+    _REGULATION_SOURCES,
+    _GAME_KEYWORDS,
+    _GAME_DATE_PATTERNS,
+    _GAME_TEAM_VS_PATTERN,
+    _GAME_FLOW_NARRATIVE_KEYWORDS,
+    _GENERAL_BASEBALL_KEYWORDS,
+    _GENERAL_CONVERSATION_KEYWORDS,
+    build_general_conversation_result,
+    is_game_flow_narrative_query,
+    is_game_query,
+    is_general_conversation,
+    is_statistical_query,
+    should_force_agent_fast_path,
+)
+from .rag_stat_enrichment import (  # noqa: F401 - re-exported
+    MIN_IP_SP,
+    MIN_IP_RP,
+    MIN_PA_BATTER,
+    DB_UNAVAILABLE_PREFIX,
+    EMBEDDING_FAILED_PREFIX,
+    ZERO_HIT_PREFIX,
+    HISTORY_CONTEXT_LIMIT,
+    MetaWrapper,
+    _build_db_unavailable_context,
+    _build_embedding_failed_context,
+    _ensure_answer_prefix,
+    _ensure_zero_hit_answer_prefix,
+    _get_safe_stat,
+    _get_team_name,
+    _history_context_block,
+    _history_for_messages,
+    _meta_cache_key,
+    _to_int,
+    batter_rank_score,
+    process_and_enrich_docs,
+    score_stat_doc,
+)
 
 logger = logging.getLogger(__name__)
 
 
 # --- Constants and Helpers ---
 
-MIN_IP_SP = 70
-MIN_IP_RP = 30
-MIN_PA_BATTER = 100
-DB_UNAVAILABLE_PREFIX = (
-    "⚠️ 현재 KBO 통계 DB에 일시적으로 접속할 수 없어 정확한 수치를 확인하지 못했습니다. "
-    "아래 내용은 일반 야구 지식 기반의 참고 답변입니다."
-)
-EMBEDDING_FAILED_PREFIX = (
-    "검색용 임베딩 생성에 실패해 저장된 KBO 근거를 확인하지 못했습니다. "
-    "아래 내용은 제한적인 참고 답변입니다."
-)
-ZERO_HIT_PREFIX = "저장된 KBO 데이터에서는 관련 근거를 찾지 못했습니다."
-_FORCE_AGENT_FAST_PATH_KEYWORDS = (
-    "홈런왕",
-    "홈런 1위",
-    "최다 홈런",
-    "최다홈런",
-    "최다안타",
-    "안타왕",
-    "안타 1위",
-    "승률 흐름",
-    "현재 순위",
-    "상대 전적",
-    "상대전적",
-    "유독 꼬이",
-    "수비 실책",
-    "실책 때문에",
-    "같은 포지션",
-)
-_FORCE_TEAM_ANALYSIS_FAST_PATH_KEYWORDS = (
-    "팀 타율",
-    "팀 평균자책점",
-    "팀 평균자책",
-    "팀 era",
-    "타선",
-    "마운드",
-    "선발진",
-    "선발",
-    "불펜",
-    "홈런 생산력",
-    "도루",
-    "주루",
-    "가을야구",
-    "플레이오프",
-    "플옵",
-    "홈 경기",
-    "원정 경기",
-    "승패 흐름",
-    "순위와 승패",
-    "패턴",
-    "최근",
-    "5경기",
-    "10경기",
-    "흐름",
-    "득점",
-    "강점",
-    "약점",
-    "전력",
-    "상태",
-    "페이스",
-    "폼",
-    "가능성",
-    "무너진",
-    "대표 경기",
-    "최다 득점",
-    "역전승",
-    "리드를 지킨",
-    "중심타선",
-)
-_FORCE_PLAYER_FAST_PATH_KEYWORDS = (
-    "시즌 성적",
-    "주요 기록",
-    "기록도",
-    "강점",
-    "약점",
-    "같은 포지션",
-    "타자야",
-    "투수야",
-    "타율",
-    "ops",
-    "홈런",
-    "안타",
-    "타점",
-    "도루",
-    "출루율",
-    "장타율",
-    "평균자책",
-    "평균 자책",
-    "era",
-    "whip",
-    "다승",
-    "세이브",
-    "홀드",
-    "탈삼진",
-)
-
-
-def _to_int(value: Any) -> int:
-    if value in (None, ""):
-        return 0
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _ensure_answer_prefix(answer: str, prefix: str) -> str:
-    answer_text = (answer or "").strip()
-    if not prefix:
-        return answer_text
-    if answer_text.startswith(prefix):
-        return answer_text
-    if not answer_text:
-        return prefix
-    return f"{prefix}\n\n{answer_text}"
-
-
-def _ensure_zero_hit_answer_prefix(answer: str) -> str:
-    answer_text = (answer or "").strip()
-    if answer_text.startswith("저장된"):
-        return answer_text
-    if not answer_text:
-        return ZERO_HIT_PREFIX
-    return f"{ZERO_HIT_PREFIX} {answer_text}"
-
-
-def _get_safe_stat(meta: Dict, key: str, default: Any = None) -> Optional[float]:
-    """메타 데이터에서 안전하게 실수 값을 가져옵니다."""
-    val = meta.get(key)
-    if val in (None, ""):
-        return default
-    try:
-        if isinstance(val, (int, float)):
-            return float(val)
-        return float(str(val).strip())
-    except (ValueError, TypeError):
-        return default
-
-
-def _get_team_name(raw_name: str) -> str:
-    """팀 이름을 표준화합니다."""
-    return TEAM_MAP.get(raw_name, raw_name)
-
-
-def batter_rank_score(wrc_plus, war):
-    """wRC+와 WAR을 가중 평균하여 타자 점수를 계산합니다."""
-    wrc_plus_score = wrc_plus if wrc_plus is not None else 80
-    war_score = (war * 20) if war is not None else 0  # WAR 1승당 wRC+ 20점 가치로 환산
-    return 0.7 * wrc_plus_score + 0.3 * war_score
-
-
-HISTORY_CONTEXT_LIMIT = 6
 _RAG_CACHE_MAX = 10000
 _LEAGUE_CONTEXT = kbo_metrics.LeagueContext()
 RetrievalState = Dict[str, Any]
-
-# --- Intent-branching keyword sets (frozenset for O(1) lookup) ---
-# 각 메서드(`_is_statistical_query`, `_is_regulation_query`, `_is_game_query`,
-# `_is_game_flow_narrative_query`, `_is_general_conversation`)가 매 요청마다
-# 키워드 list를 새로 만들지 않도록 모듈 레벨 상수로 추출.
-# 모두 query.lower() 기준으로 substring match에 사용된다.
-_STAT_CHITCHAT_KEYWORDS = frozenset(
-    {
-        "안녕",
-        "누구",
-        "좋아해",
-        "응원",
-        "날씨",
-        "어때",
-        "뭐해",
-        "어디",
-        "언제",
-        "왜",
-        "어떻게",
-        "고마워",
-        "미안",
-        "반가워",
-        "잘가",
-        "소개",
-        "설명",
-        "도움",
-        "기능",
-        "사용법",
-    }
-)
-_STATISTICAL_KEYWORDS = frozenset(
-    {
-        "타율",
-        "홈런",
-        "타점",
-        "득점",
-        "ops",
-        "era",
-        "방어율",
-        "whip",
-        "승",
-        "패",
-        "세이브",
-        "홀드",
-        "삼진",
-        "볼넷",
-        "출루율",
-        "장타율",
-        "wrc+",
-        "war",
-        "fip",
-        "babip",
-        "몇위",
-        "순위",
-        "1위",
-        "최고",
-        "상위",
-        "리더",
-        "기록",
-        "통계",
-        "성적",
-        "몇개",
-        "몇점",
-        "얼마나",
-        "vs",
-        "대",
-        "비교",
-        "누가",
-        "더",
-        "뛰어난",
-        "우수한",
-        "좋은",
-        "맞대결",
-    }
-)
-_STAT_SPECIFIC_REQUEST_WORDS = frozenset(
-    {
-        "알려줘",
-        "궁금",
-        "얼마",
-        "몇",
-        "는",
-        "은",
-        "의",
-    }
-)
-_STAT_CORE_INDICATORS = frozenset(
-    {
-        "타율",
-        "홈런",
-        "ops",
-        "era",
-        "방어율",
-    }
-)
-# 규정 청크가 저장된 source_table 목록. similarity_search의 source_table_in 필터에 사용.
-_REGULATION_SOURCES: frozenset[str] = frozenset(
-    {
-        "markdown_docs",
-        "kbo_regulations",
-        "kbo_definitions",
-    }
-)
-_GAME_KEYWORDS = frozenset(
-    {
-        "경기",
-        "게임",
-        "박스스코어",
-        "스코어",
-        "결과",
-        "이닝별",
-        "이닝별 득점",
-        "몇 점",
-        "7회",
-        "8회",
-        "9회",
-        "연장",
-        "오늘",
-        "어제",
-        "내일",
-        "날짜",
-        "언제",
-        "몇일",
-        "며칠",
-        "vs",
-        "대",
-        "맞대결",
-        "직접대결",
-        "상대전적",
-        "시리즈",
-        "승부",
-        "이겼",
-        "졌",
-        "무승부",
-        "점수",
-        "승리",
-        "패배",
-        "홈",
-        "원정",
-        "away",
-        "home",
-        "구장에서",
-        "에서",
-        "몇점",
-        "득점",
-        "실점",
-        "타점",
-        "안타",
-        "홈런친",
-        "투구",
-        "선발",
-        "등판",
-        "세이브",
-        "홀드",
-        "승",
-        "패",
-    }
-)
-# Game query 보조: 날짜 패턴 (미리 컴파일)
-_GAME_DATE_PATTERNS = (
-    re.compile(r"\d{4}-\d{1,2}-\d{1,2}"),  # 2025-10-15
-    re.compile(r"\d{1,2}/\d{1,2}"),  # 10/15
-    re.compile(r"\d{1,2}월\s*\d{1,2}일"),  # 10월 15일
-    re.compile(r"오늘|어제|내일|모레|그저께"),
-)
-# Game query 보조: 팀 vs 팀 (case-insensitive, 미리 컴파일)
-_GAME_TEAM_VS_PATTERN = re.compile(
-    r"(KIA|HT|LG|DB|DO|OB|두산|LT|롯데|SS|삼성|KH|KI|WO|NX|키움|HH|한화|KT|NC|SSG|SK)"
-    r".*(vs|대|vs\.|대전|맞대결).*"
-    r"(KIA|HT|LG|DB|DO|OB|두산|LT|롯데|SS|삼성|KH|KI|WO|NX|키움|HH|한화|KT|NC|SSG|SK)",
-    re.IGNORECASE,
-)
-_GAME_FLOW_NARRATIVE_KEYWORDS = frozenset(
-    {
-        "경기 흐름",
-        "흐름 요약",
-        "승부처",
-        "언제 갈렸어",
-        "언제 갈렸",
-        "역전",
-        "동점 흐름",
-        "초중후반 득점",
-        "득점 양상",
-    }
-)
-_GENERAL_BASEBALL_KEYWORDS = frozenset(
-    {
-        "ops",
-        "wrc+",
-        "war",
-        "era",
-        "whip",
-        "babip",
-        "fip",
-        "골든글러브",
-        "fa",
-        "신인왕",
-        "mvp",
-        "타율",
-        "방어율",
-        "출루율",
-        "장타율",
-        "자책점",
-        "세이브",
-        "홀드",
-        "승리투수",
-        "뜻",
-        "의미",
-        "정의",
-        "계산",
-        "어떻게",
-        "무엇",
-        "기준",
-        # 통계 질문 키워드 추가
-        "홈런",
-        "타점",
-        "득점",
-        "승",
-        "패",
-        "삼진",
-        "볼넷",
-        "몇위",
-        "순위",
-        "1위",
-        "최고",
-        "상위",
-        "리더",
-        "기록",
-        "통계",
-        "성적",
-        "몇개",
-        "몇점",
-        "얼마나",
-        "얼마",
-        "vs",
-        "대",
-        "비교",
-        "누가",
-        "더",
-        "뛰어난",
-        "우수한",
-        "좋은",
-        "맞대결",
-        "시즌",
-        "년",
-        "연도",
-    }
-)
-_GENERAL_CONVERSATION_KEYWORDS = frozenset(
-    {
-        "안녕",
-        "누구",
-        "좋아해",
-        "응원",
-        "날씨",
-        "어때",
-        "뭐해",
-        "고마워",
-        "미안",
-        "반가워",
-        "잘가",
-        "소개",
-        "도움",
-        "기능",
-        "사용법",
-    }
-)
-
-
-def _meta_cache_key(meta: Dict[str, Any]) -> str:
-    try:
-        return json.dumps(
-            meta, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=str
-        )
-    except (TypeError, ValueError):
-        return str(meta)
 
 
 def _resolve_default_season_year(settings: Settings) -> int:
@@ -580,283 +195,16 @@ def _resolve_default_season_year(settings: Settings) -> int:
     return datetime.now().year
 
 
-class MetaWrapper:
-    """
-    메타 데이터를 감싸서 효율적인 캐싱을 지원하는 래퍼 클래스입니다.
-    source_row_id가 있으면 이를 해시 키로 사용하고, 없으면 전체 메타 데이터의 JSON 문자열을 사용합니다.
-    """
-
-    def __init__(self, meta: Dict[str, Any]):
-        self.meta = meta
-        self._hash_key = self._generate_hash_key()
-
-    def _generate_hash_key(self) -> str:
-        row_id = self.meta.get("source_row_id")
-        if row_id:
-            content_hash_value = self.meta.get("content_hash")
-            if content_hash_value:
-                return f"id:{row_id}:hash:{content_hash_value}"
-            updated_at = self.meta.get("updated_at")
-            if updated_at:
-                return f"id:{row_id}:updated:{updated_at}"
-
-        return _meta_cache_key(self.meta)
-
-    def __hash__(self):
-        return hash(self._hash_key)
-
-    def __eq__(self, other):
-        if not isinstance(other, MetaWrapper):
-            return False
-        return self._hash_key == other._hash_key
-
-
 @lru_cache(maxsize=_RAG_CACHE_MAX)
 def _process_stat_doc_cached(
     source_table: str, meta_wrapper: MetaWrapper
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    meta = meta_wrapper.meta  # Wrapper에서 직접 meta 접근
-
-    # [Optimized] If score is already pre-calculated in meta, use it directly
-    if "score" in meta:
-        return meta, None
-
-    if source_table == "player_season_pitching":
-        ip = _get_safe_stat(meta, "innings_pitched", 0.0)
-        gs = _get_safe_stat(meta, "games_started", 0)
-
-        role = "SP" if ip >= MIN_IP_SP or gs >= 10 else "RP"
-        min_ip_threshold = MIN_IP_SP if role == "SP" else MIN_IP_RP
-
-        if ip < min_ip_threshold:
-            return None, (
-                f"'{meta.get('player_name', 'N/A')}' 선수는 표본 부족(IP < {min_ip_threshold})으로 제외되었습니다."
-            )
-
-        era = _get_safe_stat(meta, "era", 99.0)
-        whip = _get_safe_stat(meta, "whip", 99.0)
-        k = _get_safe_stat(meta, "strikeouts")
-        bb = _get_safe_stat(meta, "walks_allowed")
-        hbp = _get_safe_stat(meta, "hit_batters")
-        hr = _get_safe_stat(meta, "home_runs_allowed")
-        pa = _get_safe_stat(meta, "tbf", 0)
-
-        fip_val = kbo_metrics.fip(hr, bb, hbp, k, ip, _LEAGUE_CONTEXT) or 99.0
-        era_minus_val = kbo_metrics.era_minus(era, _LEAGUE_CONTEXT) or 999.0
-        fip_minus_val = kbo_metrics.fip_minus(fip_val, _LEAGUE_CONTEXT) or 999.0
-        kbb_pct = kbo_metrics.k_minus_bb_pct(k, bb, pa) or -99.0
-
-        score = kbo_metrics.pitcher_rank_score(
-            era_minus_val, fip_minus_val, kbb_pct, whip, ip
-        )
-
-        return {
-            "name": meta.get("player_name", "N/A"),
-            "team": _get_team_name(meta.get("team_name", "N/A")),
-            "role": role,
-            "ip": ip,
-            "era": era,
-            "whip": whip,
-            "kbb_pct": kbb_pct,
-            "era_minus": era_minus_val,
-            "fip_minus": fip_minus_val,
-            "score": score,
-        }, None
-
-    if source_table == "player_season_batting":
-        pa = int(_get_safe_stat(meta, "plate_appearances", 0) or 0)
-        if pa < MIN_PA_BATTER:
-            return None, (
-                f"'{meta.get('player_name', 'N/A')}' 선수는 표본 부족(PA < {MIN_PA_BATTER})으로 제외되었습니다."
-            )
-
-        wrc_plus = _get_safe_stat(meta, "wrc_plus")
-        ops_plus = _get_safe_stat(meta, "ops_plus")
-        war = _get_safe_stat(meta, "war")
-        estimated_metrics: List[str] = []
-        ops_val = _get_safe_stat(meta, "ops")
-        obp = _get_safe_stat(meta, "obp")
-        slg = _get_safe_stat(meta, "slg")
-        avg = _get_safe_stat(meta, "avg")
-
-        hits = _to_int(meta.get("hits"))
-        doubles = _to_int(meta.get("doubles"))
-        triples = _to_int(meta.get("triples"))
-        home_runs = _to_int(meta.get("home_runs") or meta.get("hr"))
-        walks = _to_int(meta.get("walks"))
-        ibb = _to_int(meta.get("intentional_walks"))
-        hbp = _to_int(meta.get("hbp"))
-        sf = _to_int(meta.get("sacrifice_flies"))
-        ab = _to_int(meta.get("at_bats"))
-        rbi = _to_int(meta.get("rbi"))
-        steals = _to_int(meta.get("stolen_bases"))
-
-        if ops_val is None:
-            ops_val = kbo_metrics.ops(
-                hits,
-                walks,
-                hbp,
-                ab,
-                sf,
-                doubles,
-                triples,
-                home_runs,
-            )
-
-        league_ops = (
-            (_LEAGUE_CONTEXT.lg_OBP + _LEAGUE_CONTEXT.lg_SLG)
-            if _LEAGUE_CONTEXT.lg_OBP and _LEAGUE_CONTEXT.lg_SLG
-            else None
-        )
-        if ops_plus is None and ops_val and league_ops:
-            ops_plus = (ops_val / league_ops) * 100
-            estimated_metrics.append("OPS+")
-
-        woba_val = kbo_metrics.woba(
-            walks,
-            ibb,
-            hbp,
-            hits,
-            doubles,
-            triples,
-            home_runs,
-            ab,
-            sf,
-            _LEAGUE_CONTEXT,
-        )
-        if wrc_plus is None and woba_val is not None and pa > 0:
-            wrc_plus = kbo_metrics.wrc_plus(woba_val, pa, _LEAGUE_CONTEXT)
-            if wrc_plus is not None:
-                estimated_metrics.append("wRC+")
-
-        if war is None and woba_val is not None:
-            estimated_metrics.append("WAR")
-            war = kbo_metrics.war_batter(
-                woba_val,
-                pa,
-                baserunning_runs=0.0,
-                fielding_runs=0.0,
-                positional_runs=0.0,
-                league_adj_runs=0.0,
-                ctx=_LEAGUE_CONTEXT,
-            )
-
-        score = batter_rank_score(
-            wrc_plus if wrc_plus is not None else 90,
-            war if war is not None else 0,
-        )
-
-        return {
-            "name": meta.get("player_name", "N/A"),
-            "team": _get_team_name(meta.get("team_name", "N/A")),
-            "pa": pa,
-            "wrc_plus": wrc_plus,
-            "ops_plus": ops_plus,
-            "war": war,
-            "ops": ops_val,
-            "obp": obp,
-            "slg": slg,
-            "avg": avg,
-            "home_runs": home_runs,
-            "rbi": rbi,
-            "steals": steals,
-            "score": score,
-            "estimated_metrics": sorted(set(estimated_metrics)),
-            "metric_provenance": (
-                kbo_metrics.metric_provenance(estimated_metrics, _LEAGUE_CONTEXT)
-                if estimated_metrics
-                else None
-            ),
-        }, None
-
-    return None, None
-
-
-def _history_for_messages(
-    history: Optional[List[Dict[str, str]]],
-) -> List[Dict[str, str]]:
-    if not history:
-        return []
-    trimmed = history[-HISTORY_CONTEXT_LIMIT:]
-    messages: List[Dict[str, str]] = []
-    for item in trimmed:
-        role = item.get("role")
-        content = item.get("content")
-        if role not in {"user", "assistant"} or not content:
-            continue
-        text = content.strip()
-        if not text:
-            continue
-        messages.append({"role": role, "content": text})
-    return messages
-
-
-def _history_context_block(history: Optional[List[Dict[str, str]]]) -> str:
-    if not history:
-        return ""
-    lines: List[str] = []
-    for item in history[-HISTORY_CONTEXT_LIMIT:]:
-        role = "사용자" if item.get("role") == "user" else "BEGA"
-        content = (item.get("content") or "").strip()
-        if not content:
-            continue
-        snippet = content if len(content) < 400 else content[:400] + "…"
-        lines.append(f"- {role}: {snippet}")
-    if not lines:
-        return ""
-    return "### 이전 대화 맥락\n" + "\n".join(lines)
-
-
-def _build_db_unavailable_context(query: str, entity_filter: Any, year: int) -> str:
-    """DB 연결 불가 시 LLM 일반지식 모드에 전달할 컨텍스트를 생성합니다."""
-    parts = [
-        "### [시스템 안내]",
-        "현재 KBO 통계 데이터베이스에 일시적으로 접속하지 못하고 있습니다.",
-        "아래 질문에 대해 데이터베이스 조회 없이 LLM의 일반 야구 지식을 바탕으로 답변해주세요.",
-        "",
-        "**반드시 지켜야 할 사항:**",
-        "- 답변 시작 부분에 다음 문구를 포함하세요:",
-        "  '⚠️ 현재 KBO 통계 DB에 일시적으로 접속할 수 없어 정확한 수치를 확인하지 못했습니다. "
-        "아래 내용은 일반 야구 지식 기반의 참고 답변입니다.'",
-        "- 구체적인 수치(타율, ERA, 홈런수 등)를 단정적으로 제시하지 마세요.",
-        "- 불확실한 정보는 '대략', '통상적으로' 등의 표현을 사용하세요.",
-        "",
-        "### 사용자 질문 분석",
-    ]
-    if entity_filter.season_year:
-        parts.append(f"- 요청 연도: {entity_filter.season_year}년")
-    if entity_filter.player_name:
-        parts.append(f"- 선수명: {entity_filter.player_name}")
-    if entity_filter.team_id:
-        parts.append(f"- 팀: {entity_filter.team_id}")
-    if entity_filter.stat_type:
-        parts.append(f"- 통계 항목: {entity_filter.stat_type}")
-    return "\n".join(parts)
-
-
-def _build_embedding_failed_context(query: str, entity_filter: Any, year: int) -> str:
-    """검색 임베딩 생성 실패 시 LLM에 전달할 제한 컨텍스트를 생성합니다."""
-    parts = [
-        "### [시스템 안내]",
-        "검색용 임베딩 생성에 실패해 저장된 KBO 근거 문서를 확인하지 못했습니다.",
-        "아래 질문에 대해 구체 수치를 단정하지 말고, 검색 근거 부재를 명확히 밝힌 뒤 제한적으로 답변하세요.",
-        "",
-        "**반드시 지켜야 할 사항:**",
-        f"- 답변 시작 부분에 다음 문구를 포함하세요: '{EMBEDDING_FAILED_PREFIX}'",
-        "- 저장된 RAG 근거를 확인했다고 표현하지 마세요.",
-        "- 선수 기록, 순위, 규정 세부 조건처럼 변동 가능한 정보는 단정하지 마세요.",
-        "",
-        "### 사용자 질문 분석",
-        f"- 질문: {query}",
-        f"- 기준 연도: {year}년",
-    ]
-    if entity_filter.player_name:
-        parts.append(f"- 선수명: {entity_filter.player_name}")
-    if entity_filter.team_id:
-        parts.append(f"- 팀: {entity_filter.team_id}")
-    if entity_filter.stat_type:
-        parts.append(f"- 통계 항목: {entity_filter.stat_type}")
-    return "\n".join(parts)
+    return score_stat_doc(
+        source_table,
+        meta_wrapper.meta,
+        metrics_module=kbo_metrics,
+        league_context=_LEAGUE_CONTEXT,
+    )
 
 
 def _observe_rag_total(coro_func):
@@ -1004,108 +352,14 @@ class RAGPipeline:
     async def _process_and_enrich_docs(
         self, docs: List[Dict[str, Any]], year: int
     ) -> Dict[str, Any]:
-        """
-        검색된 문서를 필터링, 분류, 계산, 랭킹 매겨 LLM에 전달할 최종 컨텍스트를 생성합니다.
-        """
-        logger.info(f"[RAG] Processing {len(docs)} retrieved documents for year {year}")
-        processed_pitchers = []
-        processed_batters = []
-        processed_games = []
-        processed_awards = []
-        processed_movements = []
-        raw_docs = []
-        warnings = set()
-        filtered_playoff_count = 0
-
-        for doc in docs:
-            meta = doc.get("meta", {})
-            if not meta:
-                continue
-            source_table = doc.get("source_table")
-
-            # Filter out non-regular season data (playoffs, etc.)
-            # league = meta.get("league", "")
-            # if league and league != "정규시즌":
-            #     filtered_playoff_count += 1
-            #     continue
-
-            # --- Pitcher / Batter Processing (cached) ---
-            if source_table in {
-                "player_season_pitching",
-                "player_season_batting",
-            }:
-                league = meta.get("league", "N/A")
-                if source_table == "player_season_pitching":
-                    logger.info(
-                        f"[RAG] Found pitcher: {meta.get('player_name')} - IP: {meta.get('innings_pitched')}, League: {league}"
-                    )
-
-                # [Optimized] Use MetaWrapper for efficient caching
-                cache_meta = dict(meta)
-                if doc.get("content_hash"):
-                    cache_meta["content_hash"] = doc.get("content_hash")
-                if doc.get("updated_at"):
-                    cache_meta["updated_at"] = doc.get("updated_at")
-                meta_wrapper = MetaWrapper(cache_meta)
-                processed, warning = _process_stat_doc_cached(
-                    source_table, meta_wrapper
-                )
-                if warning:
-                    warnings.add(warning)
-                    continue
-                raw_docs.append(doc)
-                if processed:
-                    if source_table == "player_season_pitching":
-                        processed_pitchers.append(processed)
-                    else:
-                        processed_batters.append(processed)
-            else:
-                raw_docs.append(doc)
-
-            if source_table in [
-                "game",
-                "game_flow_summary",
-                "game_metadata",
-                "game_batting_stats",
-                "game_pitching_stats",
-            ]:
-                processed_games.append(doc)
-            elif source_table == "awards":
-                processed_awards.append(doc)
-            elif source_table == "player_movements":
-                processed_movements.append(doc)
-
-        # Sort by rank score (lower is better)
-        processed_pitchers.sort(key=lambda p: p["score"])
-        processed_batters.sort(key=lambda b: b["score"], reverse=True)
-
-        # Check for ambiguous players (same name in batters and pitchers)
-        batter_names = {p["name"] for p in processed_batters}
-        pitcher_names = {p["name"] for p in processed_pitchers}
-        ambiguous_names = batter_names.intersection(pitcher_names)
-
-        if ambiguous_names:
-            for name in ambiguous_names:
-                warnings.add(
-                    f"주의: '{name}'은(는) 투수와 타자 모두 존재합니다. "
-                    "답변 시 이 모호성을 반드시 언급하고, 가능하다면 포지션(투수/타자)을 명시하여 혼동을 피하세요."
-                )
-
-        logger.info(f"[RAG] Filtered {filtered_playoff_count} playoff records")
-        logger.info(
-            f"[RAG] Final processed: {len(processed_pitchers)} pitchers, {len(processed_batters)} batters"
+        """검색된 문서를 필터링, 분류, 계산, 랭킹 매겨 LLM에 전달할 최종 컨텍스트를 생성합니다."""
+        return process_and_enrich_docs(
+            docs,
+            year,
+            stat_doc_processor=_process_stat_doc_cached,
+            league_context=_LEAGUE_CONTEXT,
+            log=logger,
         )
-
-        return {
-            "pitchers": processed_pitchers,
-            "batters": processed_batters,
-            "games": processed_games,
-            "awards": processed_awards,
-            "movements": processed_movements,
-            "raw_docs": raw_docs,
-            "warnings": list(warnings),
-            "context": _LEAGUE_CONTEXT,
-        }
 
     async def retrieve(
         self,
@@ -1336,117 +590,27 @@ class RAGPipeline:
                 yield "죄송합니다. 답변 생성 중 오류가 발생했습니다."
 
     def _is_statistical_query(self, query: str, entity_filter) -> bool:
-        """
-        질문이 구체적인 통계 조회인지 판단합니다.
-        통계 질문인 경우 야구 에이전트를 우선 사용해야 합니다.
-        """
-        query_lower = query.lower()
-
-        # 1단계: 일반 대화인지 확인 (우선순위 높음)
-        is_chitchat = any(keyword in query_lower for keyword in _STAT_CHITCHAT_KEYWORDS)
-        if is_chitchat and not any(
-            keyword in query_lower for keyword in _STATISTICAL_KEYWORDS
-        ):
-            return False  # 일반 대화이므로 통계 질문 아님
-
-        # 2단계: 통계 키워드 확인
-        has_stat_keywords = any(
-            keyword in query_lower for keyword in _STATISTICAL_KEYWORDS
-        )
-
-        # 3단계: 구체적인 데이터 요청인지 확인
-        has_specific_request = (
-            entity_filter.player_name
-            or entity_filter.stat_type
-            or "년" in query
-            or any(word in query_lower for word in _STAT_SPECIFIC_REQUEST_WORDS)
-            or
-            # 질문 형태나 통계 지표가 있으면 통계 질문으로 간주
-            "?" in query
-            or "몇" in query
-            or "어떻게" in query
-            or any(stat in query_lower for stat in _STAT_CORE_INDICATORS)
-        )
-
-        # 통계 키워드가 있고 구체적인 요청이면 통계 질문
-        result = has_stat_keywords and has_specific_request
-
-        # 디버깅용 로그는 DEBUG 레벨로 강등 (매 요청마다 평가되는 hot path).
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "[RAG] _is_statistical_query debug: query_chars=%d, "
-                "has_stat_keywords=%s, has_specific_request=%s, "
-                "has_player_name=%s, has_stat_type=%s, result=%s",
-                len(query),
-                has_stat_keywords,
-                has_specific_request,
-                bool(entity_filter.player_name),
-                bool(entity_filter.stat_type),
-                result,
-            )
-        return result
+        """질문이 구체적인 통계 조회인지 판단합니다."""
+        return is_statistical_query(query, entity_filter, log=logger)
 
     def _is_regulation_query(self, query: str) -> bool:
-        """
-        질문이 KBO 규정 관련인지 판단합니다.
-        """
+        """질문이 KBO 규정 관련인지 판단합니다."""
         return _is_regulation_query_text(query)
 
     def _is_game_query(self, query: str) -> bool:
-        """
-        질문이 경기 데이터 관련인지 판단합니다.
-        """
-        query_lower = query.lower()
-
-        # 키워드 매칭
-        has_game_keywords = any(keyword in query_lower for keyword in _GAME_KEYWORDS)
-
-        # 날짜 패턴 매칭 (미리 컴파일된 패턴 사용)
-        has_date_pattern = any(p.search(query_lower) for p in _GAME_DATE_PATTERNS)
-
-        # 팀 vs 팀 패턴 (미리 컴파일된 case-insensitive 패턴)
-        has_team_vs_pattern = bool(_GAME_TEAM_VS_PATTERN.search(query))
-
-        return has_game_keywords or has_date_pattern or has_team_vs_pattern
+        """질문이 경기 데이터 관련인지 판단합니다."""
+        return is_game_query(query)
 
     def _is_game_flow_narrative_query(self, query: str) -> bool:
-        query_lower = query.lower()
-        return any(keyword in query_lower for keyword in _GAME_FLOW_NARRATIVE_KEYWORDS)
+        return is_game_flow_narrative_query(query)
 
     def _should_force_agent_fast_path(self, query: str, entity_filter) -> bool:
         """Questions with dedicated DB tools should not pay the RAG embedding cost first."""
-        if getattr(entity_filter, "stat_leader", None):
-            return True
-        query_lower = query.lower()
-        if (
-            getattr(entity_filter, "player_name", None)
-            and not getattr(entity_filter, "team_id", None)
-            and any(
-                keyword in query_lower for keyword in _FORCE_PLAYER_FAST_PATH_KEYWORDS
-            )
-        ):
-            return True
-        if getattr(entity_filter, "team_id", None) and any(
-            keyword in query_lower
-            for keyword in _FORCE_TEAM_ANALYSIS_FAST_PATH_KEYWORDS
-        ):
-            return True
-        return any(
-            keyword in query_lower for keyword in _FORCE_AGENT_FAST_PATH_KEYWORDS
-        )
+        return should_force_agent_fast_path(query, entity_filter)
 
     def _is_general_conversation(self, query: str) -> bool:
-        """
-        일반 대화인지 판단합니다.
-        """
-        query_lower = query.lower()
-
-        # 야구 관련 질문이면 일반 대화가 아님
-        if any(keyword in query_lower for keyword in _GENERAL_BASEBALL_KEYWORDS):
-            return False  # 야구 관련 질문이므로 일반 대화가 아님
-
-        # 야구/통계와 무관한 일반적인 대화만 일반 대화로 분류
-        return any(keyword in query_lower for keyword in _GENERAL_CONVERSATION_KEYWORDS)
+        """일반 대화인지 판단합니다."""
+        return is_general_conversation(query)
 
     async def _try_agent_first(
         self,
@@ -1539,79 +703,8 @@ class RAGPipeline:
             return None  # 폴백 신호
 
     async def _handle_general_conversation(self, query: str) -> Dict[str, Any]:
-        """
-        일반 대화를 처리합니다.
-        """
-        logger.info("[RAG] Handling general conversation query_chars=%d", len(query))
-
-        # 야구 지식 관련 질문 처리
-        knowledge_responses = {
-            "ops": "OPS는 출루율(OBP)과 장타율(SLG)을 더한 값입니다.\n- 계산법: OPS = 출루율 + 장타율\n- 좋은 OPS: 0.800 이상\n- 뛰어난 OPS: 0.900 이상\n- 최고 수준 OPS: 1.000 이상\n\nOPS는 타자의 종합적인 공격력을 나타내는 대표적인 지표입니다.",
-            "wrc+": "wRC+는 가중출루율을 기반으로 한 공격력 지표입니다.\n- 100이 평균 (리그 평균 대비 100%)\n- 120이면 리그 평균보다 20% 우수\n- 80이면 리그 평균보다 20% 부족\n\nwRC+는 볼파크와 리그 환경을 보정한 정확한 공격력 지표입니다.",
-            "war": "WAR(Wins Above Replacement)는 대체 선수 대비 승수 기여도입니다.\n- WAR 2: 평균 주전급\n- WAR 5: 올스타급\n- WAR 8+: MVP급\n\nWAR은 선수의 종합적인 가치를 하나의 숫자로 나타내는 가장 포괄적인 지표입니다.",
-            "era": "ERA(자책점평균)는 투수가 9이닝당 내주는 자책점 수입니다.\n- 계산법: (자책점 × 9) ÷ 투구이닝\n- 좋은 ERA: 4.00 미만\n- 뛰어난 ERA: 3.00 미만\n- 최고 수준 ERA: 2.50 미만",
-            "whip": "WHIP는 투수가 이닝당 내주는 안타와 볼넷의 합계입니다.\n- 계산법: (피안타 + 볼넷) ÷ 투구이닝\n- 좋은 WHIP: 1.30 미만\n- 뛰어난 WHIP: 1.20 미만\n- 최고 수준 WHIP: 1.10 미만",
-        }
-
-        # 간단한 대화 응답 패턴
-        conversation_responses = {
-            "안녕": "안녕하세요! 저는 KBO 리그 데이터 분석가 BEGA입니다. KBO 야구 통계에 대해 궁금한 것이 있으시면 언제든 물어보세요!",
-            "누구": "저는 KBO 리그 전문 데이터 분석가 'BEGA'입니다. 한국 프로야구의 각종 통계와 기록을 정확하게 분석해드립니다.",
-            "좋아": "네, 저는 야구를 정말 좋아합니다! 특히 KBO 리그의 흥미진진한 경기와 선수들의 기록을 분석하는 것이 제 전문 분야입니다.",
-            "응원": "저는 모든 KBO 팀을 공정하게 분석합니다! 어떤 팀을 응원하시든 정확하고 객관적인 데이터를 제공해드릴게요.",
-            "날씨": "죄송하지만 날씨 정보는 제공하지 않습니다. 저는 KBO 야구 통계 전문 분석가입니다. 야구 관련 질문이 있으시면 언제든 물어보세요!",
-            "도움": "저는 다음과 같은 도움을 드릴 수 있습니다:\n- 선수 개인 통계 조회\n- 팀별 순위 및 기록 분석\n- 야구 지표 설명\n- KBO 리그 역사적 기록 비교\n\n궁금한 야구 통계가 있으시면 언제든 말씀해주세요!",
-            "기능": "제 주요 기능은 다음과 같습니다:\n1. 선수 개인 성적 분석 (타율, 홈런, ERA 등)\n2. 팀 순위 및 리더보드 조회\n3. 고급 야구 지표 계산 및 설명\n4. 시즌별, 연도별 기록 비교\n\n구체적인 야구 통계 질문을 해보세요!",
-        }
-
-        query_lower = query.lower()
-
-        # 야구 지식 질문 먼저 확인 (우선순위 높음)
-        for keyword, response in knowledge_responses.items():
-            if keyword in query_lower:
-                return {
-                    "answer": response,
-                    "citations": [],
-                    "intent": "knowledge_explanation",
-                    "retrieved": [],
-                    "strategy": "knowledge_handler",
-                    "verified": True,
-                }
-
-        # 일반 대화 키워드 확인
-        for keyword, response in conversation_responses.items():
-            if keyword in query_lower:
-                return {
-                    "answer": response,
-                    "citations": [],
-                    "intent": "general_conversation",
-                    "retrieved": [],
-                    "strategy": "conversation_handler",
-                    "verified": True,
-                }
-
-        # 기본 응답 (아무 키워드도 매칭되지 않을 때만)
-        logger.info(
-            "[RAG] _handle_general_conversation fallback query_chars=%d", len(query)
-        )
-        default_response = """안녕하세요! 저는 KBO 리그 데이터 분석가 'BEGA'입니다.
-
-KBO 야구와 관련된 다음과 같은 질문들을 도와드릴 수 있습니다:
-- "2025년 김도영 타율은?"
-- "홈런왕 TOP 5는?"
-- "LG 트윈스 주요 선수는?"
-- "OPS가 뭐야?"
-
-야구 통계에 대해 궁금한 것이 있으시면 언제든 물어보세요!"""
-
-        return {
-            "answer": default_response,
-            "citations": [],
-            "intent": "general_conversation",
-            "retrieved": [],
-            "strategy": "conversation_handler",
-            "verified": True,
-        }
+        """일반 대화를 처리합니다."""
+        return build_general_conversation_result(query, log=logger)
 
     @_observe_rag_total_stream
     async def run_stream(
